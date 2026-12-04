@@ -34,6 +34,10 @@ pub struct PodView {
     pub draining: bool,
     /// Runs placed here that the pod's heartbeat may not count yet.
     pub pending: u32,
+    /// False while cluster-swap says the pod has no usable Claude account
+    /// (annotation `cluster-swap.dev/account-healthy: "false"`). Pods without
+    /// the annotation count as healthy.
+    pub account_healthy: bool,
 }
 
 impl PodView {
@@ -59,6 +63,7 @@ pub fn eligible(v: &PodView, cfg: &SchedConfig) -> bool {
         && h.mem_ratio() < cfg.mem_ceiling
         && h.mem_psi_avg10 < cfg.psi_max
         && v.sessions() < cfg.max_sessions
+        && v.account_healthy
 }
 
 /// The repo on this pod that matches the request, if any.
@@ -211,11 +216,24 @@ mod tests {
             repos: vec![],
             draining: false,
             pending: 0,
+            account_healthy: true,
         }
     }
 
     fn repo(path: &str, warm: bool) -> RepoInfo {
         RepoInfo { path: path.into(), remote: Some(format!("git@gh:o/{}.git", path.rsplit('/').next().unwrap())), branch: None, has_warm_cache: warm }
+    }
+
+    #[test]
+    fn a_pod_waiting_for_an_account_takes_no_runs() {
+        let cfg = SchedConfig::default();
+        let mut v = view("a", health(10, 100, 0.0, 0));
+        v.account_healthy = false;
+        assert!(!eligible(&v, &cfg));
+        let views = [v, view("b", health(90, 100, 0.0, 0))];
+        assert_eq!(select_pod(&views[..1], &RunRequest::default(), &cfg), None);
+        // Over the memory ceiling, b is out too: nothing is placed.
+        assert_eq!(select_pod(&views, &RunRequest::default(), &cfg), None);
     }
 
     #[test]

@@ -48,10 +48,18 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.resume","params":{"term
   with `pod/`, and appends WAL sessions whose pod was lost (`reason: "orphaned"`).
 * `terminal.run`: `on: <pod>` (or label `herdr-cluster/on`) pins the pod.
   Otherwise the scheduler excludes pods that are draining, at ≥80% memory,
-  at PSI avg10 ≥15, full, or stale (>5 s since the last heartbeat). It then scores
+  at PSI avg10 ≥15, full, stale (>5 s since the last heartbeat), or waiting for
+  a Claude account (below). It then scores
   the rest: +50 for a repo match (cwd or label `repo`), +25 for a warm cache,
   0–30 for memory headroom, and −2 per session. With no eligible pod, the run waits
   in the admission queue (45 s) and the autoscaler adds a replica.
+* **Claude accounts:** with [cluster-swap](https://github.com/tyevco/cluster-swap-rs)
+  deployed, the cluster watches the worker pods' `cluster-swap.dev/account-healthy`
+  annotation. A pod marked `"false"` (waiting for an account) takes no new runs
+  unless pinned, and a queued run goes as soon as a pod gets one. While any pod
+  waits for an account the autoscaler does not add replicas: the pool is spent,
+  so a new pod would wait too. Pods without the annotation are unaffected.
+  `cluster.status` shows each pod's `account`.
 * `get/read/send/wait/keys/kill/rm/keep/label/interrupt/put`: `pod/tN` is routed to
   that pod. A bare name is looked up in the WAL, then on every pod.
 * `terminal.attach` (framed): one private upstream per attach. Channel ids are
@@ -109,7 +117,7 @@ Linux is the target. On this Windows machine there is no MSVC linker, so build i
 
 ```sh
 cargo build --workspace
-cargo test --workspace          # 42 unit + 7 end-to-end tests (mock herdr-cores, real agents)
+cargo test --workspace          # 45 unit + 10 end-to-end tests (mock herdr-cores, real agents)
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 

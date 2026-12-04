@@ -24,7 +24,14 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("HERDR_CLUSTER_TOKEN is required: agents are refused without it");
     }
     let scaler = make_scaler(&cfg).await;
+    let accounts = cfg.scale.clone();
     let mut running = herdr_cluster::start(cfg, scaler).await?;
+    #[cfg(feature = "k8s")]
+    if let Some(sc) = accounts {
+        tokio::spawn(herdr_cluster::k8s::watch_accounts(running.shared.clone(), sc.namespace, sc.statefulset));
+    }
+    #[cfg(not(feature = "k8s"))]
+    let _ = accounts;
     tokio::select! {
         _ = running.wait() => anyhow::bail!("a listener stopped"),
         _ = tokio::signal::ctrl_c() => Ok(()),
