@@ -1,0 +1,42 @@
+# Worker image: herdr-core (hc) + herdr-agent + git and coding CLIs.
+# Build from the repo root:  docker build -f deploy/Dockerfile.worker -t herdr-worker .
+
+# --- herdr-agent: static musl binary -------------------------------------------
+FROM rust:1-bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools && rm -rf /var/lib/apt/lists/*
+RUN rustup target add x86_64-unknown-linux-musl
+WORKDIR /src
+COPY Cargo.toml Cargo.lock* ./
+COPY crates crates
+RUN cargo build --release --locked -p herdr-agent --target x86_64-unknown-linux-musl \
+ || cargo build --release -p herdr-agent --target x86_64-unknown-linux-musl
+RUN cp target/x86_64-unknown-linux-musl/release/herdr-agent /herdr-agent
+
+# --- runtime ---------------------------------------------------------------------
+FROM debian:bookworm-slim
+ARG HC_VERSION=0.1.23
+ARG NODE_MAJOR=22
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl git openssh-client tini procps less jq ripgrep build-essential python3 python3-venv \
+ && curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - \
+ && apt-get install -y --no-install-recommends nodejs \
+ && rm -rf /var/lib/apt/lists/*
+
+# Coding agents (pin or drop as you like).
+RUN npm install -g @anthropic-ai/claude-code @openai/codex && npm cache clean --force
+
+RUN useradd --create-home --uid 1000 --shell /bin/bash herdr
+# hc, from its release server (checksum-verified by the installer).
+RUN curl -fsSL https://releases.herdr.dev/core/install.sh | HC_VERSION=${HC_VERSION} HC_INSTALL_DIR=/usr/local/bin sh
+
+COPY --from=build /herdr-agent /usr/local/bin/herdr-agent
+COPY deploy/worker-entrypoint.sh /usr/local/bin/worker-entrypoint.sh
+RUN chmod 755 /usr/local/bin/worker-entrypoint.sh
+
+USER herdr
+# The workspace PVC; hc state and dotfiles live under it so they survive restarts.
+ENV WORKSPACE_DIR=/workspace \
+    HOME=/workspace/.home \
+    HERDR_CGROUP_ROOT=/sys/fs/cgroup
+WORKDIR /workspace
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/worker-entrypoint.sh"]

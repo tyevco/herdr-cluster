@@ -1,0 +1,257 @@
+//! Agent listener: token handshake, yamux, and the per-pod control loop.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use herdr_proto::control::*;
+use herdr_proto::{read_msg, spawn_mux, write_msg, StreamHeader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+
+use crate::registry::{DrainState, PodEntry};
+use crate::store::{now_ms, PersistedSession, SessionState};
+use crate::Shared;
+
+pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
+    loop {
+        match listener.accept().await {
+            Ok((sock, peer)) => {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle(sock, shared).await {
+                        tracing::warn!(%peer, "agent connection: {e:#}");
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::warn!("agent accept: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+/// Constant-time token comparison.
+fn token_ok(given: &str, want: &str) -> bool {
+    let (a, b) = (given.as_bytes(), want.as_bytes());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= (*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&0)) as usize;
+    }
+    diff == 0
+}
+
+async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> {
+    sock.set_nodelay(true)?;
+    let hs: Handshake = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut sock))
+        .await??
+        .ok_or_else(|| anyhow::anyhow!("closed before handshake"))?;
+    if shared.cfg.token.is_empty() || !token_ok(&hs.token, &shared.cfg.token) {
+        write_msg(&mut sock, &HandshakeReply::Rejected("bad token".into())).await.ok();
+        anyhow::bail!("rejected agent: bad token");
+    }
+    if hs.protocol != CONTROL_PROTOCOL {
+        write_msg(&mut sock, &HandshakeReply::Rejected(format!("protocol {} unsupported", hs.protocol))).await.ok();
+        anyhow::bail!("rejected agent: protocol {}", hs.protocol);
+    }
+    write_msg(&mut sock, &HandshakeReply::Accepted).await?;
+
+    let (opener, mut inbound, mux_task) = spawn_mux(sock, yamux::Mode::Server);
+    let mut ctrl = tokio::time::timeout(Duration::from_secs(10), inbound.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no control stream"))?;
+    let (pod, node, version) = match read_msg::<_, StreamHeader>(&mut ctrl).await? {
+        Some(StreamHeader::Control { pod_name, node_name, agent_version }) => (pod_name, node_name, agent_version),
+        other => anyhow::bail!("first stream was not Control: {other:?}"),
+    };
+    anyhow::ensure!(
+        !pod.is_empty() && !pod.contains('/'),
+        "invalid pod name {pod:?}"
+    );
+
+    let conn_id = shared.registry.next_conn_id();
+    let (ctl_tx, mut ctl_rx) = mpsc::channel::<ClusterToAgent>(32);
+    shared.registry.insert(PodEntry::new(pod.clone(), node.clone(), version.clone(), conn_id, opener, ctl_tx));
+    tracing::info!(%pod, %node, %version, "worker connected");
+
+    let (mut rd, mut wr) = tokio::io::split(ctrl);
+    let writer = tokio::spawn(async move {
+        while let Some(m) = ctl_rx.recv().await {
+            if write_msg(&mut wr, &m).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let s2 = shared.clone();
+    let pod2 = pod.clone();
+    let reader = tokio::spawn(async move {
+        loop {
+            match read_msg::<_, AgentToCluster>(&mut rd).await {
+                Ok(Some(msg)) => on_message(&s2, &pod2, conn_id, msg),
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(pod = %pod2, "control stream: {e}");
+                    break;
+                }
+            }
+        }
+    });
+    shared.registry.set_abort(&pod, conn_id, reader.abort_handle());
+
+    // Streams the agent opens later are not expected; drain them.
+    let drain_inbound = tokio::spawn(async move { while inbound.recv().await.is_some() {} });
+
+    let _ = reader.await;
+    writer.abort();
+    drain_inbound.abort();
+    mux_task.abort();
+    disconnected(&shared, &pod, conn_id, "connection closed");
+    Ok(())
+}
+
+/// A pod is gone: unregister and orphan its running sessions.
+pub fn disconnected(shared: &Shared, pod: &str, conn_id: u64, why: &str) {
+    if shared.registry.remove(pod, conn_id) {
+        let n = shared.store.mark_orphaned(pod).unwrap_or_else(|e| {
+            tracing::error!("store: {e}");
+            0
+        });
+        tracing::warn!(%pod, orphaned = n, "worker lost: {why}");
+    }
+}
+
+fn on_message(shared: &Shared, pod: &str, conn_id: u64, msg: AgentToCluster) {
+    let reg = &shared.registry;
+    match msg {
+        AgentToCluster::Heartbeat(h) => {
+            reg.update(pod, conn_id, |p| {
+                p.health = Some(h);
+                p.last_heartbeat = Some(std::time::Instant::now());
+            });
+        }
+        AgentToCluster::WorkspaceSnapshot(repos) => {
+            tracing::debug!(%pod, repos = repos.len(), "workspace snapshot");
+            reg.update(pod, conn_id, |p| p.repos = repos);
+        }
+        AgentToCluster::DrainAck(d) => {
+            reg.update(pod, conn_id, |p| {
+                p.drain = if d { DrainState::Acked(std::time::Instant::now()) } else { DrainState::Active };
+            });
+        }
+        AgentToCluster::SessionSync(list) => {
+            let repos = reg.with_pod(pod, |p| p.repos.clone()).unwrap_or_default();
+            if let Err(e) = sync_sessions(shared, pod, &list, &repos) {
+                tracing::error!("store: {e}");
+            }
+            reg.update(pod, conn_id, |p| p.sessions = list);
+        }
+        AgentToCluster::SessionEvent(ev) => {
+            let repos = reg.with_pod(pod, |p| p.repos.clone()).unwrap_or_default();
+            let res = match ev {
+                SessionEvent::Created(s) => record(shared, pod, &s, &repos),
+                SessionEvent::Finished { address, exit_code } => shared
+                    .store
+                    .set_state(&format!("{pod}/{address}"), SessionState::Exited(exit_code.unwrap_or(-1)))
+                    .map(|_| ()),
+                SessionEvent::Removed { address } => shared.store.remove(&format!("{pod}/{address}")).map(|_| ()),
+            };
+            if let Err(e) = res {
+                tracing::error!("store: {e}");
+            }
+        }
+    }
+}
+
+fn state_of(s: &RemoteSession) -> SessionState {
+    if s.state == "finished" {
+        SessionState::Exited(s.exit_code.unwrap_or(-1))
+    } else {
+        SessionState::Running
+    }
+}
+
+/// Insert or refresh one session in the WAL.
+pub fn record(shared: &Shared, pod: &str, s: &RemoteSession, repos: &[RepoInfo]) -> crate::store::Result<()> {
+    let id = format!("{pod}/{}", s.address);
+    let existing = shared.store.get(&id)?;
+    let repo_remote = existing
+        .as_ref()
+        .and_then(|e| e.repo_remote.clone())
+        .or_else(|| repo_for_cwd(repos, &s.cwd));
+    let now = now_ms();
+    let p = PersistedSession {
+        session_id: id,
+        name: s.name.clone(),
+        pod_name: pod.to_string(),
+        cwd: s.cwd.clone(),
+        command: s.argv.clone(),
+        repo_remote,
+        state: state_of(s),
+        created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(if s.created_ms > 0 { s.created_ms } else { now }),
+        updated_at: now,
+    };
+    if existing.as_ref() != Some(&p) {
+        shared.store.upsert(&p)?;
+    }
+    Ok(())
+}
+
+pub fn repo_for_cwd(repos: &[RepoInfo], cwd: &str) -> Option<String> {
+    let cwd = cwd.trim_end_matches('/');
+    repos
+        .iter()
+        .find(|r| {
+            let p = r.path.trim_end_matches('/');
+            cwd == p || cwd.starts_with(&format!("{p}/"))
+        })
+        .and_then(|r| r.remote.clone())
+}
+
+/// Reconcile the WAL with a pod's full session list.
+fn sync_sessions(shared: &Shared, pod: &str, list: &[RemoteSession], repos: &[RepoInfo]) -> crate::store::Result<()> {
+    for s in list {
+        record(shared, pod, s, repos)?;
+    }
+    // Running sessions the pod no longer reports were lost.
+    shared.store.update_pod(pod, |p| {
+        let local = p.session_id.strip_prefix(&format!("{pod}/")).unwrap_or(&p.session_id);
+        let present = list.iter().any(|s| s.address == local);
+        (!present && p.state == SessionState::Running).then_some(SessionState::Orphaned)
+    })?;
+    Ok(())
+}
+
+/// Every second: pods without a heartbeat for `orphan_after` are cut off.
+pub async fn reaper(shared: Arc<Shared>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tick.tick().await;
+        for (pod, conn_id) in shared.registry.stale(shared.cfg.orphan_after) {
+            if let Some(Some(a)) = shared.registry.with_pod(&pod, |p| p.abort.clone()) {
+                a.abort();
+            }
+            disconnected(&shared, &pod, conn_id, "heartbeat timeout");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_compare() {
+        assert!(token_ok("abc", "abc"));
+        assert!(!token_ok("abd", "abc"));
+        assert!(!token_ok("ab", "abc"));
+        assert!(!token_ok("", "abc"));
+    }
+
+    #[test]
+    fn cwd_repo() {
+        let repos = vec![RepoInfo { path: "/workspace/app".into(), remote: Some("r".into()), branch: None, has_warm_cache: false }];
+        assert_eq!(repo_for_cwd(&repos, "/workspace/app/src"), Some("r".into()));
+        assert_eq!(repo_for_cwd(&repos, "/workspace/apple"), None);
+    }
+}

@@ -1,0 +1,178 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "herdr-cluster",
+    version,
+    about = "One herdr-core endpoint for a fleet of K3s worker pods",
+    args_conflicts_with_subcommands = true
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub cmd: Option<Command>,
+    #[command(flatten)]
+    pub serve: ServeArgs,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum Command {
+    /// Run the control plane (default when no subcommand is given).
+    Serve(Box<ServeArgs>),
+    /// Pipe stdin/stdout to a herdr-cluster client listener, like `hc connect`.
+    /// Lets a local hc add the cluster as a machine:
+    /// `hc machine add --via "herdr-cluster bridge --addr host:9478" --name k3s`.
+    Bridge {
+        /// `host:port` of the client TCP listener, or a unix socket path.
+        #[arg(long, env = "HERDR_CLUSTER_CLIENT_ADDR")]
+        addr: String,
+        /// Ignored: the remote shell line hc appends when dialing a machine.
+        #[arg(trailing_var_arg = true, hide = true)]
+        rest: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ServeArgs {
+    /// Where worker agents connect.
+    #[arg(long, env = "HERDR_AGENT_LISTEN", default_value = "0.0.0.0:9477")]
+    pub agent_listen: String,
+
+    /// TCP listener for hc clients (bind it to a Tailscale address).
+    #[arg(long, env = "HERDR_CLIENT_LISTEN")]
+    pub client_listen: Option<String>,
+
+    /// Unix socket for hc clients (`HC_SOCKET=<this> hc ls`).
+    #[arg(long, env = "HERDR_CLIENT_SOCK", default_value = "/run/herdr/cluster.sock")]
+    pub client_sock: PathBuf,
+
+    /// Disable the unix socket listener.
+    #[arg(long)]
+    pub no_client_sock: bool,
+
+    /// Shared token agents must present.
+    #[arg(long, env = "HERDR_CLUSTER_TOKEN", hide_env_values = true, default_value = "")]
+    pub token: String,
+
+    /// redb state file (session WAL, docs).
+    #[arg(long, env = "HERDR_CLUSTER_DB", default_value = "/var/lib/herdr-cluster/state.redb")]
+    pub db: PathBuf,
+
+    /// Name this cluster reports as its core name.
+    #[arg(long, env = "HERDR_CLUSTER_NAME", default_value = "herdr-cluster")]
+    pub name: String,
+
+    /// Permanent core id clients pin this cluster to (`hc machine add` refuses a
+    /// different one later). Default: generated once and kept in the state file.
+    #[arg(long, env = "HERDR_CLUSTER_CORE_ID")]
+    pub core_id: Option<String>,
+
+    #[arg(long, env = "HERDR_MAX_SESSIONS_PER_POD", default_value_t = 12)]
+    pub max_sessions_per_pod: u32,
+
+    /// Memory use ratio at or above which a pod takes no new sessions.
+    #[arg(long, default_value_t = 0.80)]
+    pub mem_ceiling: f64,
+
+    /// Memory PSI `some avg10` at or above which a pod takes no new sessions.
+    #[arg(long, default_value_t = 15.0)]
+    pub psi_max: f32,
+
+    /// Seconds a queued run waits for capacity.
+    #[arg(long, env = "HERDR_ADMISSION_TIMEOUT", default_value_t = 45)]
+    pub admission_timeout_secs: u64,
+
+    /// Turn off the StatefulSet autoscaler (outside Kubernetes).
+    #[arg(long, env = "HERDR_NO_K8S")]
+    pub no_k8s: bool,
+
+    #[arg(long, env = "POD_NAMESPACE", default_value = "herdr")]
+    pub namespace: String,
+
+    #[arg(long, env = "HERDR_WORKER_STATEFULSET", default_value = "herdr-worker")]
+    pub statefulset: String,
+
+    #[arg(long, env = "HERDR_MIN_REPLICAS", default_value_t = 1)]
+    pub min_replicas: i32,
+
+    #[arg(long, env = "HERDR_MAX_REPLICAS", default_value_t = 8)]
+    pub max_replicas: i32,
+
+    /// Cluster-wide memory ratio under which idle pods are scaled away.
+    #[arg(long, default_value_t = 0.35)]
+    pub scale_down_mem: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClusterConfig {
+    pub agent_listen: String,
+    pub client_listen: Option<String>,
+    pub client_sock: Option<PathBuf>,
+    pub token: String,
+    pub db: PathBuf,
+    pub name: String,
+    pub core_id: Option<String>,
+    pub sched: crate::scheduler::SchedConfig,
+    pub admission_timeout: Duration,
+    /// No heartbeat for this long marks a pod lost and its sessions orphaned.
+    pub orphan_after: Duration,
+    pub ls_timeout: Duration,
+    pub scale: Option<crate::k8s::ScaleConfig>,
+}
+
+impl ClusterConfig {
+    pub fn from_args(a: ServeArgs) -> Self {
+        ClusterConfig {
+            agent_listen: a.agent_listen,
+            client_listen: a.client_listen,
+            client_sock: if a.no_client_sock { None } else { Some(a.client_sock) },
+            token: a.token,
+            db: a.db,
+            name: a.name,
+            core_id: a.core_id.filter(|s| !s.is_empty()),
+            sched: crate::scheduler::SchedConfig {
+                mem_ceiling: a.mem_ceiling,
+                psi_max: a.psi_max,
+                max_sessions: a.max_sessions_per_pod,
+                heartbeat_stale: Duration::from_secs(5),
+            },
+            admission_timeout: Duration::from_secs(a.admission_timeout_secs),
+            orphan_after: Duration::from_secs(6),
+            ls_timeout: Duration::from_secs(2),
+            scale: if a.no_k8s {
+                None
+            } else {
+                Some(crate::k8s::ScaleConfig {
+                    namespace: a.namespace,
+                    statefulset: a.statefulset,
+                    min_replicas: a.min_replicas,
+                    max_replicas: a.max_replicas,
+                    cooldown: Duration::from_secs(30),
+                    scale_down_every: Duration::from_secs(60),
+                    scale_down_mem: a.scale_down_mem,
+                    drain_grace: Duration::from_secs(3),
+                })
+            },
+        }
+    }
+
+    /// Defaults for tests: ephemeral ports, no k8s, short timeouts.
+    pub fn for_tests(db: PathBuf) -> Self {
+        ClusterConfig {
+            agent_listen: "127.0.0.1:0".into(),
+            client_listen: Some("127.0.0.1:0".into()),
+            client_sock: None,
+            token: "test-token".into(),
+            db,
+            name: "herdr-cluster".into(),
+            core_id: None,
+            sched: crate::scheduler::SchedConfig::default(),
+            admission_timeout: Duration::from_secs(5),
+            orphan_after: Duration::from_secs(6),
+            ls_timeout: Duration::from_secs(2),
+            scale: None,
+        }
+    }
+}
