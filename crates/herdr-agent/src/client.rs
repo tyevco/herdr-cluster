@@ -42,10 +42,23 @@ pub async fn run(cfg: AgentConfig) -> anyhow::Result<()> {
         });
     }
 
+    // In-pod `hc` clients ride whichever cluster link is current.
+    let (link_tx, link_rx) = tokio::sync::watch::channel(None);
+    if let Some(path) = cfg.hc_socket.clone() {
+        let core = cfg.core.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::hc_socket::serve(path.clone(), link_rx, core).await {
+                tracing::error!(socket = %path.display(), "cluster hc socket stopped: {e}");
+            }
+        });
+    }
+
     let mut backoff = cfg.backoff_min;
     loop {
         let started = Instant::now();
-        match session(&cfg, &draining, latest_repos.0.subscribe()).await {
+        let result = session(&cfg, &draining, latest_repos.0.subscribe(), &link_tx).await;
+        link_tx.send_replace(None);
+        match result {
             Ok(()) => tracing::info!("cluster connection closed"),
             Err(e) => tracing::warn!("cluster connection failed: {e:#}"),
         }
@@ -64,6 +77,7 @@ async fn session(
     cfg: &Arc<AgentConfig>,
     draining: &Arc<AtomicBool>,
     mut repos_rx: tokio::sync::watch::Receiver<Vec<RepoInfo>>,
+    link: &tokio::sync::watch::Sender<Option<herdr_proto::MuxOpener>>,
 ) -> anyhow::Result<()> {
     let mut tcp = tokio::net::TcpStream::connect(&cfg.cluster_addr).await?;
     tcp.set_nodelay(true)?;
@@ -86,6 +100,7 @@ async fn session(
         })
         .await?;
     tracing::info!(pod = %cfg.pod_name, addr = %cfg.cluster_addr, "connected to cluster");
+    link.send_replace(Some(opener.clone()));
     let (mut ctrl_rd, mut ctrl_wr) = tokio::io::split(ctrl);
 
     // Single writer for the control stream.

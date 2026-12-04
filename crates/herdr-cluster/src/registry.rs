@@ -208,6 +208,22 @@ impl Registry {
     }
 
     /// Hold a slot on a specific pod (for `on:` placement).
+    /// Hold a slot on `pod` only if the scheduler would place work there now.
+    pub fn reserve_if_eligible(&self, pod: &str, cfg: &SchedConfig) -> Option<Reservation> {
+        let now = Instant::now();
+        let slot = now + Duration::from_secs(3600);
+        {
+            let mut pods = self.pods.write().expect("registry lock");
+            let p = pods.get_mut(pod)?;
+            p.pending.retain(|e| *e > now);
+            if !crate::scheduler::eligible(&p.view(now), cfg) {
+                return None;
+            }
+            p.pending.push(slot);
+        }
+        Some(Reservation { pod: pod.to_string(), registry: self.me.upgrade()?, slot })
+    }
+
     pub fn reserve_on(&self, pod: &str) -> Option<Reservation> {
         let slot = Instant::now() + Duration::from_secs(3600);
         self.pods.write().expect("registry lock").get_mut(pod)?.pending.push(slot);

@@ -202,6 +202,7 @@ pub fn agent_config(cluster: &str, pod: &str, core: &MockCore, workspace: &std::
         workspace: workspace.to_path_buf(),
         cgroup_root: workspace.join("no-cgroup"),
         heartbeat: Duration::from_millis(150),
+        hc_socket: None,
         mock_health: Some(MockHealth {
             mem_used_bytes: ((8u64 << 30) as f64 * mem_ratio) as u64,
             mem_limit_bytes: 8 << 30,

@@ -93,6 +93,18 @@ struct Conn {
     calls_you: Mutex<Option<String>>,
     /// Requests being handled; a client that half-closes still gets its answers.
     inflight: AtomicU32,
+    /// The worker an in-pod `hc` client runs on (a `ClientRpc` stream). Its bare
+    /// references mean that pod's terminals, and its runs stay there while it
+    /// has room.
+    origin: Option<Origin>,
+}
+
+/// Where an in-pod `hc` client runs.
+#[derive(Debug, Clone)]
+pub struct Origin {
+    pub pod: String,
+    /// The pod-local terminal it runs in (`t3`), when the agent found it.
+    pub caller_terminal: Option<String>,
 }
 
 impl Conn {
@@ -149,6 +161,14 @@ pub async fn serve_conn<S>(io: S, shared: Arc<Shared>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_conn_from(io, shared, None).await
+}
+
+/// Serve one client; `origin` names the worker it runs on, if any.
+pub async fn serve_conn_from<S>(io: S, shared: Arc<Shared>, origin: Option<Origin>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (out_tx, mut out_rx) = mpsc::channel::<Out>(256);
     let conn = Arc::new(Conn {
         shared,
@@ -161,6 +181,7 @@ where
         sticky: tokio::sync::Mutex::new(HashMap::new()),
         calls_you: Mutex::new(None),
         inflight: AtomicU32::new(0),
+        origin,
     });
 
     let mut line = Framed::new(io, LineCodec::default());
@@ -291,6 +312,9 @@ fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value
                 }
             }
         }
+        if let Some(origin) = &conn.origin {
+            from_pod(&conn.shared, origin, &mut params).await;
+        }
         let reply = dispatch(&conn, &id, &method, params).await;
         let msg = match reply {
             Reply::Ok(mut r) => {
@@ -334,7 +358,7 @@ async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> 
         "machine.list" => Reply::Ok(machine_list(shared)),
         "templates.list" | "rpc.discover" => any_pod(shared, method, params).await,
         "terminal.list" => terminal_list(shared, params).await,
-        "terminal.run" => terminal_run(shared, params).await,
+        "terminal.run" => terminal_run(shared, params, conn.origin.as_ref().map(|o| o.pod.as_str())).await,
         "terminal.attach" => attach(conn, id, params).await,
         "events.subscribe" => subscribe(conn, id, params).await,
         "terminal.put_begin" => put_begin(conn, params).await,
@@ -366,12 +390,59 @@ async fn forward(shared: &Shared, pod: &str, method: &str, mut params: Value) ->
     }
 }
 
-/// A caller in another pod cannot be a parent here; leave it out.
+/// Rewrites what an in-pod `hc` sends so the cluster's routing can read it.
+///
+/// hc names its caller by process id (`caller: "ppid:N"`), which the origin
+/// core would not honour on a forwarded connection; it becomes the terminal
+/// the agent found for the client. Callers, parents and `children_of` are
+/// qualified with the origin pod, so they reach its core and
+/// [`drop_foreign_caller`] leaves them out anywhere else. A bare terminal
+/// reference (`t3`, or a name) means the origin pod's terminal when that pod
+/// has one; otherwise it is left for the usual cluster-wide lookup.
+async fn from_pod(shared: &Shared, origin: &Origin, params: &mut Value) {
+    let Some(obj) = params.as_object_mut() else { return };
+    if let Some(Value::String(c)) = obj.get_mut("caller") {
+        if c.starts_with("ppid:") {
+            match &origin.caller_terminal {
+                Some(t) => *c = t.clone(),
+                None => {
+                    obj.remove("caller");
+                }
+            }
+        }
+    }
+    let origin = origin.pod.as_str();
+    for key in ["caller", "parent", "children_of"] {
+        if let Some(Value::String(v)) = obj.get_mut(key) {
+            if !v.is_empty() && !v.contains('/') {
+                *v = hcwire::qualify(origin, v);
+            }
+        }
+    }
+    let bare = match obj.get("terminal") {
+        Some(Value::String(t)) if !t.is_empty() && !t.contains('/') => t.clone(),
+        _ => return,
+    };
+    let found = tokio::time::timeout(
+        shared.cfg.ls_timeout,
+        upstream::call(shared, origin, "terminal.get", json!({"terminal": bare})),
+    )
+    .await;
+    if matches!(found, Ok(Ok(_))) {
+        obj.insert("terminal".into(), Value::String(hcwire::qualify(origin, &bare)));
+    }
+}
+
+/// A caller (or named parent) in another pod cannot be a parent here; leave
+/// it out. A run that spilled off its pod starts without a parent, so it does
+/// not end with the caller's program.
 fn drop_foreign_caller(shared: &Shared, params: &mut Value, pod: &str) {
-    if let Some(Value::String(c)) = params.get("caller") {
-        if let Some((p, _)) = split_address(c) {
-            if p != pod && shared.registry.contains(p) {
-                params.as_object_mut().expect("object").remove("caller");
+    for key in ["caller", "parent"] {
+        if let Some(Value::String(c)) = params.get(key) {
+            if let Some((p, _)) = split_address(c) {
+                if p != pod && shared.registry.contains(p) {
+                    params.as_object_mut().expect("object").remove(key);
+                }
             }
         }
     }
@@ -680,7 +751,7 @@ fn run_request(params: &Value) -> RunRequest {
     }
 }
 
-async fn terminal_run(shared: &Shared, mut params: Value) -> Reply {
+async fn terminal_run(shared: &Shared, mut params: Value, origin: Option<&str>) -> Reply {
     if !params.is_object() {
         params = json!({});
     }
@@ -707,10 +778,18 @@ async fn terminal_run(shared: &Shared, mut params: Value) -> Reply {
             };
             r
         }
-        None => match shared.admission.admit(&run_request(&params)).await {
-            Ok(r) => r,
-            Err(e) => return err("unavailable", format!("cluster at capacity: {e}")),
-        },
+        None => {
+            // An in-pod run stays on its pod (same volume, same uncommitted
+            // work) while that pod has room; otherwise it is scheduled.
+            let local = origin.and_then(|o| shared.registry.reserve_if_eligible(o, shared.admission.sched()));
+            match local {
+                Some(r) => r,
+                None => match shared.admission.admit(&run_request(&params)).await {
+                    Ok(r) => r,
+                    Err(e) => return err("unavailable", format!("cluster at capacity: {e}")),
+                },
+            }
+        }
     };
     let pod = reservation.pod.clone();
     tracing::info!(%pod, argv = ?params.get("argv"), "placing terminal.run");

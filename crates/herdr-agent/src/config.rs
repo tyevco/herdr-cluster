@@ -41,6 +41,11 @@ pub struct Cli {
     /// Heartbeat period in milliseconds.
     #[arg(long, env = "HERDR_HEARTBEAT_MS", default_value_t = 1500)]
     pub heartbeat_ms: u64,
+
+    /// Socket where `hc` inside this pod's terminals reaches the whole
+    /// cluster (the worker image's `hc` shim points them here). Empty: off.
+    #[arg(long, env = "HERDR_HC_SOCKET", default_value = "/run/herdr/hc.sock")]
+    pub hc_socket: String,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +58,8 @@ pub struct AgentConfig {
     pub workspace: PathBuf,
     pub cgroup_root: PathBuf,
     pub heartbeat: Duration,
+    /// Where in-pod `hc` clients reach the cluster; `None` serves nothing.
+    pub hc_socket: Option<PathBuf>,
     /// Fixed telemetry instead of cgroup files (tests, non-Linux dev).
     pub mock_health: Option<MockHealth>,
     pub backoff_min: Duration,
@@ -77,6 +84,7 @@ impl AgentConfig {
             workspace: cli.workspace,
             cgroup_root: cli.cgroup_root,
             heartbeat: Duration::from_millis(cli.heartbeat_ms.max(100)),
+            hc_socket: Some(PathBuf::from(cli.hc_socket)).filter(|p| !p.as_os_str().is_empty()),
             mock_health: None,
             backoff_min: Duration::from_millis(250),
             backoff_max: Duration::from_secs(10),

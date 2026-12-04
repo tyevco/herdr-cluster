@@ -41,6 +41,18 @@ pub enum StreamHeader {
     ProxyUds,
     /// Splice to herdr-core with a framed `terminal.attach` for `session_id` already issued.
     PtyAttach { session_id: String, cols: u16, rows: u16 },
+    /// Opened by the agent: an `hc` client inside this pod, served by the
+    /// cluster's frontend as if it had dialed the client listener. The cluster
+    /// knows the pod from the connection, so bare `tN` references resolve
+    /// against this pod first.
+    ClientRpc {
+        /// The local terminal the client runs in, found from its process tree.
+        /// hc names its caller `ppid:N` when it talks to another core's socket,
+        /// and a core only honours that from a connection inside the caller's
+        /// process tree, which a forwarded one never is. The terminal id is
+        /// what the cluster passes on instead.
+        caller_terminal: Option<String>,
+    },
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {

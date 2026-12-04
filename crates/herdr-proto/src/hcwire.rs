@@ -232,7 +232,7 @@ pub fn qualify_addresses(v: &mut Value, pod: &str) {
 pub fn localize_params(params: &mut Value, pod: &str) {
     if let Value::Object(m) = params {
         let prefix = format!("{pod}/");
-        for k in ["terminal", "children_of", "caller"] {
+        for k in ["terminal", "children_of", "caller", "parent"] {
             if let Some(Value::String(s)) = m.get_mut(k) {
                 if let Some(rest) = s.strip_prefix(&prefix) {
                     *s = rest.to_string();

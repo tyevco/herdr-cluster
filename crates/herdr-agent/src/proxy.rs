@@ -140,9 +140,9 @@ pub async fn serve_stream(mut stream: MuxStream, header: StreamHeader, core: &Co
             c.flush().await?;
             splice(&mut stream, &mut c).await
         }
-        StreamHeader::Control { .. } => Err(std::io::Error::new(
+        StreamHeader::Control { .. } | StreamHeader::ClientRpc { .. } => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "control header on a cluster-opened stream",
+            "agent-side header on a cluster-opened stream",
         )),
     }
 }

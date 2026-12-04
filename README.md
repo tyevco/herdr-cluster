@@ -74,13 +74,42 @@ idle with no pending placements, and cluster memory must be under 35%. The clust
 sends `SetDrain(true)`, waits for the agent's `DrainAck` plus 3 s, re-checks that the
 pod is still idle, and only then lowers `replicas`.
 
+## `hc` inside a worker pod
+
+A session on a pod that runs `hc` (an orchestrator starting sub-agents, say)
+reaches the whole cluster, not only its own pod's core:
+
+```
+hc (in a terminal) ─► hc shim ─► herdr-agent /run/herdr/hc.sock
+   ─► ClientRpc stream on the agent's authenticated link ─► cluster frontend
+```
+
+* **The shim** (`deploy/hc-shim.sh`, installed as `hc`) sets `HC_SOCKET` to the
+  agent's socket only inside a terminal (`HC_TERMINAL_ID` is set). The
+  entrypoint's `hc server start` and the agent's own `hc connect` still reach
+  the local core. `HC_LOCAL=1` forces the local core for one call.
+* **Placement:** `hc run` without `--on` stays on the caller's pod (same
+  volume, same uncommitted work) while that pod passes the scheduler's
+  filters, and is scheduled like any other run when it doesn't.
+* **Bare references:** `t3` or a name means this pod's terminal when it has
+  one; otherwise the usual cluster-wide lookup. Answers use `pod/tN`.
+* **Parent links:** hc names its caller `ppid:N` on a foreign socket, and a core
+  only honours that from inside the caller's process tree. The agent maps the
+  client's pid (from the socket) up its parents to the terminal that runs it
+  and passes that terminal id instead. A run that spills to another pod starts
+  without a parent, so it does not end with the caller's program.
+
+The agent serves the socket at `HERDR_HC_SOCKET` (default
+`/run/herdr/hc.sock`, mode 0600; empty turns it off). While the cluster link is
+down, a client waits up to 5 s and is then refused.
+
 ## Build and test
 
 Linux is the target. On this Windows machine there is no MSVC linker, so build in WSL:
 
 ```sh
 cargo build --workspace
-cargo test --workspace          # 43 unit + 5 end-to-end tests (mock herdr-cores, real agents)
+cargo test --workspace          # 42 unit + 7 end-to-end tests (mock herdr-cores, real agents)
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 

@@ -99,8 +99,26 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
     });
     shared.registry.set_abort(&pod, conn_id, reader.abort_handle());
 
-    // Streams the agent opens later are not expected; drain them.
-    let drain_inbound = tokio::spawn(async move { while inbound.recv().await.is_some() {} });
+    // Streams the agent opens later: `hc` clients inside the pod.
+    let s3 = shared.clone();
+    let pod3 = pod.clone();
+    let drain_inbound = tokio::spawn(async move {
+        while let Some(mut s) = inbound.recv().await {
+            let shared = s3.clone();
+            let pod = pod3.clone();
+            tokio::spawn(async move {
+                match read_msg::<_, StreamHeader>(&mut s).await {
+                    Ok(Some(StreamHeader::ClientRpc { caller_terminal })) => {
+                        let origin = crate::frontend::Origin { pod, caller_terminal };
+                        crate::frontend::serve_conn_from(s, shared, Some(origin)).await;
+                    }
+                    Ok(Some(other)) => tracing::warn!(%pod, "unexpected agent stream {other:?}"),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(%pod, "bad agent stream header: {e}"),
+                }
+            });
+        }
+    });
 
     let _ = reader.await;
     writer.abort();
