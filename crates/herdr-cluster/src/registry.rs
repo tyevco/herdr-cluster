@@ -65,8 +65,9 @@ impl PodEntry {
         }
     }
 
-    fn view(&self, now: Instant) -> PodView {
+    fn view(&self, now: Instant, accounts: &BTreeMap<String, AccountState>) -> PodView {
         PodView {
+            account_healthy: accounts.get(&self.pod).is_none_or(|a| a.healthy),
             pod: self.pod.clone(),
             health: self.health.clone(),
             heartbeat_age: self.last_heartbeat.map(|t| now.duration_since(t)),
@@ -97,8 +98,20 @@ impl Drop for Reservation {
     }
 }
 
+/// What cluster-swap's pod annotations say about a pod's Claude account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountState {
+    /// `cluster-swap.dev/account-healthy`.
+    pub healthy: bool,
+    /// `cluster-swap.dev/active-account`, the leased slot.
+    pub account: Option<String>,
+}
+
 pub struct Registry {
     pods: RwLock<BTreeMap<String, PodEntry>>,
+    /// Kept apart from `pods`: a pod is annotated before its agent connects
+    /// and after it reconnects. Lock order: `pods`, then `accounts`.
+    accounts: RwLock<BTreeMap<String, AccountState>>,
     next_conn: AtomicU64,
     changes: watch::Sender<u64>,
     me: std::sync::Weak<Registry>,
@@ -108,6 +121,7 @@ impl Registry {
     pub fn new() -> Arc<Self> {
         Arc::new_cyclic(|me| Registry {
             pods: RwLock::new(BTreeMap::new()),
+            accounts: RwLock::new(BTreeMap::new()),
             next_conn: AtomicU64::new(1),
             changes: watch::channel(0).0,
             me: me.clone(),
@@ -125,6 +139,26 @@ impl Registry {
 
     fn bump(&self) {
         self.changes.send_modify(|g| *g += 1);
+    }
+
+    /// Record a pod's account annotations; `None` forgets the pod (deleted,
+    /// or never annotated). Waiting runs re-check when it changes.
+    pub fn set_account(&self, pod: &str, state: Option<AccountState>) {
+        let mut accounts = self.accounts.write().expect("accounts lock");
+        let changed = match state {
+            Some(s) => accounts.insert(pod.to_string(), s.clone()) != Some(s),
+            None => accounts.remove(pod).is_some(),
+        };
+        drop(accounts);
+        if changed {
+            self.bump();
+        }
+    }
+
+    /// Pods cluster-swap reports as waiting for an account.
+    pub fn waiting_for_account(&self) -> Vec<String> {
+        let accounts = self.accounts.read().expect("accounts lock");
+        accounts.iter().filter(|(_, a)| !a.healthy).map(|(p, _)| p.clone()).collect()
     }
 
     /// Register a connection, replacing (and aborting) an older one for the same pod.
@@ -187,7 +221,9 @@ impl Registry {
 
     pub fn views(&self) -> Vec<PodView> {
         let now = Instant::now();
-        self.pods.read().expect("registry lock").values().map(|p| p.view(now)).collect()
+        let pods = self.pods.read().expect("registry lock");
+        let accounts = self.accounts.read().expect("accounts lock");
+        pods.values().map(|p| p.view(now, &accounts)).collect()
     }
 
     /// Pick a pod for `req` and hold a pending slot on it.
@@ -199,7 +235,9 @@ impl Registry {
             for p in pods.values_mut() {
                 p.pending.retain(|e| *e > now);
             }
-            let views: Vec<PodView> = pods.values().map(|p| p.view(now)).collect();
+            let accounts = self.accounts.read().expect("accounts lock");
+            let views: Vec<PodView> = pods.values().map(|p| p.view(now, &accounts)).collect();
+            drop(accounts);
             let pod = select_pod(&views, req, cfg)?;
             pods.get_mut(&pod)?.pending.push(slot);
             pod
@@ -216,7 +254,8 @@ impl Registry {
             let mut pods = self.pods.write().expect("registry lock");
             let p = pods.get_mut(pod)?;
             p.pending.retain(|e| *e > now);
-            if !crate::scheduler::eligible(&p.view(now), cfg) {
+            let view = p.view(now, &self.accounts.read().expect("accounts lock"));
+            if !crate::scheduler::eligible(&view, cfg) {
                 return None;
             }
             p.pending.push(slot);
@@ -258,10 +297,12 @@ impl Registry {
     pub fn summary(&self) -> serde_json::Value {
         let now = Instant::now();
         let pods = self.pods.read().expect("registry lock");
+        let accounts = self.accounts.read().expect("accounts lock");
         serde_json::Value::Array(
             pods.values()
                 .map(|p| {
-                    let v = p.view(now);
+                    let v = p.view(now, &accounts);
+                    let account = accounts.get(&p.pod);
                     serde_json::json!({
                         "pod": p.pod,
                         "node": p.node,
@@ -270,6 +311,7 @@ impl Registry {
                         "heartbeat_age_ms": v.heartbeat_age.map(|a| a.as_millis() as u64),
                         "drain": match p.drain { DrainState::Active => "active", DrainState::Requested(_) => "requested", DrainState::Acked(_) => "acked" },
                         "pending": v.pending,
+                        "account": account.map(|a| serde_json::json!({"healthy": a.healthy, "slot": a.account})),
                         "health": p.health.as_ref().map(|h| serde_json::json!({
                             "mem_used_bytes": h.mem_used_bytes,
                             "mem_limit_bytes": h.mem_limit_bytes,

@@ -82,6 +82,116 @@ impl Scaler for MemScaler {
     }
 }
 
+/// cluster-swap's pod annotations (see its `cluster-swap-proto` keys).
+pub const ACCOUNT_HEALTHY: &str = "cluster-swap.dev/account-healthy";
+pub const ACTIVE_ACCOUNT: &str = "cluster-swap.dev/active-account";
+
+/// A pod's account state from its annotations; `None` when cluster-swap does
+/// not manage it. Only an explicit `"false"` is unhealthy.
+pub fn account_state(annotations: &std::collections::BTreeMap<String, String>) -> Option<crate::registry::AccountState> {
+    let healthy = annotations.get(ACCOUNT_HEALTHY)?;
+    Some(crate::registry::AccountState {
+        healthy: healthy.trim() != "false",
+        account: annotations.get(ACTIVE_ACCOUNT).cloned(),
+    })
+}
+
+/// Turns pod watch events into account-state updates for the registry.
+/// Kept free of I/O so the relist handling can be tested without an API server.
+#[cfg(feature = "k8s")]
+pub struct AccountTracker {
+    statefulset: String,
+    /// Worker pods with state in the registry.
+    seen: std::collections::BTreeSet<String>,
+    /// Pods listed so far in a relist (`Init` .. `InitDone`).
+    relist: std::collections::BTreeSet<String>,
+}
+
+#[cfg(feature = "k8s")]
+impl AccountTracker {
+    pub fn new(statefulset: impl Into<String>) -> Self {
+        AccountTracker { statefulset: statefulset.into(), seen: Default::default(), relist: Default::default() }
+    }
+
+    /// The registry updates one event calls for: `(pod, state)`, where `None`
+    /// forgets the pod.
+    pub fn handle(
+        &mut self,
+        ev: kube::runtime::watcher::Event<k8s_openapi::api::core::v1::Pod>,
+    ) -> Vec<(String, Option<crate::registry::AccountState>)> {
+        use kube::runtime::watcher::Event;
+        match ev {
+            Event::Apply(pod) => self.apply(&pod, false).into_iter().collect(),
+            Event::InitApply(pod) => self.apply(&pod, true).into_iter().collect(),
+            Event::Delete(pod) => match pod.metadata.name {
+                Some(name) if self.seen.remove(&name) => vec![(name, None)],
+                _ => vec![],
+            },
+            Event::Init => {
+                self.relist.clear();
+                vec![]
+            }
+            Event::InitDone => {
+                // Pods that vanished while the watch was down.
+                let gone: Vec<_> = self.seen.difference(&self.relist).cloned().collect();
+                self.seen = std::mem::take(&mut self.relist);
+                gone.into_iter().map(|p| (p, None)).collect()
+            }
+        }
+    }
+
+    fn apply(
+        &mut self,
+        pod: &k8s_openapi::api::core::v1::Pod,
+        relisting: bool,
+    ) -> Option<(String, Option<crate::registry::AccountState>)> {
+        let name = pod.metadata.name.clone()?;
+        ordinal(&self.statefulset, &name)?;
+        let state = pod.metadata.annotations.as_ref().and_then(account_state);
+        if relisting {
+            self.relist.insert(name.clone());
+        } else {
+            self.seen.insert(name.clone());
+        }
+        Some((name, state))
+    }
+}
+
+/// Follows the worker pods' cluster-swap annotations into the registry, so
+/// the scheduler skips a pod waiting for a Claude account. Runs until the
+/// task is dropped; the watcher retries on its own after API errors.
+#[cfg(feature = "k8s")]
+pub async fn watch_accounts(shared: Arc<Shared>, namespace: String, statefulset: String) {
+    use futures::StreamExt;
+    use k8s_openapi::api::core::v1::Pod;
+    use kube::runtime::watcher;
+
+    let client = match kube::Client::try_default().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("no Kubernetes client ({e:#}); account health is not followed");
+            return;
+        }
+    };
+    let api: kube::Api<Pod> = kube::Api::namespaced(client, &namespace);
+    let mut tracker = AccountTracker::new(statefulset.clone());
+    let mut events = watcher(api, watcher::Config::default()).boxed();
+    tracing::info!(%namespace, %statefulset, "following cluster-swap account annotations");
+    while let Some(ev) = events.next().await {
+        match ev {
+            Ok(ev) => {
+                for (pod, state) in tracker.handle(ev) {
+                    if state.as_ref().is_some_and(|s| !s.healthy) {
+                        tracing::info!(%pod, "pod is waiting for a Claude account; not placing runs on it");
+                    }
+                    shared.registry.set_account(&pod, state);
+                }
+            }
+            Err(e) => tracing::warn!("pod watch: {e}"),
+        }
+    }
+}
+
 /// `herdr-worker-3` -> 3.
 pub fn ordinal(statefulset: &str, pod: &str) -> Option<i32> {
     pod.strip_prefix(statefulset)?.strip_prefix('-')?.parse().ok()
@@ -116,6 +226,14 @@ pub async fn scale_up(
     last_up: &mut Option<Instant>,
 ) -> anyhow::Result<bool> {
     if last_up.map(|t| t.elapsed() < cfg.cooldown).unwrap_or(false) {
+        return Ok(false);
+    }
+    // A pod already waiting for a Claude account means cluster-swap's pool is
+    // spent: a new pod would wait too, and that one gets the next free account.
+    let waiting = shared.registry.waiting_for_account();
+    if !waiting.is_empty() {
+        tracing::info!(?waiting, "runs are queued but pods are waiting for Claude accounts; not scaling up");
+        shared.set_scaler_status(json!({"enabled": true, "last": "held: pods waiting for accounts", "waiting": waiting}));
         return Ok(false);
     }
     let r = scaler.replicas().await?;
@@ -206,5 +324,54 @@ mod tests {
         assert_eq!(ordinal("herdr-worker", "herdr-worker-3"), Some(3));
         assert_eq!(ordinal("herdr-worker", "herdr-worker-x"), None);
         assert_eq!(ordinal("herdr-worker", "other-1"), None);
+    }
+}
+
+#[cfg(all(test, feature = "k8s"))]
+mod account_tests {
+    use super::*;
+    use crate::registry::AccountState;
+    use k8s_openapi::api::core::v1::Pod;
+    use kube::runtime::watcher::Event;
+
+    fn pod(name: &str, healthy: Option<&str>) -> Pod {
+        let mut p = Pod::default();
+        p.metadata.name = Some(name.into());
+        if let Some(h) = healthy {
+            p.metadata.annotations = Some([(ACCOUNT_HEALTHY.to_string(), h.to_string())].into());
+        }
+        p
+    }
+
+    fn state(healthy: bool) -> Option<AccountState> {
+        Some(AccountState { healthy, account: None })
+    }
+
+    #[test]
+    fn follows_worker_pods_only() {
+        let mut t = AccountTracker::new("herdr-worker");
+        assert_eq!(t.handle(Event::Apply(pod("herdr-worker-0", Some("false")))), [("herdr-worker-0".into(), state(false))]);
+        assert_eq!(t.handle(Event::Apply(pod("herdr-worker-0", Some("true")))), [("herdr-worker-0".into(), state(true))]);
+        // Not a worker: the controller, or another StatefulSet.
+        assert!(t.handle(Event::Apply(pod("cluster-swap-controller-7d9", Some("false")))).is_empty());
+        assert!(t.handle(Event::Apply(pod("herdr-cluster-0", Some("false")))).is_empty());
+        // Annotation removed (cluster-swap uninstalled): forget the state.
+        assert_eq!(t.handle(Event::Apply(pod("herdr-worker-0", None))), [("herdr-worker-0".into(), None)]);
+        assert_eq!(t.handle(Event::Delete(pod("herdr-worker-0", None))), [("herdr-worker-0".into(), None)]);
+        assert!(t.handle(Event::Delete(pod("herdr-worker-0", None))).is_empty());
+    }
+
+    #[test]
+    fn a_relist_forgets_pods_deleted_while_the_watch_was_down() {
+        let mut t = AccountTracker::new("herdr-worker");
+        t.handle(Event::Apply(pod("herdr-worker-0", Some("true"))));
+        t.handle(Event::Apply(pod("herdr-worker-1", Some("false"))));
+
+        assert!(t.handle(Event::Init).is_empty());
+        assert_eq!(t.handle(Event::InitApply(pod("herdr-worker-0", Some("false")))), [("herdr-worker-0".into(), state(false))]);
+        assert_eq!(t.handle(Event::InitDone), [("herdr-worker-1".into(), None)]);
+        // After the relist, worker-1 is no longer tracked.
+        assert!(t.handle(Event::Delete(pod("herdr-worker-1", None))).is_empty());
+        assert_eq!(t.handle(Event::Delete(pod("herdr-worker-0", None))), [("herdr-worker-0".into(), None)]);
     }
 }
