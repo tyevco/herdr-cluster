@@ -133,7 +133,35 @@ agent Service, a Tailscale-only client Service, and a worker StatefulSet with a
 `/workspace` PVC per pod. Images come from `deploy/Dockerfile.worker` (static musl
 `herdr-agent`, hc, git, Node, Claude Code, Codex) and `deploy/Dockerfile.cluster`.
 
-**Security:** agents must present `HERDR_CLUSTER_TOKEN`. The client listener has no
-auth of its own: expose it only on the tailnet (as the manifest does), never through
-a public LoadBalancer.
+## Security
+
+**Agent identity** (`--auth`, env `AUTH_MODE`):
+
+* `k8s` (the default with Kubernetes): each worker pod runs as the
+  `herdr-worker` ServiceAccount and gets a projected token with audience
+  `herdr-cluster`. The agent reads it from `HERDR_CLUSTER_TOKEN_FILE` on every
+  connection (the kubelet rotates it) and sends it in the handshake. The
+  cluster checks it with a `TokenReview` and takes the pod name from the token
+  (`authentication.kubernetes.io/pod-name`). The agent's own claim must match
+  it, and the pod must be a current pod of the worker StatefulSet (the cluster
+  watches them). Verdicts are cached for a minute by the token's SHA-256. The
+  cluster's ServiceAccount needs `create` on
+  `authentication.k8s.io/tokenreviews`. `--worker-service-account` (env
+  `WORKER_SERVICE_ACCOUNT`, default `herdr-worker`) names the workers'
+  ServiceAccount.
+* `shared` (the default with `--no-k8s`): agents present `HERDR_CLUSTER_TOKEN`
+  and name their own pod. For development and tests; never give the shared
+  token to worker pods.
+
+A newer verified connection for a pod replaces the old one: only that pod
+holds a token for its name, so it is the pod's agent reconnecting before its
+old link timed out. The scheduler trusts telemetry only from verified pods.
+
+**Version and features** reported to clients come from the workers' cores:
+the oldest version among them (or `--core-version`, env `HERDR_CORE_VERSION`),
+and only the features every one of them announces.
+
+The agent link is plain TCP inside the cluster network; TLS on it is not done
+yet. The client listener has no auth of its own: expose it only on the tailnet,
+never through a public LoadBalancer.
 # herdr-cluster

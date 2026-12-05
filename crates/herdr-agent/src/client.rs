@@ -79,12 +79,13 @@ async fn session(
     mut repos_rx: tokio::sync::watch::Receiver<Vec<RepoInfo>>,
     link: &tokio::sync::watch::Sender<Option<herdr_proto::MuxOpener>>,
 ) -> anyhow::Result<()> {
+    let token = cfg.token.read()?;
     let mut tcp = tokio::net::TcpStream::connect(&cfg.cluster_addr).await?;
     tcp.set_nodelay(true)?;
     write_msg(
         &mut tcp,
         &Handshake {
-            token: cfg.token.clone(),
+            token,
             protocol: CONTROL_PROTOCOL,
         },
     )

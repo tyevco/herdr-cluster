@@ -56,7 +56,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub no_client_sock: bool,
 
-    /// Shared token agents must present.
+    /// The shared token: what agents present in `--auth shared` mode
+    /// (development, tests). Never give it to worker pods.
     #[arg(
         long,
         env = "HERDR_CLUSTER_TOKEN",
@@ -64,6 +65,22 @@ pub struct ServeArgs {
         default_value = ""
     )]
     pub token: String,
+
+    /// How agents prove which pod they are: `k8s` (projected ServiceAccount
+    /// tokens checked with TokenReview; the default with Kubernetes) or
+    /// `shared` (the shared token; the default with `--no-k8s`).
+    #[arg(long, env = "AUTH_MODE", value_enum)]
+    pub auth: Option<crate::auth::AuthMode>,
+
+    /// The ServiceAccount worker pods run as: a name in `--namespace`, or a
+    /// full `system:serviceaccount:<ns>:<name>`.
+    #[arg(long, env = "WORKER_SERVICE_ACCOUNT", default_value = "herdr-worker")]
+    pub worker_service_account: String,
+
+    /// The herdr-core version this cluster reports to clients. Default: the
+    /// oldest version among the connected workers' cores.
+    #[arg(long, env = "HERDR_CORE_VERSION")]
+    pub core_version: Option<String>,
 
     /// redb state file (session WAL, docs).
     #[arg(
@@ -124,6 +141,14 @@ pub struct ClusterConfig {
     pub client_listen: Option<String>,
     pub client_sock: Option<PathBuf>,
     pub token: String,
+    pub auth: crate::auth::AuthMode,
+    /// Full username of the workers' ServiceAccount.
+    pub worker_service_account: String,
+    /// Reported herdr-core version; `None` follows the workers.
+    pub core_version: Option<String>,
+    /// Where the worker pods live: their namespace and StatefulSet.
+    pub namespace: String,
+    pub statefulset: String,
     pub db: PathBuf,
     pub name: String,
     pub core_id: Option<String>,
@@ -137,7 +162,20 @@ pub struct ClusterConfig {
 
 impl ClusterConfig {
     pub fn from_args(a: ServeArgs) -> Self {
+        use crate::auth::AuthMode;
         ClusterConfig {
+            auth: a.auth.unwrap_or(if a.no_k8s {
+                AuthMode::Shared
+            } else {
+                AuthMode::K8s
+            }),
+            worker_service_account: crate::auth::service_account_username(
+                &a.worker_service_account,
+                &a.namespace,
+            ),
+            core_version: a.core_version.filter(|v| !v.is_empty()),
+            namespace: a.namespace.clone(),
+            statefulset: a.statefulset.clone(),
             agent_listen: a.agent_listen,
             client_listen: a.client_listen,
             client_sock: if a.no_client_sock {
@@ -182,6 +220,11 @@ impl ClusterConfig {
             client_listen: Some("127.0.0.1:0".into()),
             client_sock: None,
             token: "test-token".into(),
+            auth: crate::auth::AuthMode::Shared,
+            worker_service_account: "system:serviceaccount:herdr:herdr-worker".into(),
+            core_version: None,
+            namespace: "herdr".into(),
+            statefulset: "herdr-worker".into(),
             db,
             name: "herdr-cluster".into(),
             core_id: None,

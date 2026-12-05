@@ -32,6 +32,9 @@ pub struct PodEntry {
     pub repos: Vec<RepoInfo>,
     pub sessions: Vec<RemoteSession>,
     pub drain: DrainState,
+    /// What this pod's core said in `hello`.
+    pub core_version: Option<String>,
+    pub core_features: Option<Vec<String>>,
     /// Expiry instants of pending placements.
     pending: Vec<Instant>,
     /// Aborts the connection task.
@@ -60,6 +63,8 @@ impl PodEntry {
             repos: Vec::new(),
             sessions: Vec::new(),
             drain: DrainState::Active,
+            core_version: None,
+            core_features: None,
             pending: Vec::new(),
             abort: None,
         }
@@ -112,6 +117,9 @@ pub struct Registry {
     /// Kept apart from `pods`: a pod is annotated before its agent connects
     /// and after it reconnects. Lock order: `pods`, then `accounts`.
     accounts: RwLock<BTreeMap<String, AccountState>>,
+    /// The worker StatefulSet's current pods, when the pod watch follows
+    /// them; `None` admits any pod name (no Kubernetes).
+    members: RwLock<Option<std::collections::BTreeSet<String>>>,
     next_conn: AtomicU64,
     changes: watch::Sender<u64>,
     me: std::sync::Weak<Registry>,
@@ -122,6 +130,7 @@ impl Registry {
         Arc::new_cyclic(|me| Registry {
             pods: RwLock::new(BTreeMap::new()),
             accounts: RwLock::new(BTreeMap::new()),
+            members: RwLock::new(None),
             next_conn: AtomicU64::new(1),
             changes: watch::channel(0).0,
             me: me.clone(),
@@ -153,6 +162,50 @@ impl Registry {
         if changed {
             self.bump();
         }
+    }
+
+    /// The worker StatefulSet's pods; `None` stops checking.
+    pub fn set_members(&self, pods: Option<std::collections::BTreeSet<String>>) {
+        *self.members.write().expect("members lock") = pods;
+    }
+
+    /// Whether `pod` is a current pod of the worker StatefulSet (always,
+    /// when membership is not followed).
+    pub fn is_member(&self, pod: &str) -> bool {
+        self.members
+            .read()
+            .expect("members lock")
+            .as_ref()
+            .is_none_or(|m| m.contains(pod))
+    }
+
+    /// Record what `pod`'s core announced in `hello`.
+    pub fn note_core(&self, pod: &str, version: Option<String>, features: Option<Vec<String>>) {
+        let mut pods = self.pods.write().expect("registry lock");
+        if let Some(p) = pods.get_mut(pod) {
+            if version.is_some() {
+                p.core_version = version;
+            }
+            if features.is_some() {
+                p.core_features = features;
+            }
+        }
+    }
+
+    /// The core versions the connected pods announced.
+    pub fn core_versions(&self) -> Vec<String> {
+        let pods = self.pods.read().expect("registry lock");
+        pods.values()
+            .filter_map(|p| p.core_version.clone())
+            .collect()
+    }
+
+    /// The feature lists the connected pods' cores announced.
+    pub fn core_features(&self) -> Vec<Vec<String>> {
+        let pods = self.pods.read().expect("registry lock");
+        pods.values()
+            .filter_map(|p| p.core_features.clone())
+            .collect()
     }
 
     /// Pods cluster-swap reports as waiting for an account.

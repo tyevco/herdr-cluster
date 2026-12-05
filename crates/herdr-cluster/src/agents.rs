@@ -41,25 +41,47 @@ fn token_ok(given: &str, want: &str) -> bool {
     diff == 0
 }
 
+/// Refuse a handshake with `why`, telling the agent.
+async fn refuse(sock: &mut TcpStream, why: String) -> anyhow::Error {
+    write_msg(sock, &HandshakeReply::Rejected(why.clone()))
+        .await
+        .ok();
+    anyhow::anyhow!("rejected agent: {why}")
+}
+
 async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> {
     sock.set_nodelay(true)?;
     let hs: Handshake = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut sock))
         .await??
         .ok_or_else(|| anyhow::anyhow!("closed before handshake"))?;
-    if shared.cfg.token.is_empty() || !token_ok(&hs.token, &shared.cfg.token) {
-        write_msg(&mut sock, &HandshakeReply::Rejected("bad token".into()))
-            .await
-            .ok();
-        anyhow::bail!("rejected agent: bad token");
-    }
     if hs.protocol != CONTROL_PROTOCOL {
-        write_msg(
-            &mut sock,
-            &HandshakeReply::Rejected(format!("protocol {} unsupported", hs.protocol)),
-        )
-        .await
-        .ok();
-        anyhow::bail!("rejected agent: protocol {}", hs.protocol);
+        return Err(refuse(&mut sock, format!("protocol {} unsupported", hs.protocol)).await);
+    }
+    // Who is this? With k8s auth the token names the pod; the agent's own
+    // claim (below) must agree with it.
+    let verified: Option<String> = match &shared.auth {
+        Some(auth) => match auth.pod_for(&hs.token).await {
+            Ok(pod) => Some(pod),
+            Err(why) => return Err(refuse(&mut sock, why).await),
+        },
+        None => {
+            if shared.cfg.token.is_empty() || !token_ok(&hs.token, &shared.cfg.token) {
+                return Err(refuse(&mut sock, "bad token".into()).await);
+            }
+            None
+        }
+    };
+    if let Some(pod) = &verified {
+        if !shared.registry.is_member(pod) {
+            return Err(refuse(
+                &mut sock,
+                format!(
+                    "{pod} is not a pod of the {} StatefulSet",
+                    shared.cfg.statefulset
+                ),
+            )
+            .await);
+        }
     }
     write_msg(&mut sock, &HandshakeReply::Accepted).await?;
 
@@ -76,10 +98,27 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
         other => anyhow::bail!("first stream was not Control: {other:?}"),
     };
     anyhow::ensure!(
-        !pod.is_empty() && !pod.contains('/'),
+        crate::auth::valid_pod_name(&pod),
         "invalid pod name {pod:?}"
     );
+    if let Some(v) = &verified {
+        anyhow::ensure!(
+            &pod == v,
+            "agent with {v}'s token claimed to be {pod:?}; dropped"
+        );
+    }
+    // Without k8s auth the claim is all there is, but it must still name a
+    // worker pod when the pod watch follows them.
+    anyhow::ensure!(
+        shared.registry.is_member(&pod),
+        "{pod} is not a pod of the {} StatefulSet",
+        shared.cfg.statefulset
+    );
 
+    // A newer verified connection for the same pod replaces the old one (see
+    // `Registry::insert`): only that pod holds a token for its name, so the
+    // newcomer is the pod's own agent reconnecting before the old link timed
+    // out, or something already in control of that pod.
     let conn_id = shared.registry.next_conn_id();
     let (ctl_tx, mut ctl_rx) = mpsc::channel::<ClusterToAgent>(32);
     shared.registry.insert(PodEntry::new(

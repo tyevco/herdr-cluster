@@ -13,9 +13,16 @@ pub struct Cli {
     #[arg(long, env = "HERDR_CLUSTER_ADDR", default_value = "herdr-cluster:9477")]
     pub cluster_addr: String,
 
-    /// Shared bearer token for the agent handshake.
+    /// Shared token for the agent handshake (development and tests). In a
+    /// cluster, use `--token-file` instead.
     #[arg(long, env = "HERDR_CLUSTER_TOKEN", hide_env_values = true)]
-    pub token: String,
+    pub token: Option<String>,
+
+    /// The pod's projected ServiceAccount token (audience `herdr-cluster`),
+    /// re-read on every connection because the kubelet rotates it. Takes
+    /// precedence over `--token`.
+    #[arg(long, env = "HERDR_CLUSTER_TOKEN_FILE")]
+    pub token_file: Option<PathBuf>,
 
     /// This pod's name (Downward API `metadata.name`).
     #[arg(long, env = "POD_NAME")]
@@ -51,7 +58,7 @@ pub struct Cli {
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub cluster_addr: String,
-    pub token: String,
+    pub token: TokenSource,
     pub pod_name: String,
     pub node_name: String,
     pub core: CoreTarget,
@@ -74,7 +81,13 @@ impl AgentConfig {
         };
         Ok(AgentConfig {
             cluster_addr: cli.cluster_addr,
-            token: cli.token,
+            token: match (cli.token_file, cli.token) {
+                (Some(f), _) if !f.as_os_str().is_empty() => TokenSource::File(f),
+                (_, Some(t)) if !t.is_empty() => TokenSource::Literal(t),
+                _ => anyhow::bail!(
+                    "set HERDR_CLUSTER_TOKEN_FILE (or HERDR_CLUSTER_TOKEN outside Kubernetes)"
+                ),
+            },
             pod_name,
             node_name: cli.node_name,
             core: match cli.core {
@@ -89,6 +102,34 @@ impl AgentConfig {
             backoff_min: Duration::from_millis(250),
             backoff_max: Duration::from_secs(10),
         })
+    }
+}
+
+/// What the agent presents in the handshake.
+#[derive(Debug, Clone)]
+pub enum TokenSource {
+    Literal(String),
+    /// A projected token file; read again for every connection.
+    File(PathBuf),
+}
+
+impl TokenSource {
+    pub fn read(&self) -> anyhow::Result<String> {
+        match self {
+            TokenSource::Literal(t) => Ok(t.clone()),
+            TokenSource::File(p) => {
+                let t = std::fs::read_to_string(p).map_err(|e| {
+                    anyhow::anyhow!("reading the cluster token {}: {e}", p.display())
+                })?;
+                Ok(t.trim().to_string())
+            }
+        }
+    }
+}
+
+impl From<&str> for TokenSource {
+    fn from(t: &str) -> Self {
+        TokenSource::Literal(t.to_string())
     }
 }
 

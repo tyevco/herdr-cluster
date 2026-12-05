@@ -151,6 +151,11 @@ impl AccountTracker {
         }
     }
 
+    /// The worker pods that exist now, as far as the watch has seen.
+    pub fn members(&self) -> std::collections::BTreeSet<String> {
+        self.seen.union(&self.relist).cloned().collect()
+    }
+
     fn apply(
         &mut self,
         pod: &k8s_openapi::api::core::v1::Pod,
@@ -168,11 +173,12 @@ impl AccountTracker {
     }
 }
 
-/// Follows the worker pods' cluster-swap annotations into the registry, so
+/// Follows the worker pods into the registry: which pods the StatefulSet has
+/// (only they may connect as agents), and their cluster-swap annotations, so
 /// the scheduler skips a pod waiting for a Claude account. Runs until the
 /// task is dropped; the watcher retries on its own after API errors.
 #[cfg(feature = "k8s")]
-pub async fn watch_accounts(shared: Arc<Shared>, namespace: String, statefulset: String) {
+pub async fn watch_pods(shared: Arc<Shared>, namespace: String, statefulset: String) {
     use futures::StreamExt;
     use k8s_openapi::api::core::v1::Pod;
     use kube::runtime::watcher;
@@ -180,14 +186,14 @@ pub async fn watch_accounts(shared: Arc<Shared>, namespace: String, statefulset:
     let client = match kube::Client::try_default().await {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!("no Kubernetes client ({e:#}); account health is not followed");
+            tracing::warn!("no Kubernetes client ({e:#}); worker pods are not followed");
             return;
         }
     };
     let api: kube::Api<Pod> = kube::Api::namespaced(client, &namespace);
     let mut tracker = AccountTracker::new(statefulset.clone());
     let mut events = watcher(api, watcher::Config::default()).boxed();
-    tracing::info!(%namespace, %statefulset, "following cluster-swap account annotations");
+    tracing::info!(%namespace, %statefulset, "following worker pods and their account annotations");
     while let Some(ev) = events.next().await {
         match ev {
             Ok(ev) => {
@@ -197,6 +203,7 @@ pub async fn watch_accounts(shared: Arc<Shared>, namespace: String, statefulset:
                     }
                     shared.registry.set_account(&pod, state);
                 }
+                shared.registry.set_members(Some(tracker.members()));
             }
             Err(e) => tracing::warn!("pod watch: {e}"),
         }
