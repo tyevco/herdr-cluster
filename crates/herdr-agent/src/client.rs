@@ -333,7 +333,13 @@ pub fn remote_session(t: &Value) -> Option<RemoteSession> {
             .unwrap_or_default(),
         cwd: t.get("cwd").and_then(Value::as_str).unwrap_or("").to_string(),
         state: t.get("state").and_then(Value::as_str).unwrap_or("live").to_string(),
-        status: t.get("status").and_then(Value::as_str).map(String::from),
+        // After `hello` (generation 1) the core reports
+        // {"app": "claude-code", "state": "done"}; older clients get "done".
+        status: match t.get("status") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Object(o)) => o.get("state").and_then(Value::as_str).map(String::from),
+            _ => None,
+        },
         exit_code: t.get("exit_code").and_then(Value::as_i64).map(|c| c as i32),
         created_ms: t.get("created_ms").and_then(Value::as_u64).unwrap_or(0),
     })
@@ -393,6 +399,11 @@ mod tests {
         assert_eq!(t.busy_count(), 3, "working, blocked and a plain shell take slots");
         let v = json!({"address":"t9","state":"live","status":"done"});
         assert_eq!(remote_session(&v).unwrap().status.as_deref(), Some("done"));
+        // The shape a core sends after `hello`, which the agent always sends.
+        let v = json!({"address":"t9","state":"live","status":{"app":"claude-code","state":"done"}});
+        assert_eq!(remote_session(&v).unwrap().status.as_deref(), Some("done"));
+        let v = json!({"address":"t9","state":"live","status":null});
+        assert_eq!(remote_session(&v).unwrap().status, None);
     }
 
     #[test]
