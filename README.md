@@ -335,6 +335,15 @@ What a deployment must provide for herdr-cluster:
   person), no capability, or no known role: the client's first request gets
   `data.kind: "unauthenticated"` with the reason, then the connection closes.
   It never falls back to letting a client in.
+
+  `scripts/tailnet-e2e/run.sh` checks this end to end against real tailscaled
+  (v1.106) and a throwaway Headscale (0.29.8; grants need 0.29) in podman: a
+  user and an admin get in with their role, a person without the grant and a
+  tagged node holding it are refused, a PROXY header a client sends itself
+  stays payload, nothing answers on `127.0.0.1`, and stopping tailscaled
+  refuses. On Headscale, a user without an email logs in as the bare user
+  name (`bob`, not `bob@...`), and a tagged pre-auth key must not be combined
+  with `--advertise-tags` (Headscale refuses the login).
 * `none` (the default with `--no-k8s`): every client is an operator. Refused
   at startup with Kubernetes unless `HERDR_INSECURE_CLIENTS=1`. The plain TCP
   listener (`--client-listen`, env `HERDR_CLIENT_LISTEN`) exists only in this
