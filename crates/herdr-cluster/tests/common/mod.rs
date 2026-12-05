@@ -79,6 +79,7 @@ impl MockCore {
                     "cwd": p["cwd"].as_str().unwrap_or("/home/mock"),
                     "name": p["name"].clone(),
                     "labels": p.get("labels").cloned().unwrap_or(json!({})),
+                    "env": p.get("env").cloned().unwrap_or(json!({})),
                     "state": "live", "created_ms": 1, "screen": "exact", "cols": 80, "rows": 24,
                     "parent": p.get("caller").cloned().unwrap_or(Value::Null),
                     "exit_code": null,
