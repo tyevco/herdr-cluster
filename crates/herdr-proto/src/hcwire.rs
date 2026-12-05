@@ -203,9 +203,30 @@ pub fn qualify(pod: &str, local: &str) -> String {
 /// Keys whose string values are terminal addresses in core results and events.
 const ADDRESS_KEYS: &[&str] = &["address", "parent", "terminal", "from", "children_of"];
 
-/// Recursively prefix terminal addresses in a worker's response or event with `pod/`.
-/// `machines` arrays (the worker's own federation) are left alone.
+/// Recursively prefix a worker's own terminal addresses (`t7`) in its response
+/// or event with `pod/`. An address that already holds a `/` names a terminal
+/// on another machine (a dialing core's `<core-id>/t1` as a parent, say) and
+/// is left as it is. `machines` arrays (the worker's own federation) too.
 pub fn qualify_addresses(v: &mut Value, pod: &str) {
+    rewrite_addresses(v, &|s| (!s.contains('/')).then(|| qualify(pod, s)));
+}
+
+/// Prefix cluster addresses (`pod/t7`) with the name a dialing core gave the
+/// cluster (`k3s`), as hc does not re-prefix addresses that hold a `/`. A
+/// reference back to a core's own terminal (`<core-id>/t1`) is left alone:
+/// that core resolves it itself.
+pub fn qualify_for_machine(v: &mut Value, machine: &str) {
+    let own = format!("{machine}/");
+    rewrite_addresses(v, &|s| (!s.starts_with(&own) && !is_core_ref(s)).then(|| qualify(machine, s)));
+}
+
+/// `<32 hex chars>/...`: an address on a core named by its id, not a pod.
+pub fn is_core_ref(addr: &str) -> bool {
+    addr.split_once('/')
+        .is_some_and(|(head, _)| head.len() == 32 && head.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn rewrite_addresses(v: &mut Value, f: &dyn Fn(&str) -> Option<String>) {
     match v {
         Value::Object(m) => {
             for (k, val) in m.iter_mut() {
@@ -214,16 +235,18 @@ pub fn qualify_addresses(v: &mut Value, pod: &str) {
                 }
                 if ADDRESS_KEYS.contains(&k.as_str()) {
                     if let Value::String(s) = val {
-                        if !s.is_empty() && !s.starts_with(&format!("{pod}/")) {
-                            *s = qualify(pod, s);
+                        if !s.is_empty() {
+                            if let Some(n) = f(s) {
+                                *s = n;
+                            }
                         }
                         continue;
                     }
                 }
-                qualify_addresses(val, pod);
+                rewrite_addresses(val, f);
             }
         }
-        Value::Array(a) => a.iter_mut().for_each(|x| qualify_addresses(x, pod)),
+        Value::Array(a) => a.iter_mut().for_each(|x| rewrite_addresses(x, f)),
         _ => {}
     }
 }
@@ -366,6 +389,19 @@ mod tests {
         assert_eq!(v["machines"][0]["address"], "keep");
         qualify_addresses(&mut v, "w0");
         assert_eq!(v["terminal"], "w0/t3", "idempotent");
+
+        // A parent on the core that dialed in keeps its address through both passes.
+        let laptop = "2ba5cdd1599dde185304d497dbfb0b9d/t1fs";
+        let mut r = json!({"address":"t4","parent":laptop});
+        qualify_addresses(&mut r, "w0");
+        assert_eq!(r, json!({"address":"w0/t4","parent":laptop}));
+        qualify_for_machine(&mut r, "k3s");
+        assert_eq!(r, json!({"address":"k3s/w0/t4","parent":laptop}));
+        qualify_for_machine(&mut r, "k3s");
+        assert_eq!(r["address"], "k3s/w0/t4", "idempotent");
+        assert!(is_core_ref(laptop));
+        assert!(!is_core_ref("herdr-worker-0/t1"));
+        assert!(!is_core_ref("t1"));
         let mut p = json!({"terminal":"w0/t3","caller":"other/t1"});
         localize_params(&mut p, "w0");
         assert_eq!(p["terminal"], "t3");
