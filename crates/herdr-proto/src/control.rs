@@ -27,7 +27,13 @@ pub struct NodeHealth {
     pub mem_limit_bytes: u64,
     pub mem_psi_avg10: f32,
     pub cpu_usage_ratio: f32,
+    /// Live terminals: what scale-down checks before removing a pod.
     pub active_sessions: u32,
+    /// Live terminals not sitting idle: an agent that finished its turn
+    /// (status `done` or `idle`) still has a terminal but needs no slot, so
+    /// placement counts only these. `None` from agents that predate it.
+    #[serde(default)]
+    pub busy_sessions: Option<u32>,
     pub draining: bool,
 }
 
@@ -83,6 +89,10 @@ pub struct RemoteSession {
     pub cwd: String,
     /// `live` or `finished`.
     pub state: String,
+    /// What an agent in it is doing (`working`, `idle`, `done`, `blocked`),
+    /// when the core can tell.
+    #[serde(default)]
+    pub status: Option<String>,
     pub exit_code: Option<i32>,
     pub created_ms: u64,
 }
