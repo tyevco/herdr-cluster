@@ -1,6 +1,7 @@
 //! herdr-cluster: one herdr-core endpoint in front of many worker pods.
 
 pub mod agents;
+pub mod auth;
 pub mod config;
 pub mod frontend;
 pub mod k8s;
@@ -10,7 +11,7 @@ pub mod store;
 pub mod upstream;
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{json, Value};
@@ -29,43 +30,37 @@ pub struct Shared {
     pub admission: scheduler::Admission,
     pub started: Instant,
     pub core_id: String,
-    core_version: RwLock<Option<String>>,
-    core_features: RwLock<Option<Vec<String>>>,
+    /// Checks worker tokens (`--auth k8s`); `None` in shared-token mode.
+    pub auth: Option<auth::Authenticator>,
     scaler_status: Mutex<Value>,
 }
 
 impl Shared {
-    /// The herdr-core version the workers run (clients compare versions on `hello`).
+    /// The herdr-core version reported to clients (they compare versions on
+    /// `hello`): `--core-version`, else the oldest the workers' cores run,
+    /// else hc 0.1.23's. One worker cannot raise it for the rest.
     pub fn core_version(&self) -> String {
-        self.core_version
-            .read()
-            .expect("lock")
-            .clone()
+        if let Some(v) = &self.cfg.core_version {
+            return v.clone();
+        }
+        self.registry
+            .core_versions()
+            .into_iter()
+            .min_by_key(|v| version_key(v))
             .unwrap_or_else(|| HC_COMPAT_VERSION.to_string())
     }
 
-    /// The features the workers' cores announce, or hc 0.1.23's until one
-    /// has been heard from.
+    /// The features every connected worker's core announces (a client treats
+    /// a missing one as an older core), or hc 0.1.23's until one has been
+    /// heard from. One worker can take a feature away, never add one.
     pub fn core_features(&self) -> Vec<String> {
-        self.core_features
-            .read()
-            .expect("lock")
-            .clone()
-            .unwrap_or_else(|| frontend::FEATURES.iter().map(|f| f.to_string()).collect())
-    }
-
-    pub fn note_core_features(&self, f: Vec<String>) {
-        let mut cur = self.core_features.write().expect("lock");
-        if cur.as_ref() != Some(&f) {
-            *cur = Some(f);
-        }
-    }
-
-    pub fn note_core_version(&self, v: &str) {
-        let mut cur = self.core_version.write().expect("lock");
-        if cur.as_deref() != Some(v) {
-            *cur = Some(v.to_string());
-        }
+        let mut sets = self.registry.core_features().into_iter();
+        let Some(first) = sets.next() else {
+            return frontend::FEATURES.iter().map(|f| f.to_string()).collect();
+        };
+        sets.fold(first, |acc, s| {
+            acc.into_iter().filter(|f| s.contains(f)).collect()
+        })
     }
 
     pub fn scaler_status(&self) -> Value {
@@ -103,6 +98,13 @@ impl Drop for Running {
     }
 }
 
+/// `0.1.23` -> `[0, 1, 23]`; text that is not a number sorts last.
+fn version_key(v: &str) -> Vec<u64> {
+    v.split(['.', '-', '+'])
+        .map(|p| p.parse().unwrap_or(u64::MAX))
+        .collect()
+}
+
 fn load_core_id(store: &store::Store) -> String {
     const KEY: &str = "__herdr_cluster/core_id";
     if let Ok((Value::String(id), _)) = store.doc_get(KEY) {
@@ -125,14 +127,37 @@ fn load_core_id(store: &store::Store) -> String {
     id
 }
 
-/// Bind listeners and start every background task.
+/// Bind listeners and start every background task (shared-token agents).
 pub async fn start(
     cfg: ClusterConfig,
     scaler: Option<Arc<dyn k8s::Scaler>>,
 ) -> anyhow::Result<Running> {
+    start_with(cfg, scaler, None).await
+}
+
+/// [`start`], with what checks worker tokens in `--auth k8s` mode.
+pub async fn start_with(
+    cfg: ClusterConfig,
+    scaler: Option<Arc<dyn k8s::Scaler>>,
+    reviewer: Option<Box<dyn auth::TokenReviewer>>,
+) -> anyhow::Result<Running> {
     let store = store::Store::open(&cfg.db)?;
     let core_id = cfg.core_id.clone().unwrap_or_else(|| load_core_id(&store));
     let registry = registry::Registry::new();
+    let auth = match cfg.auth {
+        auth::AuthMode::K8s => {
+            let r =
+                reviewer.ok_or_else(|| anyhow::anyhow!("--auth k8s needs a TokenReview client"))?;
+            // Until the pod watch lists the StatefulSet, no pod is a member.
+            registry.set_members(Some(Default::default()));
+            Some(auth::Authenticator::new(
+                r,
+                &cfg.worker_service_account,
+                &cfg.namespace,
+            ))
+        }
+        auth::AuthMode::Shared => None,
+    };
     let admission =
         scheduler::Admission::new(registry.clone(), cfg.sched.clone(), cfg.admission_timeout);
     let shared = Arc::new(Shared {
@@ -141,8 +166,7 @@ pub async fn start(
         admission,
         started: Instant::now(),
         core_id,
-        core_version: RwLock::new(None),
-        core_features: RwLock::new(None),
+        auth,
         scaler_status: Mutex::new(json!({"enabled": scaler.is_some()})),
         cfg,
     });
@@ -217,4 +241,16 @@ pub async fn start(
         client_addr,
         tasks,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_key;
+
+    #[test]
+    fn oldest_version_sorts_first() {
+        let mut v = vec!["0.1.30", "0.1.23", "0.2.0", "junk"];
+        v.sort_by_key(|v| version_key(v));
+        assert_eq!(v, ["0.1.23", "0.1.30", "0.2.0", "junk"]);
+    }
 }

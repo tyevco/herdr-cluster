@@ -39,17 +39,17 @@ pub async fn line_client(shared: &Shared, pod: &str) -> Result<LineClient<MuxStr
                 "hello timed out",
             ))
         })??;
-    if let Some(v) = hello.get("version").and_then(Value::as_str) {
-        shared.note_core_version(v);
-    }
-    if let Some(f) = hello.get("features").and_then(Value::as_array) {
-        shared.note_core_features(
-            f.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect(),
-        );
-    }
+    let version = hello
+        .get("version")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let features = hello.get("features").and_then(Value::as_array).map(|f| {
+        f.iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect()
+    });
+    shared.registry.note_core(pod, version, features);
     Ok(c)
 }
 

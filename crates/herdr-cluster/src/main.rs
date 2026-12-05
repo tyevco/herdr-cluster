@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use clap::Parser;
+use herdr_cluster::auth::AuthMode;
 use herdr_cluster::config::{Cli, ClusterConfig, Command};
 
 #[tokio::main]
@@ -23,26 +24,46 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = ClusterConfig::from_args(args);
-    if cfg.token.is_empty() {
-        anyhow::bail!("HERDR_CLUSTER_TOKEN is required: agents are refused without it");
+    let k8s_auth = cfg.auth == AuthMode::K8s;
+    if !k8s_auth && cfg.token.is_empty() {
+        anyhow::bail!("--auth shared needs HERDR_CLUSTER_TOKEN: agents are refused without it");
     }
+    let reviewer = if k8s_auth {
+        Some(token_reviewer().await?)
+    } else {
+        None
+    };
     let scaler = make_scaler(&cfg).await;
-    let accounts = cfg.scale.clone();
-    let mut running = herdr_cluster::start(cfg, scaler).await?;
+    let watch =
+        (cfg.scale.is_some() || k8s_auth).then(|| (cfg.namespace.clone(), cfg.statefulset.clone()));
+    tracing::info!(auth = ?cfg.auth, "agent authentication");
+    let mut running = herdr_cluster::start_with(cfg, scaler, reviewer).await?;
     #[cfg(feature = "k8s")]
-    if let Some(sc) = accounts {
-        tokio::spawn(herdr_cluster::k8s::watch_accounts(
+    if let Some((namespace, statefulset)) = watch {
+        tokio::spawn(herdr_cluster::k8s::watch_pods(
             running.shared.clone(),
-            sc.namespace,
-            sc.statefulset,
+            namespace,
+            statefulset,
         ));
     }
     #[cfg(not(feature = "k8s"))]
-    let _ = accounts;
+    let _ = watch;
     tokio::select! {
         _ = running.wait() => anyhow::bail!("a listener stopped"),
         _ = tokio::signal::ctrl_c() => Ok(()),
     }
+}
+
+async fn token_reviewer() -> anyhow::Result<Box<dyn herdr_cluster::auth::TokenReviewer>> {
+    #[cfg(feature = "k8s")]
+    {
+        let r = herdr_cluster::auth::KubeTokenReviewer::new()
+            .await
+            .map_err(|e| anyhow::anyhow!("--auth k8s needs a Kubernetes client: {e:#}"))?;
+        Ok(Box::new(r))
+    }
+    #[cfg(not(feature = "k8s"))]
+    anyhow::bail!("built without the k8s feature: use --auth shared")
 }
 
 async fn make_scaler(cfg: &ClusterConfig) -> Option<Arc<dyn herdr_cluster::k8s::Scaler>> {
