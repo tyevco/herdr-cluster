@@ -276,6 +276,19 @@ pub fn record(
 ) -> crate::store::Result<()> {
     let id = format!("{pod}/{}", s.address);
     let existing = shared.store.get(&id)?;
+    // The same address with another creation time is a new terminal (the
+    // pod's core restarted and counts from t1 again): it inherits nothing,
+    // above all not the old one's place in someone's run tree.
+    // The old row goes the usual way: its children move up to its parent.
+    let existing = match existing {
+        Some(e)
+            if e.core_created_ms != 0 && s.created_ms != 0 && e.core_created_ms != s.created_ms =>
+        {
+            shared.store.remove(&id)?;
+            None
+        }
+        e => e,
+    };
     let repo_remote = existing
         .as_ref()
         .and_then(|e| e.repo_remote.clone())
@@ -294,6 +307,13 @@ pub fn record(
             .map(|e| e.created_at)
             .unwrap_or(if s.created_ms > 0 { s.created_ms } else { now }),
         updated_at: now,
+        parent: existing.as_ref().and_then(|e| e.parent.clone()),
+        started_by: existing.as_ref().and_then(|e| e.started_by.clone()),
+        core_created_ms: if s.created_ms > 0 {
+            s.created_ms
+        } else {
+            existing.as_ref().map(|e| e.core_created_ms).unwrap_or(0)
+        },
     };
     if existing.as_ref() != Some(&p) {
         shared.store.upsert(&p)?;

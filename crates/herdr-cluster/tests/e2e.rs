@@ -406,6 +406,39 @@ async fn k8s_tokens_name_the_pod() {
     honest.abort();
 }
 
+/// A bare name two pods answer to is refused, not routed to whichever pod
+/// answered first: otherwise a pod could capture calls by taking a name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_on_two_pods_is_ambiguous() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cluster(&dir).await;
+    let w0 = worker(&c, "herdr-worker-0", None, 0.1).await;
+    let w1 = worker(&c, "herdr-worker-1", None, 0.1).await;
+    until_ready(&c, "herdr-worker-0", 0).await;
+    until_ready(&c, "herdr-worker-1", 0).await;
+    let mut cl = Client::connect(c.client_addr.unwrap()).await;
+    for pod in ["herdr-worker-0", "herdr-worker-1"] {
+        let r = cl
+            .call(
+                "terminal.run",
+                json!({"argv": ["bash"], "on": pod, "name": "build"}),
+            )
+            .await;
+        result(&r);
+    }
+    let r = cl.call("terminal.read", json!({"terminal": "build"})).await;
+    assert_eq!(r["error"]["data"]["kind"], "ambiguous", "{r}");
+    // `t1` is on both pods too.
+    let r = cl.call("terminal.read", json!({"terminal": "t1"})).await;
+    assert_eq!(r["error"]["data"]["kind"], "ambiguous", "{r}");
+    let r = cl
+        .call("terminal.read", json!({"terminal": "herdr-worker-1/build"}))
+        .await;
+    assert_eq!(result(&r)["text"], "screen of t1");
+    w0.task.abort();
+    w1.task.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn saturated_pods_are_skipped_and_runs_queue() {
     let dir = tempfile::tempdir().unwrap();

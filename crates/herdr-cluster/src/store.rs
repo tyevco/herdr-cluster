@@ -31,7 +31,24 @@ pub struct PersistedSession {
     pub state: SessionState,
     pub created_at: u64,
     pub updated_at: u64,
+    /// The terminal that started this one through the cluster (`pod/tN`),
+    /// recorded at `terminal.run` from an in-pod `hc`. An in-pod client
+    /// reaches only its own terminal and what descends from it.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Who the task is for (`Name <email>`), as the cluster set it at run
+    /// time; sub-agents inherit it from here, not from labels a pod reports.
+    #[serde(default)]
+    pub started_by: Option<String>,
+    /// `created_ms` as the pod's core reported it (0: unknown). A different
+    /// value under the same address is a new terminal (the core restarted),
+    /// which inherits nothing from the old row.
+    #[serde(default)]
+    pub core_created_ms: u64,
 }
+
+/// Longest parent chain followed; deeper trees are cut off.
+pub const MAX_TREE_DEPTH: usize = 64;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredDoc {
@@ -65,6 +82,23 @@ db_err!(
 );
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// Point every child of `old` at `new`.
+fn reparent(t: &mut redb::Table<&str, &[u8]>, old: &str, new: Option<&str>) -> Result<()> {
+    let mut moved = Vec::new();
+    for row in t.iter()? {
+        let (k, v) = row?;
+        let s: PersistedSession = rmp_serde::from_slice(v.value())?;
+        if s.parent.as_deref() == Some(old) {
+            moved.push((k.value().to_string(), s));
+        }
+    }
+    for (k, mut s) in moved {
+        s.parent = new.filter(|n| *n != k).map(String::from);
+        t.insert(k.as_str(), rmp_serde::to_vec_named(&s)?.as_slice())?;
+    }
+    Ok(())
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -108,11 +142,79 @@ impl Store {
         }
     }
 
+    /// Remove a session. Its children move up to its parent, so a run tree
+    /// stays connected when a terminal in the middle of it goes away.
     pub fn remove(&self, id: &str) -> Result<bool> {
         let tx = self.db.begin_write()?;
-        let existed = tx.open_table(SESSIONS)?.remove(id)?.is_some();
+        let existed;
+        {
+            let mut t = tx.open_table(SESSIONS)?;
+            let removed: Option<PersistedSession> = match t.remove(id)? {
+                Some(v) => Some(rmp_serde::from_slice(v.value())?),
+                None => None,
+            };
+            existed = removed.is_some();
+            if let Some(removed) = removed {
+                reparent(&mut t, id, removed.parent.as_deref())?;
+            }
+        }
         tx.commit()?;
         Ok(existed)
+    }
+
+    /// Children of `old` become children of `new` (a resumed session takes
+    /// its predecessor's place in the tree).
+    pub fn adopt_children(&self, old: &str, new: &str) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        reparent(&mut tx.open_table(SESSIONS)?, old, Some(new))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record who started `id` and for whom.
+    pub fn set_lineage(
+        &self,
+        id: &str,
+        parent: Option<String>,
+        started_by: Option<String>,
+    ) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(SESSIONS)?;
+            let cur: Option<PersistedSession> = match t.get(id)? {
+                Some(v) => Some(rmp_serde::from_slice(v.value())?),
+                None => None,
+            };
+            if let Some(mut s) = cur {
+                // A terminal is never its own ancestor.
+                s.parent = parent.filter(|p| p != id);
+                s.started_by = started_by;
+                t.insert(id, rmp_serde::to_vec_named(&s)?.as_slice())?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether `target` is `root` or descends from it.
+    pub fn in_tree(&self, root: &str, target: &str) -> Result<bool> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(SESSIONS)?;
+        let mut cur = target.to_string();
+        for _ in 0..MAX_TREE_DEPTH {
+            if cur == root {
+                return Ok(true);
+            }
+            let next = match t.get(cur.as_str())? {
+                Some(v) => rmp_serde::from_slice::<PersistedSession>(v.value())?.parent,
+                None => None,
+            };
+            match next {
+                Some(p) => cur = p,
+                None => return Ok(false),
+            }
+        }
+        Ok(false)
     }
 
     pub fn list(&self) -> Result<Vec<PersistedSession>> {
@@ -131,6 +233,15 @@ impl Store {
             .list()?
             .into_iter()
             .filter(|s| s.pod_name == pod)
+            .collect())
+    }
+
+    /// Every session named `name`.
+    pub fn find_all_by_name(&self, name: &str) -> Result<Vec<PersistedSession>> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|s| s.name.as_deref() == Some(name))
             .collect())
     }
 
@@ -268,6 +379,9 @@ mod tests {
             state,
             created_at: 1,
             updated_at: 1,
+            parent: None,
+            started_by: None,
+            core_created_ms: 0,
         }
     }
 
@@ -316,6 +430,33 @@ mod tests {
         }
         let s = Store::open(&p).unwrap();
         assert!(s.get("w0/t1").unwrap().is_some());
+    }
+
+    #[test]
+    fn run_trees_survive_a_removed_middle() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(&d.path().join("s.redb")).unwrap();
+        for id in ["w0/t1", "w0/t2", "w1/t1", "w1/t2"] {
+            s.upsert(&sess(id, &id[..2], SessionState::Running))
+                .unwrap();
+        }
+        s.set_lineage("w0/t2", Some("w0/t1".into()), None).unwrap();
+        s.set_lineage("w1/t1", Some("w0/t2".into()), None).unwrap();
+        assert!(s.in_tree("w0/t1", "w0/t1").unwrap());
+        assert!(s.in_tree("w0/t1", "w1/t1").unwrap());
+        assert!(!s.in_tree("w0/t2", "w0/t1").unwrap());
+        assert!(!s.in_tree("w0/t1", "w1/t2").unwrap());
+        assert!(!s.in_tree("w0/t1", "w9/t9").unwrap());
+        // The middle goes away: its child moves up to the root.
+        s.remove("w0/t2").unwrap();
+        assert!(s.in_tree("w0/t1", "w1/t1").unwrap());
+        // A resumed session takes its predecessor's children.
+        s.adopt_children("w0/t1", "w1/t2").unwrap();
+        assert!(s.in_tree("w1/t2", "w1/t1").unwrap());
+        assert!(!s.in_tree("w0/t1", "w1/t1").unwrap());
+        // A loop does not hang the walk.
+        s.set_lineage("w1/t2", Some("w1/t1".into()), None).unwrap();
+        assert!(!s.in_tree("w0/t1", "w1/t1").unwrap());
     }
 
     #[test]
