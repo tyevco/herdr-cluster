@@ -47,14 +47,15 @@ pub async fn serve(path: PathBuf, link: LinkWatch, core: CoreTarget) -> std::io:
         let link = link.clone();
         let core = core.clone();
         tokio::spawn(async move {
-            let caller = match tokio::time::timeout(CALLER_LOOKUP, caller_terminal(&client, &core)).await {
-                Ok(Ok(t)) => t,
-                Ok(Err(e)) => {
-                    tracing::debug!("hc client's terminal: {e}");
-                    None
-                }
-                Err(_) => None,
-            };
+            let caller =
+                match tokio::time::timeout(CALLER_LOOKUP, caller_terminal(&client, &core)).await {
+                    Ok(Ok(t)) => t,
+                    Ok(Err(e)) => {
+                        tracing::debug!("hc client's terminal: {e}");
+                        None
+                    }
+                    Err(_) => None,
+                };
             if let Err(e) = forward(client, link, caller).await {
                 tracing::debug!("hc client: {e}");
             }
@@ -96,8 +97,13 @@ fn bind(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
 
 /// The local terminal the connected client runs in, if any.
 #[cfg(unix)]
-async fn caller_terminal(client: &tokio::net::UnixStream, core: &CoreTarget) -> anyhow::Result<Option<String>> {
-    let Some(pid) = client.peer_cred()?.pid() else { return Ok(None) };
+async fn caller_terminal(
+    client: &tokio::net::UnixStream,
+    core: &CoreTarget,
+) -> anyhow::Result<Option<String>> {
+    let Some(pid) = client.peer_cred()?.pid() else {
+        return Ok(None);
+    };
     let lineage = tokio::task::spawn_blocking(move || ancestry(pid as u32)).await?;
     let pids = terminal_pids(core).await?;
     Ok(lineage.iter().find_map(|p| pids.get(p).cloned()))
@@ -108,7 +114,12 @@ async fn terminal_pids(core: &CoreTarget) -> anyhow::Result<HashMap<u32, String>
     let mut c = LineClient::new(core.connect().await?);
     let list = c.call("terminal.list", json!({"all": false})).await?;
     let mut out = HashMap::new();
-    for addr in list["terminals"].as_array().into_iter().flatten().filter_map(|t| t["address"].as_str()) {
+    for addr in list["terminals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["address"].as_str())
+    {
         let t = c.call("terminal.get", json!({"terminal": addr})).await?;
         if let Some(pid) = t.get("pid").and_then(Value::as_u64) {
             out.insert(pid as u32, addr.to_string());
@@ -139,7 +150,10 @@ fn parent_of(pid: u32) -> Option<u32> {
 /// Elsewhere (macOS dev machines) ask `ps`.
 #[cfg(not(target_os = "linux"))]
 fn parent_of(pid: u32) -> Option<u32> {
-    let out = std::process::Command::new("ps").args(["-o", "ppid=", "-p", &pid.to_string()]).output().ok()?;
+    let out = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
@@ -147,7 +161,11 @@ fn parent_of(pid: u32) -> Option<u32> {
 /// parentheses and may hold spaces or `)`, so parse from the last `)`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_stat_ppid(stat: &str) -> Option<u32> {
-    stat[stat.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()
+    stat[stat.rfind(')')? + 1..]
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 #[cfg(unix)]
@@ -158,14 +176,28 @@ async fn forward(
 ) -> std::io::Result<()> {
     let opener = tokio::time::timeout(WAIT_FOR_LINK, link.wait_for(Option::is_some))
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::NotConnected, "herdr-cluster is not reachable"))?
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "herdr-cluster is not reachable",
+            )
+        })?
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::NotConnected, "agent stopped"))?
         .clone()
         .expect("waited for Some");
-    let mut upstream = opener.open_with(&StreamHeader::ClientRpc { caller_terminal }).await?;
+    let mut upstream = opener
+        .open_with(&StreamHeader::ClientRpc { caller_terminal })
+        .await?;
     match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
         Ok(_) => Ok(()),
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(())
+        }
         Err(e) => Err(e),
     }
 }
@@ -199,7 +231,10 @@ mod tests {
 
     #[test]
     fn stat_parent_survives_odd_command_names() {
-        assert_eq!(parse_stat_ppid("4242 (sleep) S 4100 4242 4100 0 -1"), Some(4100));
+        assert_eq!(
+            parse_stat_ppid("4242 (sleep) S 4100 4242 4100 0 -1"),
+            Some(4100)
+        );
         assert_eq!(parse_stat_ppid("77 (a) b (c)) R 12 77 12 0"), Some(12));
         assert_eq!(parse_stat_ppid("garbage"), None);
     }

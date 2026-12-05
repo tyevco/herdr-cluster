@@ -17,15 +17,34 @@ struct Worker {
     _ws: tempfile::TempDir,
 }
 
-async fn worker(cluster: &herdr_cluster::Running, pod: &str, repo: Option<(&str, bool)>, mem_ratio: f64) -> Worker {
+async fn worker(
+    cluster: &herdr_cluster::Running,
+    pod: &str,
+    repo: Option<(&str, bool)>,
+    mem_ratio: f64,
+) -> Worker {
     let core = MockCore::start().await;
     let ws = tempfile::tempdir().unwrap();
     if let Some((name, warm)) = repo {
-        make_repo(&ws.path().join(name), &format!("git@github.com:o/{name}.git"), warm);
+        make_repo(
+            &ws.path().join(name),
+            &format!("git@github.com:o/{name}.git"),
+            warm,
+        );
     }
-    let cfg = agent_config(&cluster.agent_addr.to_string(), pod, &core, ws.path(), mem_ratio);
+    let cfg = agent_config(
+        &cluster.agent_addr.to_string(),
+        pod,
+        &core,
+        ws.path(),
+        mem_ratio,
+    );
     let task = tokio::spawn(herdr_agent::run(cfg));
-    Worker { core, task, _ws: ws }
+    Worker {
+        core,
+        task,
+        _ws: ws,
+    }
 }
 
 /// Wait until `pod` is registered with a heartbeat (and `repos` workspace entries).
@@ -70,19 +89,42 @@ async fn routing_listing_attach_events_and_orphans() {
     assert_eq!(result(&sub)["terminals"], json!([]));
 
     // Affinity: the repo lives on worker-1, despite worker-0 having more headroom.
-    let run = cl.call("terminal.run", json!({"argv": ["claude"], "cwd": w1._ws.path().join("app").to_str().unwrap()})).await;
+    let run = cl
+        .call(
+            "terminal.run",
+            json!({"argv": ["claude"], "cwd": w1._ws.path().join("app").to_str().unwrap()}),
+        )
+        .await;
     assert_eq!(result(&run)["address"], "herdr-worker-1/t1", "{run}");
 
     // No affinity: headroom wins.
-    let run = cl.call("terminal.run", json!({"argv": ["bash"], "name": "scratch"})).await;
+    let run = cl
+        .call("terminal.run", json!({"argv": ["bash"], "name": "scratch"}))
+        .await;
     assert_eq!(result(&run)["address"], "herdr-worker-0/t1", "{run}");
 
     // Explicit placement and nested `on` (worker's own machines).
-    let run = cl.call("terminal.run", json!({"argv": ["bash"], "on": "herdr-worker-1"})).await;
+    let run = cl
+        .call(
+            "terminal.run",
+            json!({"argv": ["bash"], "on": "herdr-worker-1"}),
+        )
+        .await;
     assert_eq!(result(&run)["address"], "herdr-worker-1/t2");
-    let run = cl.call("terminal.run", json!({"argv": ["bash"], "labels": {"herdr-cluster/on": "herdr-worker-0"}})).await;
-    assert_eq!(result(&run)["address"], "herdr-worker-0/t2", "label pinning");
-    let bad = cl.call("terminal.run", json!({"argv": ["bash"], "on": "nope"})).await;
+    let run = cl
+        .call(
+            "terminal.run",
+            json!({"argv": ["bash"], "labels": {"herdr-cluster/on": "herdr-worker-0"}}),
+        )
+        .await;
+    assert_eq!(
+        result(&run)["address"],
+        "herdr-worker-0/t2",
+        "label pinning"
+    );
+    let bad = cl
+        .call("terminal.run", json!({"argv": ["bash"], "on": "nope"}))
+        .await;
     assert_eq!(bad["error"]["data"]["kind"], "machine_unknown");
 
     // Merged listing.
@@ -94,45 +136,89 @@ async fn routing_listing_attach_events_and_orphans() {
         .map(|t| t["address"].as_str().unwrap().to_string())
         .collect();
     addrs.sort();
-    assert_eq!(addrs, ["herdr-worker-0/t1", "herdr-worker-0/t2", "herdr-worker-1/t1", "herdr-worker-1/t2"]);
+    assert_eq!(
+        addrs,
+        [
+            "herdr-worker-0/t1",
+            "herdr-worker-0/t2",
+            "herdr-worker-1/t1",
+            "herdr-worker-1/t2"
+        ]
+    );
     assert_eq!(result(&ls)["machines"].as_array().unwrap().len(), 2);
 
     // Address methods: qualified address, and a bare name.
-    let g = cl.call("terminal.get", json!({"terminal": "herdr-worker-1/t2"})).await;
+    let g = cl
+        .call("terminal.get", json!({"terminal": "herdr-worker-1/t2"}))
+        .await;
     assert_eq!(result(&g)["address"], "herdr-worker-1/t2");
-    let g = cl.call("terminal.read", json!({"terminal": "scratch"})).await;
+    let g = cl
+        .call("terminal.read", json!({"terminal": "scratch"}))
+        .await;
     assert_eq!(result(&g)["text"], "screen of t1");
-    let missing = cl.call("terminal.get", json!({"terminal": "herdr-worker-0/t9"})).await;
+    let missing = cl
+        .call("terminal.get", json!({"terminal": "herdr-worker-0/t9"}))
+        .await;
     assert_eq!(missing["error"]["data"]["kind"], "not_found");
 
     // A core dialing in (hc machine add --via ...) gets addresses under the name it uses for us.
-    let mut core_client = Client::connect_with(addr, json!({"generation": 1, "calls_you": "k3s", "core": {"id": "x", "name": "laptop"}})).await;
+    let mut core_client = Client::connect_with(
+        addr,
+        json!({"generation": 1, "calls_you": "k3s", "core": {"id": "x", "name": "laptop"}}),
+    )
+    .await;
     let ls = core_client.call("terminal.list", json!({})).await;
-    assert!(result(&ls)["terminals"].as_array().unwrap().iter().all(|t| t["address"].as_str().unwrap().starts_with("k3s/herdr-worker-")));
-    let g = core_client.call("terminal.get", json!({"terminal": "k3s/herdr-worker-1/t2"})).await;
+    assert!(result(&ls)["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["address"]
+            .as_str()
+            .unwrap()
+            .starts_with("k3s/herdr-worker-")));
+    let g = core_client
+        .call("terminal.get", json!({"terminal": "k3s/herdr-worker-1/t2"}))
+        .await;
     assert_eq!(result(&g)["address"], "k3s/herdr-worker-1/t2");
-    let g = core_client.call("terminal.get", json!({"terminal": "herdr-worker-1/t2"})).await;
+    let g = core_client
+        .call("terminal.get", json!({"terminal": "herdr-worker-1/t2"}))
+        .await;
     assert_eq!(result(&g)["address"], "k3s/herdr-worker-1/t2");
 
     // Events from both pods arrive renumbered and qualified.
-    let ev = events.wait_notification(|v| v["params"]["terminal"] == "herdr-worker-1/t2").await;
+    let ev = events
+        .wait_notification(|v| v["params"]["terminal"] == "herdr-worker-1/t2")
+        .await;
     assert_eq!(ev["params"]["type"], "created");
     assert_eq!(ev["params"]["data"]["address"], "herdr-worker-1/t2");
     assert!(ev["params"]["seq"].as_u64().unwrap() >= 1);
 
     // Framed attach: channel ids rewritten, bytes copied both ways.
     let mut fc = Client::connect_framed(addr).await;
-    let a = fc.call("terminal.attach", json!({"terminal": "herdr-worker-1/t1", "cols": 80, "rows": 24})).await;
+    let a = fc
+        .call(
+            "terminal.attach",
+            json!({"terminal": "herdr-worker-1/t1", "cols": 80, "rows": 24}),
+        )
+        .await;
     let ch = result(&a)["channel"].as_u64().unwrap() as u32;
     assert_eq!(result(&a)["terminal"]["address"], "herdr-worker-1/t1");
     assert_ne!(ch, 7, "client channel is the cluster's, not the worker's");
     let f = fc.next_frame().await;
-    assert_eq!((f.channel, f.kind, &f.payload[..]), (ch, KIND_DATA, &b"welcome t1"[..]));
+    assert_eq!(
+        (f.channel, f.kind, &f.payload[..]),
+        (ch, KIND_DATA, &b"welcome t1"[..])
+    );
     fc.send_frame(Frame::data(ch, &b"ls\r"[..])).await;
     let f = fc.next_frame().await;
     assert_eq!((f.channel, &f.payload[..]), (ch, &b"echo:ls\r"[..]));
     // A second attach on the same connection, to the other pod.
-    let a2 = fc.call("terminal.attach", json!({"terminal": "herdr-worker-0/t1", "cols": 80, "rows": 24})).await;
+    let a2 = fc
+        .call(
+            "terminal.attach",
+            json!({"terminal": "herdr-worker-0/t1", "cols": 80, "rows": 24}),
+        )
+        .await;
     let ch2 = result(&a2)["channel"].as_u64().unwrap() as u32;
     assert_ne!(ch, ch2);
     let f = fc.next_frame().await;
@@ -141,16 +227,29 @@ async fn routing_listing_attach_events_and_orphans() {
     let f = fc.next_frame().await;
     assert_eq!((f.channel, f.kind), (ch, KIND_CLOSE));
     // Line-mode attach is refused like herdr-core does.
-    let no = cl.call("terminal.attach", json!({"terminal": "herdr-worker-1/t1", "cols": 80, "rows": 24})).await;
+    let no = cl
+        .call(
+            "terminal.attach",
+            json!({"terminal": "herdr-worker-1/t1", "cols": 80, "rows": 24}),
+        )
+        .await;
     assert_eq!(no["error"]["data"]["kind"], "needs_framed");
 
     // Status extension.
     let st = cl.call("cluster.status", json!({})).await;
     assert_eq!(result(&st)["pods"].as_array().unwrap().len(), 2);
-    assert_eq!(result(&st)["repo_affinity"]["app"][0]["pod"], "herdr-worker-1");
+    assert_eq!(
+        result(&st)["repo_affinity"]["app"][0]["pod"],
+        "herdr-worker-1"
+    );
 
     // Cluster-local docs.
-    let d = cl.call("doc.set", json!({"name": "ui", "value": {"x": 1}, "version": 0})).await;
+    let d = cl
+        .call(
+            "doc.set",
+            json!({"name": "ui", "value": {"x": 1}, "version": 0}),
+        )
+        .await;
     assert_eq!(result(&d)["version"], 1);
     let d = cl.call("doc.get", json!({"name": "ui"})).await;
     assert_eq!(result(&d)["value"], json!({"x": 1}));
@@ -165,28 +264,52 @@ async fn routing_listing_attach_events_and_orphans() {
     .await;
     let ls = cl.call("terminal.list", json!({})).await;
     let ts = result(&ls)["terminals"].as_array().unwrap().clone();
-    let orphan = ts.iter().find(|t| t["address"] == "herdr-worker-1/t1").expect("orphan listed");
+    let orphan = ts
+        .iter()
+        .find(|t| t["address"] == "herdr-worker-1/t1")
+        .expect("orphan listed");
     assert_eq!(orphan["reason"], "orphaned");
     assert_eq!(orphan["labels"]["herdr-cluster/pod"], "herdr-worker-1");
     assert!(ts.iter().any(|t| t["address"] == "herdr-worker-0/t1"));
-    let g = cl.call("terminal.get", json!({"terminal": "herdr-worker-1/t1"})).await;
+    let g = cl
+        .call("terminal.get", json!({"terminal": "herdr-worker-1/t1"}))
+        .await;
     assert_eq!(g["error"]["data"]["kind"], "unavailable");
 
     // Resume without relocation is refused; with it, the session moves to worker-0.
-    let r = cl.call("cluster.resume", json!({"terminal": "herdr-worker-1/t1"})).await;
+    let r = cl
+        .call("cluster.resume", json!({"terminal": "herdr-worker-1/t1"}))
+        .await;
     assert_eq!(r["error"]["data"]["kind"], "unavailable");
-    let r = cl.call("cluster.resume", json!({"terminal": "herdr-worker-1/t1", "allow_relocate": true})).await;
+    let r = cl
+        .call(
+            "cluster.resume",
+            json!({"terminal": "herdr-worker-1/t1", "allow_relocate": true}),
+        )
+        .await;
     let r = result(&r);
     assert_eq!(r["resumed"], "relocated");
     assert_eq!(r["pod"], "herdr-worker-0");
     assert_eq!(r["terminal"]["argv"], json!(["claude"]));
     assert!(c.shared.store.get("herdr-worker-1/t1").unwrap().is_none());
-    assert!(w0.core.terminals.lock().unwrap().iter().any(|t| t["argv"] == json!(["claude"])));
+    assert!(w0
+        .core
+        .terminals
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|t| t["argv"] == json!(["claude"])));
 
     // Worker-1 comes back under the same name; its sessions return to Running.
     let w1b = {
         let ws = tempfile::tempdir().unwrap();
-        let cfg = agent_config(&c.agent_addr.to_string(), "herdr-worker-1", &w1.core, ws.path(), 0.5);
+        let cfg = agent_config(
+            &c.agent_addr.to_string(),
+            "herdr-worker-1",
+            &w1.core,
+            ws.path(),
+            0.5,
+        );
         (tokio::spawn(herdr_agent::run(cfg)), ws)
     };
     until_ready(&c, "herdr-worker-1", 0).await;
@@ -194,7 +317,9 @@ async fn routing_listing_attach_events_and_orphans() {
     eventually(10, "t2 running again", || {
         let s = shared.clone();
         async move {
-            (s.store.get("herdr-worker-1/t2").unwrap().map(|p| p.state) == Some(herdr_cluster::store::SessionState::Running)).then_some(())
+            (s.store.get("herdr-worker-1/t2").unwrap().map(|p| p.state)
+                == Some(herdr_cluster::store::SessionState::Running))
+            .then_some(())
         }
     })
     .await;
@@ -229,7 +354,12 @@ async fn saturated_pods_are_skipped_and_runs_queue() {
     assert_eq!(r["error"]["data"]["kind"], "unavailable", "{r}");
     assert!(r["error"]["message"].as_str().unwrap().contains("capacity"));
     // Explicit placement still works (the operator asked for it).
-    let r = cl.call("terminal.run", json!({"argv": ["bash"], "on": "herdr-worker-0"})).await;
+    let r = cl
+        .call(
+            "terminal.run",
+            json!({"argv": ["bash"], "on": "herdr-worker-0"}),
+        )
+        .await;
     assert_eq!(result(&r)["address"], "herdr-worker-0/t1");
     hot.task.abort();
 }
@@ -254,14 +384,17 @@ async fn queued_run_scales_up_and_lands_on_new_pod() {
     cfg.admission_timeout = Duration::from_secs(15);
     cfg.scale = Some(scale_cfg());
     let scaler = Arc::new(MemScaler(std::sync::Mutex::new(1)));
-    let c = herdr_cluster::start(cfg, Some(scaler.clone() as Arc<dyn Scaler>)).await.unwrap();
+    let c = herdr_cluster::start(cfg, Some(scaler.clone() as Arc<dyn Scaler>))
+        .await
+        .unwrap();
     let full = worker(&c, "herdr-worker-0", None, 0.95).await;
     until_ready(&c, "herdr-worker-0", 0).await;
 
     let addr = c.client_addr.unwrap();
     let pending = tokio::spawn(async move {
         let mut cl = Client::connect(addr).await;
-        cl.call("terminal.run", json!({"argv": ["cargo", "build"]})).await
+        cl.call("terminal.run", json!({"argv": ["cargo", "build"]}))
+            .await
     });
     // The queued run asks for one more replica (once, thanks to the cooldown).
     let s2 = scaler.clone();
@@ -298,11 +431,23 @@ async fn idle_highest_ordinal_is_drained_then_removed() {
 
     // A session on worker-1 blocks its removal.
     let mut cl = Client::connect(c.client_addr.unwrap()).await;
-    result(&cl.call("terminal.run", json!({"argv": ["bash"], "on": "herdr-worker-1"})).await);
+    result(
+        &cl.call(
+            "terminal.run",
+            json!({"argv": ["bash"], "on": "herdr-worker-1"}),
+        )
+        .await,
+    );
     let shared = c.shared.clone();
     eventually(10, "worker-1 reports a session", || {
         let s = shared.clone();
-        async move { s.registry.with_pod("herdr-worker-1", |p| p.health.as_ref().map(|h| h.active_sessions) == Some(1)).filter(|b| *b) }
+        async move {
+            s.registry
+                .with_pod("herdr-worker-1", |p| {
+                    p.health.as_ref().map(|h| h.active_sessions) == Some(1)
+                })
+                .filter(|b| *b)
+        }
     })
     .await;
     tokio::time::sleep(Duration::from_millis(3200)).await; // pending slot grace
@@ -313,12 +458,22 @@ async fn idle_highest_ordinal_is_drained_then_removed() {
     w1.core.terminals.lock().unwrap().clear();
     eventually(10, "worker-1 idle", || {
         let s = shared.clone();
-        async move { s.registry.with_pod("herdr-worker-1", |p| p.health.as_ref().map(|h| h.active_sessions) == Some(0)).filter(|b| *b) }
+        async move {
+            s.registry
+                .with_pod("herdr-worker-1", |p| {
+                    p.health.as_ref().map(|h| h.active_sessions) == Some(0)
+                })
+                .filter(|b| *b)
+        }
     })
     .await;
     assert!(k8s::scale_down(&c.shared, &scaler, &cfg).await.unwrap());
     assert_eq!(*scaler.0.lock().unwrap(), 1);
-    let drained = c.shared.registry.with_pod("herdr-worker-1", |p| p.health.as_ref().unwrap().draining).unwrap();
+    let drained = c
+        .shared
+        .registry
+        .with_pod("herdr-worker-1", |p| p.health.as_ref().unwrap().draining)
+        .unwrap();
     assert!(drained, "agent reports draining");
     // The scheduler no longer places work there.
     let r = cl.call("terminal.run", json!({"argv": ["bash"]})).await;

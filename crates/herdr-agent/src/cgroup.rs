@@ -63,7 +63,8 @@ pub fn parse_psi_some_avg10(s: &str) -> Option<f32> {
 
 /// `usage_usec 123456` from cpu.stat.
 pub fn parse_cpu_usage_usec(s: &str) -> Option<u64> {
-    s.lines().find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse().ok())
+    s.lines()
+        .find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse().ok())
 }
 
 /// `cpu.max`: `<quota> <period>` or `max <period>`. Returns allowed CPUs.
@@ -88,7 +89,9 @@ pub struct CgroupSampler {
 impl CgroupSampler {
     pub fn new(root: impl Into<PathBuf>, mock: Option<MockHealth>) -> Self {
         let root = root.into();
-        let host_cpus = std::thread::available_parallelism().map(|n| n.get() as f32).unwrap_or(1.0);
+        let host_cpus = std::thread::available_parallelism()
+            .map(|n| n.get() as f32)
+            .unwrap_or(1.0);
         let cpus = read(&root.join("cpu.max"))
             .and_then(|s| parse_cpu_max(&s))
             .map(|c| c.min(host_cpus))
@@ -102,7 +105,12 @@ impl CgroupSampler {
                 Some(MockHealth::default())
             }
         });
-        CgroupSampler { root, mock, prev_cpu: None, cpus }
+        CgroupSampler {
+            root,
+            mock,
+            prev_cpu: None,
+            cpus,
+        }
     }
 
     pub fn is_mock(&self) -> bool {
@@ -129,25 +137,31 @@ impl CgroupSampler {
             .and_then(|s| parse_psi_some_avg10(&s))
             .unwrap_or(0.0);
         let now = Instant::now();
-        let cpu_usage_ratio = match read(&self.root.join("cpu.stat")).and_then(|s| parse_cpu_usage_usec(&s)) {
-            Some(usage) => {
-                let r = match self.prev_cpu {
-                    Some((prev, at)) if usage >= prev => {
-                        let elapsed = now.duration_since(at).as_micros() as f32;
-                        if elapsed > 0.0 {
-                            ((usage - prev) as f32 / (elapsed * self.cpus)).clamp(0.0, 1.0)
-                        } else {
-                            0.0
+        let cpu_usage_ratio =
+            match read(&self.root.join("cpu.stat")).and_then(|s| parse_cpu_usage_usec(&s)) {
+                Some(usage) => {
+                    let r = match self.prev_cpu {
+                        Some((prev, at)) if usage >= prev => {
+                            let elapsed = now.duration_since(at).as_micros() as f32;
+                            if elapsed > 0.0 {
+                                ((usage - prev) as f32 / (elapsed * self.cpus)).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            }
                         }
-                    }
-                    _ => 0.0,
-                };
-                self.prev_cpu = Some((usage, now));
-                r
-            }
-            None => 0.0,
-        };
-        Sample { mem_used_bytes, mem_limit_bytes, mem_psi_avg10, cpu_usage_ratio }
+                        _ => 0.0,
+                    };
+                    self.prev_cpu = Some((usage, now));
+                    r
+                }
+                None => 0.0,
+            };
+        Sample {
+            mem_used_bytes,
+            mem_limit_bytes,
+            mem_psi_avg10,
+            cpu_usage_ratio,
+        }
     }
 }
 
@@ -169,7 +183,10 @@ mod tests {
         );
         let psi = "some avg10=12.50 avg60=3.00 avg300=1.00 total=99\nfull avg10=2.00 avg60=0.00 avg300=0.00 total=1\n";
         assert_eq!(parse_psi_some_avg10(psi), Some(12.5));
-        assert_eq!(parse_cpu_usage_usec("usage_usec 5000\nuser_usec 4000\n"), Some(5000));
+        assert_eq!(
+            parse_cpu_usage_usec("usage_usec 5000\nuser_usec 4000\n"),
+            Some(5000)
+        );
         assert_eq!(parse_cpu_max("200000 100000\n"), Some(2.0));
         assert_eq!(parse_cpu_max("max 100000\n"), None);
     }
@@ -180,7 +197,10 @@ mod tests {
         let w = |n: &str, s: &str| std::fs::write(d.path().join(n), s).unwrap();
         w("memory.current", "1073741824\n");
         w("memory.max", "4294967296\n");
-        w("memory.pressure", "some avg10=3.25 avg60=0 avg300=0 total=0\n");
+        w(
+            "memory.pressure",
+            "some avg10=3.25 avg60=0 avg300=0 total=0\n",
+        );
         w("cpu.stat", "usage_usec 1000\n");
         w("cpu.max", "100000 100000\n");
         let mut s = CgroupSampler::new(d.path(), None);
@@ -193,7 +213,11 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         w("cpu.stat", "usage_usec 11000\n");
         let b = s.sample();
-        assert!(b.cpu_usage_ratio > 0.0 && b.cpu_usage_ratio <= 1.0, "{}", b.cpu_usage_ratio);
+        assert!(
+            b.cpu_usage_ratio > 0.0 && b.cpu_usage_ratio <= 1.0,
+            "{}",
+            b.cpu_usage_ratio
+        );
     }
 
     #[test]
@@ -213,6 +237,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut s = CgroupSampler::new(d.path(), None);
         assert!(s.is_mock());
-        assert_eq!(s.sample().mem_limit_bytes, MockHealth::default().mem_limit_bytes);
+        assert_eq!(
+            s.sample().mem_limit_bytes,
+            MockHealth::default().mem_limit_bytes
+        );
     }
 }

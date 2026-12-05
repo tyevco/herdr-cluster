@@ -20,9 +20,9 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use herdr_proto::coreclient::{into_result, LineClient, RpcError};
 use herdr_proto::hcwire::{
-    self, classify, error_response, localize_params, notification, qualify_addresses, qualify_for_machine,
-    response, split_address,
-    Frame, FrameCodec, LineCodec, Rpc, KIND_CLOSE, KIND_DATA, RPC_CHANNEL,
+    self, classify, error_response, localize_params, notification, qualify_addresses,
+    qualify_for_machine, response, split_address, Frame, FrameCodec, LineCodec, Rpc, KIND_CLOSE,
+    KIND_DATA, RPC_CHANNEL,
 };
 use herdr_proto::{MuxStream, RemoteSession};
 use serde_json::{json, Map, Value};
@@ -36,13 +36,44 @@ use crate::{agents, upstream, Shared};
 
 /// hc methods plus the cluster's extensions, advertised in `hello`.
 pub const METHODS: &[&str] = &[
-    "hello", "server.status", "server.stop", "server.restart", "terminal.run", "templates.list",
-    "terminal.list", "terminal.get", "terminal.kill", "terminal.rm", "terminal.keep", "terminal.label",
-    "terminal.read", "terminal.attach", "terminal.send", "terminal.wait", "terminal.keys",
-    "terminal.interrupt", "terminal.put", "terminal.put_begin", "terminal.put_chunk",
-    "terminal.put_finish", "terminal.put_abort", "machine.exec", "file.read", "file.write", "file.edit",
-    "doc.get", "doc.set", "events.subscribe", "machine.add", "machine.list", "machine.connect",
-    "machine.rename", "machine.rm", "rpc.discover", "cluster.status", "cluster.resume",
+    "hello",
+    "server.status",
+    "server.stop",
+    "server.restart",
+    "terminal.run",
+    "templates.list",
+    "terminal.list",
+    "terminal.get",
+    "terminal.kill",
+    "terminal.rm",
+    "terminal.keep",
+    "terminal.label",
+    "terminal.read",
+    "terminal.attach",
+    "terminal.send",
+    "terminal.wait",
+    "terminal.keys",
+    "terminal.interrupt",
+    "terminal.put",
+    "terminal.put_begin",
+    "terminal.put_chunk",
+    "terminal.put_finish",
+    "terminal.put_abort",
+    "machine.exec",
+    "file.read",
+    "file.write",
+    "file.edit",
+    "doc.get",
+    "doc.set",
+    "events.subscribe",
+    "machine.add",
+    "machine.list",
+    "machine.connect",
+    "machine.rename",
+    "machine.rm",
+    "rpc.discover",
+    "cluster.status",
+    "cluster.resume",
 ];
 
 /// What hc 0.1.23 announces. Used until a worker's own `hello` has been seen
@@ -63,8 +94,17 @@ pub const FEATURES: &[&str] = &[
 
 /// Methods whose `terminal` param names the target.
 const ADDRESS_METHODS: &[&str] = &[
-    "terminal.get", "terminal.kill", "terminal.rm", "terminal.keep", "terminal.label", "terminal.read",
-    "terminal.send", "terminal.wait", "terminal.keys", "terminal.interrupt", "terminal.put",
+    "terminal.get",
+    "terminal.kill",
+    "terminal.rm",
+    "terminal.keep",
+    "terminal.label",
+    "terminal.read",
+    "terminal.send",
+    "terminal.wait",
+    "terminal.keys",
+    "terminal.interrupt",
+    "terminal.put",
 ];
 
 enum Out {
@@ -249,8 +289,11 @@ where
     conn.clear();
 }
 
-async fn framed_loop<S>(mut io: Framed<S, FrameCodec>, conn: Arc<Conn>, mut out_rx: mpsc::Receiver<Out>)
-where
+async fn framed_loop<S>(
+    mut io: Framed<S, FrameCodec>,
+    conn: Arc<Conn>,
+    mut out_rx: mpsc::Receiver<Out>,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     loop {
@@ -367,23 +410,33 @@ async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> 
     let shared = &conn.shared;
     match method {
         "server.status" => Reply::Ok(server_status(shared)),
-        "server.stop" | "server.restart" | "machine.add" | "machine.connect" | "machine.rename" | "machine.rm" => {
-            err("refused", format!("{method} is managed by herdr-cluster, not through the API"))
-        }
+        "server.stop" | "server.restart" | "machine.add" | "machine.connect" | "machine.rename"
+        | "machine.rm" => err(
+            "refused",
+            format!("{method} is managed by herdr-cluster, not through the API"),
+        ),
         "machine.list" => Reply::Ok(machine_list(shared)),
         "templates.list" | "rpc.discover" => any_pod(shared, method, params).await,
         "terminal.list" => terminal_list(shared, params).await,
-        "terminal.run" => terminal_run(shared, params, conn.origin.as_ref().map(|o| o.pod.as_str())).await,
+        "terminal.run" => {
+            terminal_run(shared, params, conn.origin.as_ref().map(|o| o.pod.as_str())).await
+        }
         "terminal.attach" => attach(conn, id, params).await,
         "events.subscribe" => subscribe(conn, id, params).await,
         "terminal.put_begin" => put_begin(conn, params).await,
-        "terminal.put_chunk" | "terminal.put_finish" | "terminal.put_abort" => put_piece(conn, method, params).await,
-        "machine.exec" | "file.read" | "file.write" | "file.edit" => on_pod(shared, method, params, false).await,
+        "terminal.put_chunk" | "terminal.put_finish" | "terminal.put_abort" => {
+            put_piece(conn, method, params).await
+        }
+        "machine.exec" | "file.read" | "file.write" | "file.edit" => {
+            on_pod(shared, method, params, false).await
+        }
         "doc.get" | "doc.set" => on_pod(shared, method, params, true).await,
         "cluster.status" => Reply::Ok(cluster_status(shared)),
         "cluster.resume" => resume(shared, params).await,
         m if ADDRESS_METHODS.contains(&m) => address_call(shared, m, params).await,
-        _ => Reply::Err(json!({"code": -32601, "message": format!("unknown method {method}"), "data": {"kind": "unknown_method"}})),
+        _ => Reply::Err(
+            json!({"code": -32601, "message": format!("unknown method {method}"), "data": {"kind": "unknown_method"}}),
+        ),
     }
 }
 
@@ -415,7 +468,9 @@ async fn forward(shared: &Shared, pod: &str, method: &str, mut params: Value) ->
 /// reference (`t3`, or a name) means the origin pod's terminal when that pod
 /// has one; otherwise it is left for the usual cluster-wide lookup.
 async fn from_pod(shared: &Shared, origin: &Origin, params: &mut Value) {
-    let Some(obj) = params.as_object_mut() else { return };
+    let Some(obj) = params.as_object_mut() else {
+        return;
+    };
     if let Some(Value::String(c)) = obj.get_mut("caller") {
         if c.starts_with("ppid:") {
             match &origin.caller_terminal {
@@ -444,7 +499,10 @@ async fn from_pod(shared: &Shared, origin: &Origin, params: &mut Value) {
     )
     .await;
     if matches!(found, Ok(Ok(_))) {
-        obj.insert("terminal".into(), Value::String(hcwire::qualify(origin, &bare)));
+        obj.insert(
+            "terminal".into(),
+            Value::String(hcwire::qualify(origin, &bare)),
+        );
     }
 }
 
@@ -469,7 +527,9 @@ async fn resolve(shared: &Shared, addr: &str) -> Result<(String, String), Reply>
         if shared.registry.contains(pod) {
             return Ok((pod.to_string(), local.to_string()));
         }
-        if shared.store.get(addr).ok().flatten().is_some() || !shared.store.list_pod(pod).unwrap_or_default().is_empty() {
+        if shared.store.get(addr).ok().flatten().is_some()
+            || !shared.store.list_pod(pod).unwrap_or_default().is_empty()
+        {
             return Err(err(
                 "unavailable",
                 format!("worker {pod} is offline; its sessions are orphaned (cluster.resume recovers them)"),
@@ -479,7 +539,11 @@ async fn resolve(shared: &Shared, addr: &str) -> Result<(String, String), Reply>
     }
     if let Ok(Some(s)) = shared.store.find_by_name(addr) {
         if shared.registry.contains(&s.pod_name) {
-            let local = s.session_id.split_once('/').map(|x| x.1.to_string()).unwrap_or(s.session_id.clone());
+            let local = s
+                .session_id
+                .split_once('/')
+                .map(|x| x.1.to_string())
+                .unwrap_or(s.session_id.clone());
             return Ok((s.pod_name, local));
         }
     }
@@ -492,21 +556,39 @@ async fn resolve(shared: &Shared, addr: &str) -> Result<(String, String), Reply>
         )
         .await;
         match r {
-            Ok(Ok(t)) => t.get("address").and_then(Value::as_str).map(|a| (p.clone(), a.to_string())),
+            Ok(Ok(t)) => t
+                .get("address")
+                .and_then(Value::as_str)
+                .map(|a| (p.clone(), a.to_string())),
             _ => None,
         }
     });
-    match futures::future::join_all(lookups).await.into_iter().flatten().next() {
+    match futures::future::join_all(lookups)
+        .await
+        .into_iter()
+        .flatten()
+        .next()
+    {
         Some(found) => Ok(found),
-        None => Err(err("not_found", format!("no terminal {addr} on any worker"))),
+        None => Err(err(
+            "not_found",
+            format!("no terminal {addr} on any worker"),
+        )),
     }
 }
 
 async fn address_call(shared: &Shared, method: &str, mut params: Value) -> Reply {
-    let target = params.get("terminal").and_then(Value::as_str).map(String::from).or_else(|| {
-        // `terminal.wait` without a terminal means the caller's own children.
-        params.get("caller").and_then(Value::as_str).map(String::from)
-    });
+    let target = params
+        .get("terminal")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| {
+            // `terminal.wait` without a terminal means the caller's own children.
+            params
+                .get("caller")
+                .and_then(Value::as_str)
+                .map(String::from)
+        });
     let Some(target) = target else {
         return err("usage", "name a terminal as pod/tN");
     };
@@ -575,7 +657,13 @@ async fn on_pod(shared: &Shared, method: &str, mut params: Value, local_docs: bo
             forward(shared, &pod, method, params).await
         }
         None if local_docs => local_doc(shared, method, &params),
-        None => err("usage", format!("{method} needs on: <pod> (workers: {})", shared.registry.pod_names().join(", "))),
+        None => err(
+            "usage",
+            format!(
+                "{method} needs on: <pod> (workers: {})",
+                shared.registry.pod_names().join(", ")
+            ),
+        ),
     }
 }
 
@@ -662,7 +750,9 @@ fn cluster_status(shared: &Shared) -> Value {
         shared.registry.with_pod(&pod, |p| {
             for r in &p.repos {
                 let e = affinity.entry(r.name()).or_insert_with(|| json!([]));
-                e.as_array_mut().expect("array").push(json!({"pod": p.pod, "warm": r.has_warm_cache, "branch": r.branch}));
+                e.as_array_mut()
+                    .expect("array")
+                    .push(json!({"pod": p.pod, "warm": r.has_warm_cache, "branch": r.branch}));
             }
         });
     }
@@ -689,7 +779,11 @@ async fn terminal_list(shared: &Shared, params: Value) -> Reply {
     let calls = pods.iter().map(|pod| {
         let params = params.clone();
         async move {
-            let r = tokio::time::timeout(shared.cfg.ls_timeout, upstream::call(shared, pod, "terminal.list", params)).await;
+            let r = tokio::time::timeout(
+                shared.cfg.ls_timeout,
+                upstream::call(shared, pod, "terminal.list", params),
+            )
+            .await;
             (pod.clone(), r)
         }
     });
@@ -700,7 +794,10 @@ async fn terminal_list(shared: &Shared, params: Value) -> Reply {
         match r {
             Ok(Ok(mut v)) => {
                 qualify_addresses(&mut v, &pod);
-                hidden += v.get("hidden_finished").and_then(Value::as_u64).unwrap_or(0);
+                hidden += v
+                    .get("hidden_finished")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 if let Some(Value::Array(ts)) = v.get_mut("terminals").map(Value::take) {
                     terminals.extend(ts);
                 }
@@ -716,7 +813,11 @@ async fn terminal_list(shared: &Shared, params: Value) -> Reply {
             }
         }
     }
-    let label_filter = params.get("labels").and_then(Value::as_object).map(|m| !m.is_empty()).unwrap_or(false);
+    let label_filter = params
+        .get("labels")
+        .and_then(Value::as_object)
+        .map(|m| !m.is_empty())
+        .unwrap_or(false);
     if !label_filter {
         let present: std::collections::HashSet<String> = terminals
             .iter()
@@ -762,7 +863,10 @@ pub fn orphan_terminal(s: &PersistedSession) -> Value {
 fn run_request(params: &Value) -> RunRequest {
     RunRequest {
         cwd: params.get("cwd").and_then(Value::as_str).map(String::from),
-        repo: params.pointer("/labels/repo").and_then(Value::as_str).map(String::from),
+        repo: params
+            .pointer("/labels/repo")
+            .and_then(Value::as_str)
+            .map(String::from),
     }
 }
 
@@ -783,11 +887,18 @@ async fn started_by(shared: &Shared, params: &mut Value) {
         .map(String::from);
     let who = match own {
         Some(w) => Some(w),
-        None => match obj.get("caller").and_then(Value::as_str).and_then(split_address) {
+        None => match obj
+            .get("caller")
+            .and_then(Value::as_str)
+            .and_then(split_address)
+        {
             // Only a caller on a worker (pod/tN) can be looked up.
             Some((pod, local)) if shared.registry.contains(pod) && !local.starts_with("ppid:") => {
-                let t = upstream::call(shared, pod, "terminal.get", json!({"terminal": local})).await;
-                let w = t.ok().and_then(|t| t["labels"][STARTED_BY_LABEL].as_str().map(String::from));
+                let t =
+                    upstream::call(shared, pod, "terminal.get", json!({"terminal": local})).await;
+                let w = t
+                    .ok()
+                    .and_then(|t| t["labels"][STARTED_BY_LABEL].as_str().map(String::from));
                 if let Some(w) = &w {
                     let labels = obj.entry("labels").or_insert_with(|| json!({}));
                     if let Some(l) = labels.as_object_mut() {
@@ -818,7 +929,12 @@ async fn terminal_run(shared: &Shared, mut params: Value, origin: Option<&str>) 
         .get("on")
         .and_then(Value::as_str)
         .map(String::from)
-        .or_else(|| params.pointer("/labels/herdr-cluster~1on").and_then(Value::as_str).map(String::from));
+        .or_else(|| {
+            params
+                .pointer("/labels/herdr-cluster~1on")
+                .and_then(Value::as_str)
+                .map(String::from)
+        });
     let reservation = match on {
         Some(on) => {
             let (pod, rest) = match split_address(&on) {
@@ -838,7 +954,11 @@ async fn terminal_run(shared: &Shared, mut params: Value, origin: Option<&str>) 
         None => {
             // An in-pod run stays on its pod (same volume, same uncommitted
             // work) while that pod has room; otherwise it is scheduled.
-            let local = origin.and_then(|o| shared.registry.reserve_if_eligible(o, shared.admission.sched()));
+            let local = origin.and_then(|o| {
+                shared
+                    .registry
+                    .reserve_if_eligible(o, shared.admission.sched())
+            });
             match local {
                 Some(r) => r,
                 None => match shared.admission.admit(&run_request(&params)).await {
@@ -863,7 +983,10 @@ async fn run_on(shared: &Shared, pod: &str, mut params: Value) -> Reply {
     };
     if let Some(t) = raw.get("result") {
         if let Some(rs) = remote_session(t) {
-            let repos = shared.registry.with_pod(pod, |p| p.repos.clone()).unwrap_or_default();
+            let repos = shared
+                .registry
+                .with_pod(pod, |p| p.repos.clone())
+                .unwrap_or_default();
             if let Err(e) = agents::record(shared, pod, &rs, &repos) {
                 tracing::error!("store: {e}");
             }
@@ -883,10 +1006,22 @@ fn remote_session(t: &Value) -> Option<RemoteSession> {
         argv: t
             .get("argv")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default(),
-        cwd: t.get("cwd").and_then(Value::as_str).unwrap_or("").to_string(),
-        state: t.get("state").and_then(Value::as_str).unwrap_or("live").to_string(),
+        cwd: t
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        state: t
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("live")
+            .to_string(),
         status: None,
         exit_code: t.get("exit_code").and_then(Value::as_i64).map(|c| c as i32),
         created_ms: t.get("created_ms").and_then(Value::as_u64).unwrap_or(0),
@@ -898,10 +1033,17 @@ fn remote_session(t: &Value) -> Option<RemoteSession> {
 
 async fn attach(conn: &Arc<Conn>, id: &Value, mut params: Value) -> Reply {
     if !conn.framed.load(Ordering::SeqCst) {
-        return err("needs_framed", "attach needs a framed connection: send hello with framed: true first");
+        return err(
+            "needs_framed",
+            "attach needs a framed connection: send hello with framed: true first",
+        );
     }
     let shared = &conn.shared;
-    let Some(target) = params.get("terminal").and_then(Value::as_str).map(String::from) else {
+    let Some(target) = params
+        .get("terminal")
+        .and_then(Value::as_str)
+        .map(String::from)
+    else {
         return err("usage", "terminal is required");
     };
     let (pod, local) = match resolve(shared, &target).await {
@@ -920,7 +1062,11 @@ async fn attach(conn: &Arc<Conn>, id: &Value, mut params: Value) -> Reply {
         Ok(r) => r,
         Err(e) => return rpc_err(e),
     };
-    let Some(up_ch) = result.get("channel").and_then(Value::as_u64).map(|c| c as u32) else {
+    let Some(up_ch) = result
+        .get("channel")
+        .and_then(Value::as_u64)
+        .map(|c| c as u32)
+    else {
         return err("internal", "worker attach result had no channel");
     };
     let ch = conn.alloc_channel();
@@ -929,8 +1075,16 @@ async fn attach(conn: &Arc<Conn>, id: &Value, mut params: Value) -> Reply {
     conn.outward(&mut result);
 
     let (tx, mut rx) = mpsc::channel::<Frame>(256);
-    conn.routes.lock().expect("routes").insert(ch, Route::Attach(tx));
-    if conn.out.send(Out::Rpc(response(id.clone(), result))).await.is_err() {
+    conn.routes
+        .lock()
+        .expect("routes")
+        .insert(ch, Route::Attach(tx));
+    if conn
+        .out
+        .send(Out::Rpc(response(id.clone(), result)))
+        .await
+        .is_err()
+    {
         return Reply::Sent;
     }
 
@@ -978,7 +1132,10 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
     let framed = conn.framed.load(Ordering::SeqCst);
     let channel = framed.then(|| conn.alloc_channel());
 
-    let only_terminal = params.get("terminal").and_then(Value::as_str).map(String::from);
+    let only_terminal = params
+        .get("terminal")
+        .and_then(Value::as_str)
+        .map(String::from);
     let pods: Vec<String> = match &only_terminal {
         Some(t) => match resolve(&shared, t).await {
             Ok((pod, _)) => vec![pod],
@@ -1001,13 +1158,22 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
     }
     let mut result = json!({"channel": channel, "seq": 0, "terminals": terminals});
     conn.outward(&mut result);
-    if conn.out.send(Out::Rpc(response(id.clone(), result))).await.is_err() {
+    if conn
+        .out
+        .send(Out::Rpc(response(id.clone(), result)))
+        .await
+        .is_err()
+    {
         return Reply::Sent;
     }
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<(String, Value)>(256);
     let mut tasks = Vec::new();
-    let subscribed = Arc::new(Mutex::new(pods.iter().cloned().collect::<std::collections::HashSet<_>>()));
+    let subscribed = Arc::new(Mutex::new(
+        pods.iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>(),
+    ));
     for (pod, client) in clients {
         tasks.push(tokio::spawn(pump_events(pod, client, ev_tx.clone())));
     }
@@ -1024,7 +1190,10 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
             while changes.changed().await.is_ok() {
                 let live = shared2.registry.pod_names();
                 // A pod that dropped out may come back under the same name: subscribe again then.
-                subscribed2.lock().expect("subs").retain(|p| live.contains(p));
+                subscribed2
+                    .lock()
+                    .expect("subs")
+                    .retain(|p| live.contains(p));
                 for pod in live {
                     if !subscribed2.lock().expect("subs").insert(pod.clone()) {
                         continue;
@@ -1033,12 +1202,17 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
                         Ok((snapshot, client)) => {
                             for t in snapshot {
                                 let addr = t.get("address").cloned().unwrap_or(Value::Null);
-                                let ev = notification("event", json!({"type": "created", "terminal": addr, "data": t}));
+                                let ev = notification(
+                                    "event",
+                                    json!({"type": "created", "terminal": addr, "data": t}),
+                                );
                                 if ev_tx2.send((String::new(), ev)).await.is_err() {
                                     return;
                                 }
                             }
-                            joined.0.push(tokio::spawn(pump_events(pod, client, ev_tx2.clone())));
+                            joined
+                                .0
+                                .push(tokio::spawn(pump_events(pod, client, ev_tx2.clone())));
                         }
                         Err(e) => {
                             subscribed2.lock().expect("subs").remove(&pod);
@@ -1085,7 +1259,10 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
     let t = Tasks(tasks);
     match channel {
         Some(ch) => {
-            conn.routes.lock().expect("routes").insert(ch, Route::Events(t));
+            conn.routes
+                .lock()
+                .expect("routes")
+                .insert(ch, Route::Events(t));
         }
         None => conn.line_subs.lock().expect("subs").push(t),
     }
@@ -1109,7 +1286,11 @@ async fn open_subscription(
     Ok((terms, client))
 }
 
-async fn pump_events(pod: String, mut client: LineClient<MuxStream>, tx: mpsc::Sender<(String, Value)>) {
+async fn pump_events(
+    pod: String,
+    mut client: LineClient<MuxStream>,
+    tx: mpsc::Sender<(String, Value)>,
+) {
     loop {
         let msg = match client.next_message().await {
             Ok(m) => m,
@@ -1138,8 +1319,14 @@ async fn pump_events(pod: String, mut client: LineClient<MuxStream>, tx: mpsc::S
 async fn put_begin(conn: &Arc<Conn>, mut params: Value) -> Reply {
     let shared = &conn.shared;
     let (Some(target), Some(transfer)) = (
-        params.get("terminal").and_then(Value::as_str).map(String::from),
-        params.get("transfer").and_then(Value::as_str).map(String::from),
+        params
+            .get("terminal")
+            .and_then(Value::as_str)
+            .map(String::from),
+        params
+            .get("transfer")
+            .and_then(Value::as_str)
+            .map(String::from),
     ) else {
         return err("usage", "terminal and transfer are required");
     };
@@ -1148,7 +1335,10 @@ async fn put_begin(conn: &Arc<Conn>, mut params: Value) -> Reply {
         Err(r) => return r,
     };
     params["terminal"] = Value::String(local);
-    conn.transfers.lock().expect("transfers").insert(transfer, pod.clone());
+    conn.transfers
+        .lock()
+        .expect("transfers")
+        .insert(transfer, pod.clone());
     sticky_call(conn, &pod, "terminal.put_begin", params).await
 }
 
@@ -1156,9 +1346,17 @@ async fn put_piece(conn: &Arc<Conn>, method: &str, params: Value) -> Reply {
     let Some(transfer) = params.get("transfer").and_then(Value::as_str) else {
         return err("usage", "transfer is required");
     };
-    let pod = conn.transfers.lock().expect("transfers").get(transfer).cloned();
+    let pod = conn
+        .transfers
+        .lock()
+        .expect("transfers")
+        .get(transfer)
+        .cloned();
     let Some(pod) = pod else {
-        return err("not_found", format!("no transfer {transfer} on this connection"));
+        return err(
+            "not_found",
+            format!("no transfer {transfer} on this connection"),
+        );
     };
     if method != "terminal.put_chunk" {
         conn.transfers.lock().expect("transfers").remove(transfer);
@@ -1202,16 +1400,38 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
     let Some(target) = params.get("terminal").and_then(Value::as_str) else {
         return err("usage", "terminal is required");
     };
-    let allow_relocate = params.get("allow_relocate").and_then(Value::as_bool).unwrap_or(false);
-    let found = shared.store.get(target).ok().flatten().or_else(|| shared.store.find_by_name(target).ok().flatten());
+    let allow_relocate = params
+        .get("allow_relocate")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let found = shared
+        .store
+        .get(target)
+        .ok()
+        .flatten()
+        .or_else(|| shared.store.find_by_name(target).ok().flatten());
     let Some(s) = found else {
-        return err("not_found", format!("no session {target} in the cluster's records"));
+        return err(
+            "not_found",
+            format!("no session {target} in the cluster's records"),
+        );
     };
-    let local = s.session_id.split_once('/').map(|x| x.1.to_string()).unwrap_or_default();
+    let local = s
+        .session_id
+        .split_once('/')
+        .map(|x| x.1.to_string())
+        .unwrap_or_default();
 
     let pod = if shared.registry.contains(&s.pod_name) {
         // Still there? Then there is nothing to recover.
-        if let Ok(t) = upstream::call(shared, &s.pod_name, "terminal.get", json!({"terminal": local})).await {
+        if let Ok(t) = upstream::call(
+            shared,
+            &s.pod_name,
+            "terminal.get",
+            json!({"terminal": local}),
+        )
+        .await
+        {
             if t.get("state").and_then(Value::as_str) == Some("live") {
                 let _ = shared.store.set_state(&s.session_id, SessionState::Running);
                 let mut t = t;
@@ -1222,7 +1442,10 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
         // Same pod, same volume: the working tree is intact; run the command again.
         s.pod_name.clone()
     } else if allow_relocate {
-        let req = RunRequest { cwd: Some(s.cwd.clone()), repo: s.repo_remote.clone() };
+        let req = RunRequest {
+            cwd: Some(s.cwd.clone()),
+            repo: s.repo_remote.clone(),
+        };
         match shared.admission.admit(&req).await {
             Ok(r) => r.pod.clone(),
             Err(e) => return err("unavailable", format!("no worker to relocate to: {e}")),
@@ -1230,7 +1453,10 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
     } else {
         return err(
             "unavailable",
-            format!("worker {} is offline; wait for it to return, or pass allow_relocate: true", s.pod_name),
+            format!(
+                "worker {} is offline; wait for it to return, or pass allow_relocate: true",
+                s.pod_name
+            ),
         );
     };
 
@@ -1242,7 +1468,14 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
                 cwd = shell_quote(&s.cwd),
                 remote = shell_quote(remote)
             );
-            match upstream::call(shared, &pod, "machine.exec", json!({"line": line, "timeout": 600})).await {
+            match upstream::call(
+                shared,
+                &pod,
+                "machine.exec",
+                json!({"line": line, "timeout": 600}),
+            )
+            .await
+            {
                 Ok(r) if r.get("code").and_then(Value::as_i64) == Some(0) => {}
                 Ok(r) => return err("internal", format!("cloning {remote} on {pod} failed: {r}")),
                 Err(e) => return rpc_err(e),
@@ -1300,7 +1533,17 @@ mod tests {
             updated_at: 2,
         };
         let t = orphan_terminal(&s);
-        for k in ["address", "labels", "argv", "cwd", "state", "created_ms", "screen", "cols", "rows"] {
+        for k in [
+            "address",
+            "labels",
+            "argv",
+            "cwd",
+            "state",
+            "created_ms",
+            "screen",
+            "cols",
+            "rows",
+        ] {
             assert!(t.get(k).is_some(), "{k}");
         }
     }

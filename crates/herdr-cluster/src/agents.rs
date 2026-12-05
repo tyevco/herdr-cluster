@@ -47,11 +47,18 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
         .await??
         .ok_or_else(|| anyhow::anyhow!("closed before handshake"))?;
     if shared.cfg.token.is_empty() || !token_ok(&hs.token, &shared.cfg.token) {
-        write_msg(&mut sock, &HandshakeReply::Rejected("bad token".into())).await.ok();
+        write_msg(&mut sock, &HandshakeReply::Rejected("bad token".into()))
+            .await
+            .ok();
         anyhow::bail!("rejected agent: bad token");
     }
     if hs.protocol != CONTROL_PROTOCOL {
-        write_msg(&mut sock, &HandshakeReply::Rejected(format!("protocol {} unsupported", hs.protocol))).await.ok();
+        write_msg(
+            &mut sock,
+            &HandshakeReply::Rejected(format!("protocol {} unsupported", hs.protocol)),
+        )
+        .await
+        .ok();
         anyhow::bail!("rejected agent: protocol {}", hs.protocol);
     }
     write_msg(&mut sock, &HandshakeReply::Accepted).await?;
@@ -61,7 +68,11 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
         .await?
         .ok_or_else(|| anyhow::anyhow!("no control stream"))?;
     let (pod, node, version) = match read_msg::<_, StreamHeader>(&mut ctrl).await? {
-        Some(StreamHeader::Control { pod_name, node_name, agent_version }) => (pod_name, node_name, agent_version),
+        Some(StreamHeader::Control {
+            pod_name,
+            node_name,
+            agent_version,
+        }) => (pod_name, node_name, agent_version),
         other => anyhow::bail!("first stream was not Control: {other:?}"),
     };
     anyhow::ensure!(
@@ -71,7 +82,14 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
 
     let conn_id = shared.registry.next_conn_id();
     let (ctl_tx, mut ctl_rx) = mpsc::channel::<ClusterToAgent>(32);
-    shared.registry.insert(PodEntry::new(pod.clone(), node.clone(), version.clone(), conn_id, opener, ctl_tx));
+    shared.registry.insert(PodEntry::new(
+        pod.clone(),
+        node.clone(),
+        version.clone(),
+        conn_id,
+        opener,
+        ctl_tx,
+    ));
     tracing::info!(%pod, %node, %version, "worker connected");
 
     let (mut rd, mut wr) = tokio::io::split(ctrl);
@@ -97,7 +115,9 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
             }
         }
     });
-    shared.registry.set_abort(&pod, conn_id, reader.abort_handle());
+    shared
+        .registry
+        .set_abort(&pod, conn_id, reader.abort_handle());
 
     // Streams the agent opens later: `hc` clients inside the pod.
     let s3 = shared.clone();
@@ -109,7 +129,10 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
             tokio::spawn(async move {
                 match read_msg::<_, StreamHeader>(&mut s).await {
                     Ok(Some(StreamHeader::ClientRpc { caller_terminal })) => {
-                        let origin = crate::frontend::Origin { pod, caller_terminal };
+                        let origin = crate::frontend::Origin {
+                            pod,
+                            caller_terminal,
+                        };
                         crate::frontend::serve_conn_from(s, shared, Some(origin)).await;
                     }
                     Ok(Some(other)) => tracing::warn!(%pod, "unexpected agent stream {other:?}"),
@@ -154,7 +177,11 @@ fn on_message(shared: &Shared, pod: &str, conn_id: u64, msg: AgentToCluster) {
         }
         AgentToCluster::DrainAck(d) => {
             reg.update(pod, conn_id, |p| {
-                p.drain = if d { DrainState::Acked(std::time::Instant::now()) } else { DrainState::Active };
+                p.drain = if d {
+                    DrainState::Acked(std::time::Instant::now())
+                } else {
+                    DrainState::Active
+                };
             });
         }
         AgentToCluster::SessionSync(list) => {
@@ -170,9 +197,14 @@ fn on_message(shared: &Shared, pod: &str, conn_id: u64, msg: AgentToCluster) {
                 SessionEvent::Created(s) => record(shared, pod, &s, &repos),
                 SessionEvent::Finished { address, exit_code } => shared
                     .store
-                    .set_state(&format!("{pod}/{address}"), SessionState::Exited(exit_code.unwrap_or(-1)))
+                    .set_state(
+                        &format!("{pod}/{address}"),
+                        SessionState::Exited(exit_code.unwrap_or(-1)),
+                    )
                     .map(|_| ()),
-                SessionEvent::Removed { address } => shared.store.remove(&format!("{pod}/{address}")).map(|_| ()),
+                SessionEvent::Removed { address } => {
+                    shared.store.remove(&format!("{pod}/{address}")).map(|_| ())
+                }
             };
             if let Err(e) = res {
                 tracing::error!("store: {e}");
@@ -190,7 +222,12 @@ fn state_of(s: &RemoteSession) -> SessionState {
 }
 
 /// Insert or refresh one session in the WAL.
-pub fn record(shared: &Shared, pod: &str, s: &RemoteSession, repos: &[RepoInfo]) -> crate::store::Result<()> {
+pub fn record(
+    shared: &Shared,
+    pod: &str,
+    s: &RemoteSession,
+    repos: &[RepoInfo],
+) -> crate::store::Result<()> {
     let id = format!("{pod}/{}", s.address);
     let existing = shared.store.get(&id)?;
     let repo_remote = existing
@@ -206,7 +243,10 @@ pub fn record(shared: &Shared, pod: &str, s: &RemoteSession, repos: &[RepoInfo])
         command: s.argv.clone(),
         repo_remote,
         state: state_of(s),
-        created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(if s.created_ms > 0 { s.created_ms } else { now }),
+        created_at: existing
+            .as_ref()
+            .map(|e| e.created_at)
+            .unwrap_or(if s.created_ms > 0 { s.created_ms } else { now }),
         updated_at: now,
     };
     if existing.as_ref() != Some(&p) {
@@ -227,13 +267,21 @@ pub fn repo_for_cwd(repos: &[RepoInfo], cwd: &str) -> Option<String> {
 }
 
 /// Reconcile the WAL with a pod's full session list.
-fn sync_sessions(shared: &Shared, pod: &str, list: &[RemoteSession], repos: &[RepoInfo]) -> crate::store::Result<()> {
+fn sync_sessions(
+    shared: &Shared,
+    pod: &str,
+    list: &[RemoteSession],
+    repos: &[RepoInfo],
+) -> crate::store::Result<()> {
     for s in list {
         record(shared, pod, s, repos)?;
     }
     // Running sessions the pod no longer reports were lost.
     shared.store.update_pod(pod, |p| {
-        let local = p.session_id.strip_prefix(&format!("{pod}/")).unwrap_or(&p.session_id);
+        let local = p
+            .session_id
+            .strip_prefix(&format!("{pod}/"))
+            .unwrap_or(&p.session_id);
         let present = list.iter().any(|s| s.address == local);
         (!present && p.state == SessionState::Running).then_some(SessionState::Orphaned)
     })?;
@@ -268,7 +316,12 @@ mod tests {
 
     #[test]
     fn cwd_repo() {
-        let repos = vec![RepoInfo { path: "/workspace/app".into(), remote: Some("r".into()), branch: None, has_warm_cache: false }];
+        let repos = vec![RepoInfo {
+            path: "/workspace/app".into(),
+            remote: Some("r".into()),
+            branch: None,
+            has_warm_cache: false,
+        }];
         assert_eq!(repo_for_cwd(&repos, "/workspace/app/src"), Some("r".into()));
         assert_eq!(repo_for_cwd(&repos, "/workspace/apple"), None);
     }
