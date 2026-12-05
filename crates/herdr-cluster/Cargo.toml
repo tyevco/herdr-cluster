@@ -35,6 +35,8 @@ anyhow = { workspace = true }
 kube = { workspace = true, optional = true }
 k8s-openapi = { workspace = true, optional = true, features = ["v1_33"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+# SHA-256 for the token-review cache key; already linked in through rustls.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 
 [dev-dependencies]
 herdr-agent = { workspace = true }

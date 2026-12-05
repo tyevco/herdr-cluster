@@ -341,6 +341,71 @@ async fn bad_token_is_rejected() {
     t.abort();
 }
 
+/// With `--auth k8s` the projected token names the pod: an agent cannot
+/// claim another pod's name, the shared token no longer works, and only the
+/// StatefulSet's current pods get in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn k8s_tokens_name_the_pod() {
+    use herdr_cluster::auth::{AuthMode, StaticReviewer};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = ClusterConfig::for_tests(dir.path().join("state.redb"));
+    cfg.auth = AuthMode::K8s;
+    let reviewer = Arc::new(StaticReviewer::default());
+    for (tok, pod) in [
+        ("tok-0", "herdr-worker-0"),
+        ("tok-1", "herdr-worker-1"),
+        ("tok-9", "herdr-worker-9"),
+    ] {
+        reviewer
+            .tokens
+            .lock()
+            .unwrap()
+            .insert(tok.into(), StaticReviewer::worker_review(pod));
+    }
+    let c = herdr_cluster::start_with(cfg, None, Some(Box::new(reviewer.clone())))
+        .await
+        .unwrap();
+    c.shared.registry.set_members(Some(
+        ["herdr-worker-0", "herdr-worker-1"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    ));
+    let core = MockCore::start().await;
+    let ws = tempfile::tempdir().unwrap();
+    let agent = |pod: &str, token: herdr_agent::config::TokenSource| {
+        let mut cfg = agent_config(&c.agent_addr.to_string(), pod, &core, ws.path(), 0.1);
+        cfg.token = token;
+        tokio::spawn(herdr_agent::run(cfg))
+    };
+
+    // worker-0's token, read from a file as in a pod, claiming worker-1.
+    let tok_file = ws.path().join("token");
+    std::fs::write(&tok_file, "tok-0\n").unwrap();
+    let liar = agent(
+        "herdr-worker-1",
+        herdr_agent::config::TokenSource::File(tok_file.clone()),
+    );
+    // The shared token is not a worker credential any more.
+    let shared = agent("herdr-worker-1", "test-token".into());
+    // A real pod, but not one of the StatefulSet's.
+    let stranger = agent("herdr-worker-9", "tok-9".into());
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(c.shared.registry.pod_names().is_empty());
+    for t in [liar, shared, stranger] {
+        t.abort();
+    }
+
+    // The pod's own token, under its own name, gets in.
+    let honest = agent(
+        "herdr-worker-0",
+        herdr_agent::config::TokenSource::File(tok_file),
+    );
+    until_ready(&c, "herdr-worker-0", 0).await;
+    assert_eq!(c.shared.registry.pod_names(), ["herdr-worker-0"]);
+    honest.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn saturated_pods_are_skipped_and_runs_queue() {
     let dir = tempfile::tempdir().unwrap();
