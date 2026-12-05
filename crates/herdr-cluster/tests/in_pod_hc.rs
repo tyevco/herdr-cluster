@@ -129,3 +129,37 @@ async fn a_full_pod_spills_to_the_scheduler_without_its_caller() {
     let t = w1.core.terminals.lock().unwrap()[0].clone();
     assert_eq!(t["parent"], Value::Null);
 }
+
+/// `started-by` on a run reaches the session's environment, and sub-agents
+/// an agent starts from inside the pod inherit it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn started_by_reaches_the_session_and_its_sub_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cluster(&dir).await;
+    let w0 = worker(&c, "w0", 0.2).await;
+    until_ready(&c, &["w0"]).await;
+    let who = "Ty Coles <ty@example.com>";
+
+    // From a laptop: the label becomes HERDR_STARTED_BY.
+    let mut client = Client::connect(c.client_addr.unwrap()).await;
+    let r = client
+        .call("terminal.run", json!({"argv": ["claude"], "labels": {"started-by": who}}))
+        .await;
+    assert_eq!(ok(&r)["address"], "w0/t1");
+    let t1 = w0.core.terminals.lock().unwrap()[0].clone();
+    assert_eq!(t1["env"]["HERDR_STARTED_BY"], who);
+
+    // That agent (w0's t1, running as this process) starts a sub-agent with
+    // no label: it inherits the label and the environment variable.
+    w0.core.terminals.lock().unwrap()[0]["pid"] = json!(std::process::id());
+    let r = hc(&w0.sock, "terminal.run", run_params("sub")).await;
+    assert_eq!(ok(&r)["address"], "w0/t2");
+    let t2 = w0.core.terminals.lock().unwrap()[1].clone();
+    assert_eq!(t2["labels"]["started-by"], who);
+    assert_eq!(t2["env"]["HERDR_STARTED_BY"], who);
+
+    // Nobody named: no variable, so no co-author.
+    let r = client.call("terminal.run", json!({"argv": ["claude"]})).await;
+    let t3 = w0.core.terminals.lock().unwrap()[2].clone();
+    assert!(ok(&r).is_object() && t3["env"].get("HERDR_STARTED_BY").is_none(), "{t3}");
+}

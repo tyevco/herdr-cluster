@@ -766,10 +766,52 @@ fn run_request(params: &Value) -> RunRequest {
     }
 }
 
+/// The label naming who a task is for (`Name <email>`); sessions get it as
+/// `HERDR_STARTED_BY`, which the workers' git hook turns into a
+/// `Co-authored-by` trailer.
+pub const STARTED_BY_LABEL: &str = "started-by";
+
+/// A run without `started-by` inherits its caller's, so sub-agents an agent
+/// starts credit the same person. Then the label, if any, goes into the
+/// session's environment.
+async fn started_by(shared: &Shared, params: &mut Value) {
+    let obj = params.as_object_mut().expect("object");
+    let own = obj
+        .get("labels")
+        .and_then(|l| l.get(STARTED_BY_LABEL))
+        .and_then(Value::as_str)
+        .map(String::from);
+    let who = match own {
+        Some(w) => Some(w),
+        None => match obj.get("caller").and_then(Value::as_str).and_then(split_address) {
+            // Only a caller on a worker (pod/tN) can be looked up.
+            Some((pod, local)) if shared.registry.contains(pod) && !local.starts_with("ppid:") => {
+                let t = upstream::call(shared, pod, "terminal.get", json!({"terminal": local})).await;
+                let w = t.ok().and_then(|t| t["labels"][STARTED_BY_LABEL].as_str().map(String::from));
+                if let Some(w) = &w {
+                    let labels = obj.entry("labels").or_insert_with(|| json!({}));
+                    if let Some(l) = labels.as_object_mut() {
+                        l.insert(STARTED_BY_LABEL.into(), Value::String(w.clone()));
+                    }
+                }
+                w
+            }
+            _ => None,
+        },
+    };
+    if let Some(w) = who.filter(|w| !w.trim().is_empty()) {
+        let env = obj.entry("env").or_insert_with(|| json!({}));
+        if let Some(e) = env.as_object_mut() {
+            e.insert("HERDR_STARTED_BY".into(), Value::String(w));
+        }
+    }
+}
+
 async fn terminal_run(shared: &Shared, mut params: Value, origin: Option<&str>) -> Reply {
     if !params.is_object() {
         params = json!({});
     }
+    started_by(shared, &mut params).await;
     // `on` pins a pod. hc's CLI cannot pass a nested `--on k3s/herdr-worker-1`
     // through a front core, so `--label herdr-cluster/on=herdr-worker-1` does the same.
     let on = params
