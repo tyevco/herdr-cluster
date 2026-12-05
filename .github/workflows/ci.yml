@@ -79,5 +79,8 @@ jobs:
             if ($out -notmatch "up to date") { throw "not idempotent: $out" }
             $out = & $ps -NoProfile -ExecutionPolicy Bypass -File scripts/install-bridge.ps1 some-host -Dir $dir 2>&1 | Out-String
             if ($LASTEXITCODE -eq 0 -or $out -notmatch "not installed") { throw "expected hc missing: $out" }
+            Write-Host $out
             Remove-Item -Recurse -Force $dir
           }
+          # The last run failed on purpose; the runner would exit with its code.
+          exit 0
