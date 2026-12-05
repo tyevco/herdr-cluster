@@ -45,6 +45,21 @@ pub struct PersistedSession {
     /// which inherits nothing from the old row.
     #[serde(default)]
     pub core_created_ms: u64,
+    /// Whose session this is: the tailnet login that started it, or that
+    /// started the root of its run tree. `None`: an operator's.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// The owner had the admin role when the tree was started (no quota, not
+    /// stopped by a closed admission).
+    #[serde(default)]
+    pub owner_admin: bool,
+}
+
+/// Whose a new session is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Owner {
+    pub login: String,
+    pub admin: bool,
 }
 
 /// Longest parent chain followed; deeper trees are cut off.
@@ -252,12 +267,13 @@ impl Store {
         Ok(())
     }
 
-    /// Record who started `id` and for whom.
+    /// Record who started `id`, for whom, and whose it is.
     pub fn set_lineage(
         &self,
         id: &str,
         parent: Option<String>,
         started_by: Option<String>,
+        owner: Option<Owner>,
     ) -> Result<()> {
         let tx = self.db.begin_write()?;
         {
@@ -270,6 +286,8 @@ impl Store {
                 // A terminal is never its own ancestor.
                 s.parent = parent.filter(|p| p != id);
                 s.started_by = started_by;
+                s.owner_admin = owner.as_ref().is_some_and(|o| o.admin);
+                s.owner = owner.map(|o| o.login);
                 t.insert(id, rmp_serde::to_vec_named(&s)?.as_slice())?;
             }
         }
@@ -307,6 +325,15 @@ impl Store {
             out.push(rmp_serde::from_slice(v.value())?);
         }
         Ok(out)
+    }
+
+    /// Running sessions owned by `login`.
+    pub fn live_owned(&self, login: &str) -> Result<usize> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|s| s.state == SessionState::Running && s.owner.as_deref() == Some(login))
+            .count())
     }
 
     pub fn list_pod(&self, pod: &str) -> Result<Vec<PersistedSession>> {
@@ -483,6 +510,8 @@ mod tests {
             parent: None,
             started_by: None,
             core_created_ms: 0,
+            owner: None,
+            owner_admin: false,
         }
     }
 
@@ -541,8 +570,10 @@ mod tests {
             s.upsert(&sess(id, &id[..2], SessionState::Running))
                 .unwrap();
         }
-        s.set_lineage("w0/t2", Some("w0/t1".into()), None).unwrap();
-        s.set_lineage("w1/t1", Some("w0/t2".into()), None).unwrap();
+        s.set_lineage("w0/t2", Some("w0/t1".into()), None, None)
+            .unwrap();
+        s.set_lineage("w1/t1", Some("w0/t2".into()), None, None)
+            .unwrap();
         assert!(s.in_tree("w0/t1", "w0/t1").unwrap());
         assert!(s.in_tree("w0/t1", "w1/t1").unwrap());
         assert!(!s.in_tree("w0/t2", "w0/t1").unwrap());
@@ -556,7 +587,8 @@ mod tests {
         assert!(s.in_tree("w1/t2", "w1/t1").unwrap());
         assert!(!s.in_tree("w0/t1", "w1/t1").unwrap());
         // A loop does not hang the walk.
-        s.set_lineage("w1/t2", Some("w1/t1".into()), None).unwrap();
+        s.set_lineage("w1/t2", Some("w1/t1".into()), None, None)
+            .unwrap();
         assert!(!s.in_tree("w0/t1", "w1/t1").unwrap());
     }
 
@@ -571,8 +603,10 @@ mod tests {
         s.upsert(&old).unwrap();
         s.upsert(&sess("w0/t3", "w0", SessionState::Running))
             .unwrap();
-        s.set_lineage("w0/t2", Some("w0/t1".into()), None).unwrap();
-        s.set_lineage("w0/t3", Some("w0/t2".into()), None).unwrap();
+        s.set_lineage("w0/t2", Some("w0/t1".into()), None, None)
+            .unwrap();
+        s.set_lineage("w0/t3", Some("w0/t2".into()), None, None)
+            .unwrap();
         assert_eq!(s.prune(100, 0).unwrap(), 1);
         assert!(s.get("w0/t2").unwrap().is_none());
         assert!(s.in_tree("w0/t1", "w0/t3").unwrap());

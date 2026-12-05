@@ -416,6 +416,39 @@ impl Client {
         s.write_all(&herdr_cluster::identity::proxy_v2_header(src, addr))
             .await
             .unwrap();
+        Self::hello_on(s).await
+    }
+
+    /// [`Client::connect_tailnet`], switched to framed mode (for attach).
+    pub async fn connect_tailnet_framed(
+        addr: std::net::SocketAddr,
+        src: std::net::SocketAddr,
+    ) -> Client {
+        use tokio::io::AsyncWriteExt;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(&herdr_cluster::identity::proxy_v2_header(src, addr))
+            .await
+            .unwrap();
+        let mut line = Framed::new(s, LineCodec::default());
+        line.send(hcwire::request(0, "hello", json!({"framed": true})))
+            .await
+            .unwrap();
+        let r = line.next().await.unwrap().unwrap();
+        let v: Value = serde_json::from_slice(&r).unwrap();
+        assert_eq!(v["result"]["framed"], true, "{v}");
+        let parts = line.into_parts();
+        let mut fp = FramedParts::new::<Frame>(parts.io, FrameCodec);
+        fp.read_buf = parts.read_buf;
+        Client {
+            line: None,
+            framed: Some(Framed::from_parts(fp)),
+            next: 1,
+            backlog: vec![],
+            frames: vec![],
+        }
+    }
+
+    async fn hello_on(s: TcpStream) -> (Client, Value) {
         let mut c = Client {
             line: Some(Framed::new(s, LineCodec::default())),
             framed: None,

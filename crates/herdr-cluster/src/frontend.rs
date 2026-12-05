@@ -30,9 +30,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio_util::codec::{Framed, FramedParts};
 
-use crate::identity::ClientIdentity;
+use crate::identity::{ClientIdentity, Role};
 use crate::scheduler::RunRequest;
-use crate::store::{PersistedSession, SessionState};
+use crate::store::{Owner, PersistedSession, SessionState};
 use crate::{agents, upstream, Shared};
 
 /// hc methods plus the cluster's extensions, advertised in `hello`.
@@ -75,6 +75,7 @@ pub const METHODS: &[&str] = &[
     "rpc.discover",
     "cluster.status",
     "cluster.resume",
+    "cluster.admission",
 ];
 
 /// What hc 0.1.23 announces. Used until a worker's own `hello` has been seen
@@ -173,7 +174,71 @@ impl Origin {
     }
 }
 
+/// Who is calling, for authorization.
+#[derive(Clone, Copy)]
+enum Caller<'a> {
+    /// The unix socket, or any client with `--client-auth none`.
+    Operator,
+    /// A person on the tailnet.
+    Person(&'a ClientIdentity),
+    /// `hc` inside a worker pod.
+    Pod(&'a Origin),
+}
+
+impl Caller<'_> {
+    /// A tailnet user without the admin role: reaches only their own sessions.
+    fn user(&self) -> Option<&ClientIdentity> {
+        match self {
+            Caller::Person(id) if id.role == Role::User => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Operators and tailnet admins.
+    fn admin(&self) -> bool {
+        match self {
+            Caller::Operator => true,
+            Caller::Person(id) => id.role == Role::Admin,
+            Caller::Pod(_) => false,
+        }
+    }
+}
+
 impl Conn {
+    fn caller(&self) -> Caller<'_> {
+        match (&self.origin, &self.ident) {
+            (Some(o), _) => Caller::Pod(o),
+            (None, Some(id)) => Caller::Person(id),
+            (None, None) => Caller::Operator,
+        }
+    }
+
+    /// `(login, role)` for the audit line.
+    fn audit_who(&self) -> (String, &'static str) {
+        match self.caller() {
+            Caller::Operator => ("operator".into(), "admin"),
+            Caller::Person(id) => (id.login.clone(), id.role.as_str()),
+            Caller::Pod(o) => {
+                let owner = o
+                    .root()
+                    .and_then(|r| self.shared.store.get(&r).ok().flatten())
+                    .and_then(|s| s.owner);
+                let t = o.root().unwrap_or_else(|| o.pod.clone());
+                (
+                    owner.map_or_else(|| format!("pod:{t}"), |l| format!("{l} (pod:{t})")),
+                    "pod",
+                )
+            }
+        }
+    }
+
+    fn audit(&self, method: &str, target: Option<&str>, outcome: &str) {
+        let (login, role) = self.audit_who();
+        self.shared
+            .audit
+            .record(&login, role, method, target, outcome);
+    }
+
     fn alloc_channel(&self) -> u32 {
         self.next_channel.fetch_add(1, Ordering::SeqCst)
     }
@@ -349,6 +414,7 @@ async fn serve_as<S>(
                 match classify(v) {
                     Some(Rpc::Request { id, method, params }) if method == "hello" => {
                         conn.note_hello(&params);
+                        conn.audit("hello", None, "ok");
                         let to_framed = params.get("framed").and_then(Value::as_bool).unwrap_or(false);
                         let r = hello_result(&conn.shared, to_framed);
                         if line.send(response(id, r)).await.is_err() { conn.clear(); return }
@@ -393,6 +459,7 @@ async fn framed_loop<S>(
                     match classify(v) {
                         Some(Rpc::Request { id, method, params }) if method == "hello" => {
                             conn.note_hello(&params);
+                            conn.audit("hello", None, "ok");
                             let r = hello_result(&conn.shared, true);
                             if io.send(Frame::rpc(&response(id, r))).await.is_err() { return }
                         }
@@ -473,19 +540,30 @@ fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value
                 }
             }
         }
-        if let Some(id) = &conn.ident {
-            tracing::debug!(login = %id.login, role = id.role.as_str(), %method, "client call");
-        }
-        let reply = match &conn.origin {
-            Some(origin) => {
+        let target = crate::audit::target(&method, &params);
+        let reply = match conn.caller() {
+            Caller::Pod(origin) => {
                 from_pod(&conn.shared, origin, &mut params).await;
                 match gate(&conn.shared, origin, &method, &mut params).await {
                     Ok(()) => dispatch(&conn, &id, &method, params).await,
                     Err(r) => r,
                 }
             }
-            None => dispatch(&conn, &id, &method, params).await,
+            c => match c.user() {
+                Some(user) => match gate_user(&conn.shared, user, &method, &mut params).await {
+                    Ok(()) => dispatch(&conn, &id, &method, params).await,
+                    Err(r) => r,
+                },
+                None => dispatch(&conn, &id, &method, params).await,
+            },
         };
+        let outcome = match &reply {
+            Reply::Ok(_) | Reply::Sent => "ok".to_string(),
+            Reply::Raw(raw) if raw.get("error").is_none() => "ok".to_string(),
+            Reply::Raw(raw) => error_kind(&raw["error"]),
+            Reply::Err(e) => error_kind(e),
+        };
+        conn.audit(&method, target.as_deref(), &outcome);
         let msg = match reply {
             Reply::Ok(mut r) => {
                 conn.outward(&mut r);
@@ -505,6 +583,16 @@ fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value
     });
 }
 
+/// An error's `data.kind`, for the audit line.
+fn error_kind(e: &Value) -> String {
+    e.pointer("/data/kind")
+        .and_then(Value::as_str)
+        .unwrap_or("error")
+        .chars()
+        .take(64)
+        .collect()
+}
+
 pub fn hello_result(shared: &Shared, framed: bool) -> Value {
     json!({
         "core": {"id": shared.core_id, "name": shared.cfg.name},
@@ -521,7 +609,7 @@ pub fn hello_result(shared: &Shared, framed: bool) -> Value {
 async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> Reply {
     let shared = &conn.shared;
     match method {
-        "server.status" => Reply::Ok(server_status(shared)),
+        "server.status" => Reply::Ok(server_status(shared, conn.caller().user())),
         "server.stop" | "server.restart" | "machine.add" | "machine.connect" | "machine.rename"
         | "machine.rm" => err(
             "refused",
@@ -529,8 +617,8 @@ async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> 
         ),
         "machine.list" => Reply::Ok(machine_list(shared)),
         "templates.list" | "rpc.discover" => any_pod(shared, method, params).await,
-        "terminal.list" => terminal_list(shared, params, conn.origin.as_ref()).await,
-        "terminal.run" => terminal_run(shared, params, conn.origin.as_ref()).await,
+        "terminal.list" => terminal_list(shared, params, visible_to(shared, conn.caller())).await,
+        "terminal.run" => terminal_run(shared, params, conn.caller()).await,
         "terminal.attach" => attach(conn, id, params).await,
         "events.subscribe" => subscribe(conn, id, params).await,
         "terminal.put_begin" => put_begin(conn, params).await,
@@ -541,8 +629,12 @@ async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> 
             on_pod(shared, method, params, false).await
         }
         "doc.get" | "doc.set" => on_pod(shared, method, params, true).await,
-        "cluster.status" => Reply::Ok(cluster_status(shared)),
+        "cluster.status" => Reply::Ok(match conn.caller().user() {
+            Some(user) => user_status(shared, user),
+            None => cluster_status(shared),
+        }),
         "cluster.resume" => resume(shared, params).await,
+        "cluster.admission" => cluster_admission(shared, conn.caller(), &params),
         m if ADDRESS_METHODS.contains(&m) => address_call(shared, m, params).await,
         _ => Reply::Err(
             json!({"code": -32601, "message": format!("unknown method {method}"), "data": {"kind": "unknown_method"}}),
@@ -754,6 +846,170 @@ async fn gate(
         _ => Err(forbidden(format!(
             "{method} is not available to hc in a worker pod"
         ))),
+    }
+}
+
+/// Whose terminal `addr` (`pod/tN`) is: the owner its WAL row records.
+pub fn terminal_owner(shared: &Shared, addr: &str) -> Option<String> {
+    shared.store.get(addr).ok().flatten().and_then(|s| s.owner)
+}
+
+fn owned_by(shared: &Shared, addr: &str, login: &str) -> bool {
+    terminal_owner(shared, addr).as_deref() == Some(login)
+}
+
+/// A user's terminal reference as `pod/tN`. `pod/tN` and `pod/name` must be
+/// theirs; a bare name or `tN` means one of their own sessions (a running
+/// one wins over finished ones), never someone else's.
+async fn resolve_owned(
+    shared: &Shared,
+    user: &ClientIdentity,
+    addr: &str,
+) -> Result<String, Reply> {
+    let a = if addr.contains('/') {
+        canonical(shared, addr).await?
+    } else {
+        let mine: Vec<PersistedSession> = shared
+            .store
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.owner.as_deref() == Some(user.login.as_str()))
+            .filter(|s| {
+                s.name.as_deref() == Some(addr)
+                    || s.session_id.split_once('/').is_some_and(|(_, l)| l == addr)
+            })
+            .collect();
+        let running = mine.iter().any(|s| s.state == SessionState::Running);
+        let mut ids: Vec<String> = mine
+            .into_iter()
+            .filter(|s| !running || s.state == SessionState::Running)
+            .map(|s| s.session_id)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        match ids.len() {
+            0 => return Err(err("not_found", format!("you have no terminal {addr}"))),
+            1 => ids.remove(0),
+            _ => {
+                let pairs: Vec<(String, String)> = ids
+                    .iter()
+                    .filter_map(|i| i.split_once('/'))
+                    .map(|(p, l)| (p.to_string(), l.to_string()))
+                    .collect();
+                return Err(ambiguous(addr, &pairs));
+            }
+        }
+    };
+    if owned_by(shared, &a, &user.login) {
+        Ok(a)
+    } else {
+        Err(forbidden(format!("{addr} is not one of your sessions")))
+    }
+}
+
+/// What a tailnet user (role `user`) may do: their own sessions, nothing of
+/// anyone else's, and nothing that reaches past sessions (`machine.exec`,
+/// `file.*`, `doc.*`, moving a session, the admission switch).
+///
+/// On success, a terminal the call targets is rewritten to its `pod/tN`, so
+/// the handler routes exactly what was checked.
+async fn gate_user(
+    shared: &Shared,
+    user: &ClientIdentity,
+    method: &str,
+    params: &mut Value,
+) -> Result<(), Reply> {
+    if !params.is_object() {
+        *params = json!({});
+    }
+    // hc outside the cluster names its caller by process id, which means
+    // nothing here; it must not stand for a terminal either.
+    params.as_object_mut().expect("object").remove("caller");
+    let nonempty = |p: &Value, k: &str| {
+        p.get(k)
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+    };
+    match method {
+        "hello" | "server.status" | "machine.list" | "templates.list" | "rpc.discover"
+        | "cluster.status" => Ok(()),
+        // Bound to a transfer this connection began (checked at put_begin).
+        "terminal.put_chunk" | "terminal.put_finish" | "terminal.put_abort" => Ok(()),
+        "terminal.list" | "events.subscribe" | "terminal.run" => {
+            for key in ["terminal", "children_of", "parent"] {
+                if method == "terminal.run" && key != "parent" {
+                    continue;
+                }
+                if let Some(t) = nonempty(params, key) {
+                    params[key] = Value::String(resolve_owned(shared, user, &t).await?);
+                }
+            }
+            Ok(())
+        }
+        "cluster.resume" => {
+            if params.get("allow_relocate").and_then(Value::as_bool) == Some(true) {
+                return Err(forbidden(
+                    "moving a session to another worker (allow_relocate) is for admins",
+                ));
+            }
+            let t = nonempty(params, "terminal").unwrap_or_default();
+            let mut found: Vec<String> = match shared.store.get(&t).ok().flatten() {
+                Some(s) => vec![s.session_id],
+                None => shared
+                    .store
+                    .find_all_by_name(&t)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| s.session_id)
+                    .collect(),
+            };
+            found.retain(|id| owned_by(shared, id, &user.login));
+            match found.as_slice() {
+                [id] => {
+                    params["terminal"] = Value::String(id.clone());
+                    Ok(())
+                }
+                [] => Err(forbidden(format!("you have no session {t}"))),
+                _ => Err(err("ambiguous", format!("{t} is ambiguous: use pod/tN"))),
+            }
+        }
+        m if m == "terminal.attach"
+            || m == "terminal.put_begin"
+            || ADDRESS_METHODS.contains(&m) =>
+        {
+            match nonempty(params, "terminal") {
+                Some(t) => {
+                    params["terminal"] = Value::String(resolve_owned(shared, user, &t).await?);
+                    Ok(())
+                }
+                None => Err(forbidden("name a terminal")),
+            }
+        }
+        _ => Err(forbidden(format!("{method} is for admins"))),
+    }
+}
+
+/// Which terminals a caller may see: an in-pod client its run tree, a user
+/// their own sessions; `None` for operators and admins (everything).
+fn visible_to(shared: &Arc<Shared>, caller: Caller<'_>) -> Option<Visible> {
+    match caller {
+        Caller::Pod(o) => {
+            let root = o.root();
+            let shared = shared.clone();
+            Some(Arc::new(move |t: &Value| {
+                let addr = t.as_str().unwrap_or("");
+                root.as_deref()
+                    .is_some_and(|r| shared.store.in_tree(r, addr).unwrap_or(false))
+            }) as Visible)
+        }
+        c => c.user().map(|u| {
+            let login = u.login.clone();
+            let shared = shared.clone();
+            Arc::new(move |t: &Value| owned_by(&shared, t.as_str().unwrap_or(""), &login))
+                as Visible
+        }),
     }
 }
 
@@ -1020,9 +1276,24 @@ fn local_doc(shared: &Shared, method: &str, params: &Value) -> Reply {
 // ---------------------------------------------------------------------------
 // Status
 
-fn server_status(shared: &Shared) -> Value {
+fn server_status(shared: &Shared, user: Option<&ClientIdentity>) -> Value {
     let (mut live, mut finished) = (0u64, 0u64);
-    for pod in shared.registry.pod_names() {
+    if let Some(u) = user {
+        for s in shared.store.list().unwrap_or_default() {
+            if s.owner.as_deref() == Some(u.login.as_str()) {
+                match s.state {
+                    SessionState::Running => live += 1,
+                    _ => finished += 1,
+                }
+            }
+        }
+    }
+    let pods = if user.is_none() {
+        shared.registry.pod_names()
+    } else {
+        Vec::new()
+    };
+    for pod in pods {
         shared.registry.with_pod(&pod, |p| {
             for s in &p.sessions {
                 if s.state == "live" {
@@ -1093,13 +1364,57 @@ fn cluster_status(shared: &Shared) -> Value {
         },
         "repo_affinity": affinity,
         "scaler": shared.scaler_status(),
+        "admission": {"open": shared.admission_open.load(Ordering::SeqCst)},
     })
+}
+
+/// `cluster.status` for a tailnet user: their own sessions and queue.
+fn user_status(shared: &Shared, user: &ClientIdentity) -> Value {
+    let mine: Vec<PersistedSession> = shared
+        .store
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.owner.as_deref() == Some(user.login.as_str()))
+        .collect();
+    let count = |f: fn(&SessionState) -> bool| mine.iter().filter(|s| f(&s.state)).count();
+    json!({
+        "name": shared.cfg.name,
+        "you": {"login": user.login, "role": user.role.as_str(), "node": user.node},
+        "sessions": {
+            "running": count(|s| *s == SessionState::Running),
+            "orphaned": count(|s| *s == SessionState::Orphaned),
+            "exited": count(|s| matches!(s, SessionState::Exited(_))),
+        },
+        "queued": shared.admission.queued_for(Some(&user.login)),
+        "max_sessions": shared.cfg.max_sessions_per_user,
+        "admission": {"open": shared.admission_open.load(Ordering::SeqCst)},
+    })
+}
+
+/// `cluster.admission {open?}`: admins open or close admission for users'
+/// runs (a kill switch); the state survives restarts.
+fn cluster_admission(shared: &Shared, caller: Caller<'_>, params: &Value) -> Reply {
+    if !caller.admin() {
+        return forbidden("cluster.admission is for admins");
+    }
+    if let Some(open) = params.get("open").and_then(Value::as_bool) {
+        if let Err(e) = shared
+            .store
+            .doc_set(crate::ADMISSION_DOC, &json!({"open": open}), None)
+        {
+            return err("internal", e.to_string());
+        }
+        shared.admission_open.store(open, Ordering::SeqCst);
+        tracing::warn!(open, "admission for users' runs changed");
+    }
+    Reply::Ok(json!({"open": shared.admission_open.load(Ordering::SeqCst)}))
 }
 
 // ---------------------------------------------------------------------------
 // terminal.list
 
-async fn terminal_list(shared: &Shared, params: Value, origin: Option<&Origin>) -> Reply {
+async fn terminal_list(shared: &Shared, params: Value, visible: Option<Visible>) -> Reply {
     let pods = shared.registry.pod_names();
     let calls = pods.iter().map(|pod| {
         let params = params.clone();
@@ -1154,14 +1469,9 @@ async fn terminal_list(shared: &Shared, params: Value, origin: Option<&Origin>) 
             }
         }
     }
-    if let Some(o) = origin {
-        // An in-pod client sees its own run tree.
-        let root = o.root();
-        terminals.retain(|t| {
-            let a = t.get("address").and_then(Value::as_str).unwrap_or("");
-            root.as_deref()
-                .is_some_and(|r| shared.store.in_tree(r, a).unwrap_or(false))
-        });
+    if let Some(v) = visible {
+        // An in-pod client sees its own run tree; a user, their sessions.
+        terminals.retain(|t| v(&t["address"]));
     }
     Reply::Ok(json!({"terminals": terminals, "hidden_finished": hidden, "machines": machines}))
 }
@@ -1201,7 +1511,19 @@ fn run_request(params: &Value) -> RunRequest {
             .pointer("/labels/repo")
             .and_then(Value::as_str)
             .map(String::from),
+        owner: None,
     }
+}
+
+/// Whether a recorded `started-by` is fit to hand on: one line, `Name <id>`.
+/// The id is an email for people outside the tailnet, or a tailnet login.
+fn plausible_started_by(w: &str) -> bool {
+    w.len() <= 256
+        && !w.chars().any(char::is_control)
+        && w.ends_with('>')
+        && w.split_once(" <").is_some_and(|(n, id)| {
+            !n.trim().is_empty() && id.len() > 1 && !id[..id.len() - 1].contains(['<', '>'])
+        })
 }
 
 /// The label naming who a task is for (`Name <email>`); sessions get it as
@@ -1236,9 +1558,13 @@ fn started_by(
     shared: &Shared,
     params: &mut Value,
     from_pod: bool,
+    forced: Option<String>,
 ) -> Result<Option<String>, Reply> {
     let obj = params.as_object_mut().expect("object");
-    let own = if from_pod {
+    let forced_some = forced.is_some();
+    let own = if forced_some {
+        forced
+    } else if from_pod {
         None
     } else {
         obj.get("labels")
@@ -1247,7 +1573,7 @@ fn started_by(
             .filter(|w| !w.trim().is_empty())
             .map(String::from)
     };
-    if let Some(w) = &own {
+    if let Some(w) = own.as_ref().filter(|_| !forced_some) {
         if !valid_started_by(w) {
             return Err(err(
                 "usage",
@@ -1264,14 +1590,14 @@ fn started_by(
             .ok()
             .flatten()
             .and_then(|s| s.started_by)
-            .filter(|w| valid_started_by(w))
+            .filter(|w| plausible_started_by(w))
     });
     // Nothing the client sent stands in for the cluster's answer.
     if let Some(l) = obj.get_mut("labels").and_then(Value::as_object_mut) {
         l.remove(STARTED_BY_LABEL);
     }
     if let Some(e) = obj.get_mut("env").and_then(Value::as_object_mut) {
-        if from_pod {
+        if from_pod || forced_some {
             e.remove("HERDR_STARTED_BY");
         }
     }
@@ -1288,18 +1614,105 @@ fn started_by(
     Ok(who)
 }
 
-async fn terminal_run(shared: &Shared, mut params: Value, from: Option<&Origin>) -> Reply {
+/// A run being placed for a non-admin owner: counts toward their quota
+/// until it is in the WAL (or failed).
+struct Placing<'a> {
+    shared: &'a Shared,
+    login: String,
+}
+
+impl<'a> Placing<'a> {
+    fn claim(shared: &'a Shared, login: &str) -> Result<Self, Reply> {
+        let mut placing = shared.placing.lock().expect("placing");
+        let live = shared.store.live_owned(login).unwrap_or(0);
+        let n = placing.get(login).copied().unwrap_or(0);
+        let max = shared.cfg.max_sessions_per_user;
+        if live + n >= max {
+            return Err(err(
+                "quota",
+                format!(
+                    "{login} has {live} live and {n} starting sessions; at most {max} \
+                     (finish or kill one first)"
+                ),
+            ));
+        }
+        *placing.entry(login.to_string()).or_default() += 1;
+        Ok(Placing {
+            shared,
+            login: login.to_string(),
+        })
+    }
+}
+
+impl Drop for Placing<'_> {
+    fn drop(&mut self) {
+        let mut placing = self.shared.placing.lock().expect("placing");
+        if let Some(n) = placing.get_mut(&self.login) {
+            *n -= 1;
+            if *n == 0 {
+                placing.remove(&self.login);
+            }
+        }
+    }
+}
+
+/// Whose a run from `caller` is: a tailnet person's own; an in-pod run, the
+/// owner of the tree it is started from; an operator's, nobody's.
+fn run_owner(shared: &Shared, caller: Caller<'_>) -> Option<Owner> {
+    match caller {
+        Caller::Operator => None,
+        Caller::Person(id) => Some(Owner {
+            login: id.login.clone(),
+            admin: id.role == Role::Admin,
+        }),
+        Caller::Pod(o) => {
+            let s = shared.store.get(&o.root()?).ok().flatten()?;
+            s.owner.map(|login| Owner {
+                login,
+                admin: s.owner_admin,
+            })
+        }
+    }
+}
+
+async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) -> Reply {
     if !params.is_object() {
         params = json!({});
     }
-    let who = match started_by(shared, &mut params, from.is_some()) {
+    let from = match caller {
+        Caller::Pod(o) => Some(o),
+        _ => None,
+    };
+    let owner = run_owner(shared, caller);
+    let user_run = owner.as_ref().filter(|o| !o.admin);
+    if user_run.is_some() && !shared.admission_open.load(Ordering::SeqCst) {
+        return err(
+            "closed",
+            "admission is closed: the cluster takes no new runs from users right now",
+        );
+    }
+    // A person's runs are theirs: started-by is who they are, whatever the
+    // client sends.
+    let forced = match caller {
+        Caller::Person(id) => Some(id.started_by()),
+        _ => None,
+    };
+    let who = match started_by(shared, &mut params, from.is_some(), forced) {
         Ok(w) => w,
         Err(r) => return r,
+    };
+    let _placing = match user_run {
+        Some(o) => match Placing::claim(shared, &o.login) {
+            Ok(p) => Some(p),
+            Err(r) => return r,
+        },
+        None => None,
     };
     // A run from inside a pod becomes a child of the terminal it came from.
     let lineage = Lineage {
         parent: from.and_then(Origin::root),
         started_by: who,
+        owner: owner.clone(),
     };
     let origin = from.map(|o| o.pod.as_str());
     // `on` pins a pod. hc's CLI cannot pass a nested `--on k3s/herdr-worker-1`
@@ -1340,7 +1753,14 @@ async fn terminal_run(shared: &Shared, mut params: Value, from: Option<&Origin>)
             });
             match local {
                 Some(r) => r,
-                None => match shared.admission.admit(&run_request(&params)).await {
+                None => match shared
+                    .admission
+                    .admit(&RunRequest {
+                        owner: owner.as_ref().map(|o| o.login.clone()),
+                        ..run_request(&params)
+                    })
+                    .await
+                {
                     Ok(r) => r,
                     Err(e) => return err("unavailable", format!("cluster at capacity: {e}")),
                 },
@@ -1360,6 +1780,7 @@ struct Lineage {
     /// The terminal that started it (`pod/tN`).
     parent: Option<String>,
     started_by: Option<String>,
+    owner: Option<Owner>,
 }
 
 /// `terminal.run` on a chosen pod; records the session in the WAL.
@@ -1380,7 +1801,7 @@ async fn run_on(shared: &Shared, pod: &str, mut params: Value, lineage: Lineage)
             let res = agents::record(shared, pod, &rs, &repos).and_then(|_| {
                 shared
                     .store
-                    .set_lineage(&id, lineage.parent, lineage.started_by)
+                    .set_lineage(&id, lineage.parent, lineage.started_by, lineage.owner)
             });
             if let Err(e) = res {
                 tracing::error!("store: {e}");
@@ -1542,16 +1963,9 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
         None => shared.registry.pod_names(),
     };
 
-    // An in-pod client hears only about its own run tree.
-    let visible: Option<Visible> = conn.origin.as_ref().map(|o| {
-        let root = o.root();
-        let shared = shared.clone();
-        Arc::new(move |t: &Value| {
-            let addr = t.as_str().unwrap_or("");
-            root.as_deref()
-                .is_some_and(|r| shared.store.in_tree(r, addr).unwrap_or(false))
-        }) as Visible
-    });
+    // An in-pod client hears only about its own run tree, a user about
+    // their own sessions.
+    let visible = visible_to(&shared, conn.caller());
     let seq = Arc::new(AtomicU64::new(0));
     let mut terminals = Vec::new();
     let mut clients = Vec::new();
@@ -1938,6 +2352,7 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
         let req = RunRequest {
             cwd: Some(s.cwd.clone()),
             repo: s.repo_remote.clone(),
+            owner: s.owner.clone(),
         };
         match shared.admission.admit(&req).await {
             Ok(r) => r.pod.clone(),
@@ -1996,6 +2411,10 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
     let lineage = Lineage {
         parent: s.parent.clone(),
         started_by: s.started_by.clone(),
+        owner: s.owner.clone().map(|login| Owner {
+            login,
+            admin: s.owner_admin,
+        }),
     };
     let mut reply = run_on(shared, &pod, run.clone(), lineage.clone()).await;
     if let Reply::Raw(raw) = &reply {
@@ -2087,6 +2506,8 @@ mod tests {
             parent: None,
             started_by: None,
             core_created_ms: 0,
+            owner: None,
+            owner_admin: false,
         };
         let t = orphan_terminal(&s);
         for k in [

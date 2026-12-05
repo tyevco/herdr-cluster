@@ -1,8 +1,9 @@
 //! Pod selection (hard filters + affinity/headroom scoring) and the admission
 //! queue that holds runs while the cluster scales up.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use herdr_proto::{NodeHealth, RepoInfo};
@@ -63,6 +64,8 @@ pub struct RunRequest {
     pub cwd: Option<String>,
     /// A repo name or remote URL (label `repo=` on `terminal.run`).
     pub repo: Option<String>,
+    /// Whose run it is: queued runs are admitted round-robin across owners.
+    pub owner: Option<String>,
 }
 
 pub fn eligible(v: &PodView, cfg: &SchedConfig) -> bool {
@@ -149,13 +152,25 @@ pub enum AdmitError {
     Timeout(Duration),
 }
 
+/// A run waiting for room.
+struct Waiter {
+    id: u64,
+    req: RunRequest,
+    tx: Option<tokio::sync::oneshot::Sender<crate::registry::Reservation>>,
+}
+
 /// Holds runs until some pod passes the hard filters, asking the scaler for
-/// more replicas meanwhile.
+/// more replicas meanwhile. Waiting runs are admitted round-robin across
+/// owners: when room appears, the owner served longest ago goes first (and
+/// within one owner, the oldest run).
 pub struct Admission {
     registry: Arc<Registry>,
     cfg: SchedConfig,
     timeout: Duration,
-    queued: AtomicUsize,
+    waiters: Mutex<Vec<Waiter>>,
+    /// When each owner (`""`: operators) was last admitted from the queue.
+    served: Mutex<HashMap<String, u64>>,
+    next_id: AtomicU64,
     /// Pinged whenever a run had to wait; the autoscaler listens.
     pub pressure: tokio::sync::Notify,
 }
@@ -166,17 +181,61 @@ impl Admission {
             registry,
             cfg,
             timeout,
-            queued: AtomicUsize::new(0),
+            waiters: Mutex::new(Vec::new()),
+            served: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
             pressure: tokio::sync::Notify::new(),
         }
     }
 
+    /// Runs waiting for room.
     pub fn queued(&self) -> usize {
-        self.queued.load(Ordering::SeqCst)
+        self.waiters.lock().expect("waiters").len()
+    }
+
+    /// Runs of `owner` waiting for room.
+    pub fn queued_for(&self, owner: Option<&str>) -> usize {
+        self.waiters
+            .lock()
+            .expect("waiters")
+            .iter()
+            .filter(|w| w.req.owner.as_deref() == owner)
+            .count()
     }
 
     pub fn sched(&self) -> &SchedConfig {
         &self.cfg
+    }
+
+    /// Place what can be placed, owner by owner. One pass at a time.
+    pub fn dispatch(&self) {
+        let mut waiters = self.waiters.lock().expect("waiters");
+        let mut served = self.served.lock().expect("served");
+        loop {
+            let mut order: Vec<usize> = (0..waiters.len()).collect();
+            let key = |w: &Waiter| {
+                (
+                    served
+                        .get(w.req.owner.as_deref().unwrap_or(""))
+                        .copied()
+                        .unwrap_or(0),
+                    w.id,
+                )
+            };
+            order.sort_by_key(|i| key(&waiters[*i]));
+            let placed = order.into_iter().find_map(|i| {
+                self.registry
+                    .reserve(&waiters[i].req, &self.cfg)
+                    .map(|r| (i, r))
+            });
+            let Some((i, r)) = placed else { return };
+            let w = waiters.remove(i);
+            let tick = self.next_id.fetch_add(1, Ordering::SeqCst);
+            served.insert(w.req.owner.clone().unwrap_or_default(), tick);
+            if let Some(tx) = w.tx {
+                let _ = tx.send(r);
+            }
+        }
     }
 
     /// Pick a pod now, or wait (up to the admission timeout) for one.
@@ -187,23 +246,33 @@ impl Admission {
     ) -> Result<crate::registry::Reservation, AdmitError> {
         let deadline = Instant::now() + self.timeout;
         let mut changes = self.registry.subscribe();
-        if let Some(r) = self.registry.reserve(req, &self.cfg) {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        self.waiters.lock().expect("waiters").push(Waiter {
+            id,
+            req: req.clone(),
+            tx: Some(tx),
+        });
+        // Leaves the queue however this ends (also when the caller goes away).
+        let _leave = scopeguard(|| {
+            self.waiters.lock().expect("waiters").retain(|w| w.id != id);
+        });
+        self.dispatch();
+        if let Ok(r) = rx.try_recv() {
             return Ok(r);
         }
-        self.queued.fetch_add(1, Ordering::SeqCst);
-        let _dec = scopeguard(|| {
-            self.queued.fetch_sub(1, Ordering::SeqCst);
-        });
         tracing::info!(?req, "no eligible worker; queueing run");
         loop {
             self.pressure.notify_one();
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(AdmitError::Timeout(self.timeout));
+                // Placed at the last moment?
+                return rx.try_recv().map_err(|_| AdmitError::Timeout(self.timeout));
             }
             // Wake on any registry change (heartbeat, new pod), or re-check each second.
             let _ = tokio::time::timeout(left.min(Duration::from_secs(1)), changes.changed()).await;
-            if let Some(r) = self.registry.reserve(req, &self.cfg) {
+            self.dispatch();
+            if let Ok(r) = rx.try_recv() {
                 return Ok(r);
             }
         }
@@ -323,7 +392,7 @@ mod tests {
     fn scoring() {
         let req = RunRequest {
             cwd: Some("/workspace/app/src".into()),
-            repo: None,
+            ..Default::default()
         };
         let mut a = view("a", health(50, 100, 0.0, 0));
         a.repos = vec![repo("/workspace/app", true)];
@@ -337,7 +406,7 @@ mod tests {
         let cfg = SchedConfig::default();
         let req = RunRequest {
             cwd: Some("/workspace/app".into()),
-            repo: None,
+            ..Default::default()
         };
         let mut busy_with_repo = view("w1", health(70, 100, 0.0, 4));
         busy_with_repo.repos = vec![repo("/workspace/app", false)];
@@ -360,6 +429,7 @@ mod tests {
             &r,
             &RunRequest {
                 cwd: None,
+                owner: None,
                 repo: Some("app".into())
             }
         ));
@@ -367,6 +437,7 @@ mod tests {
             &r,
             &RunRequest {
                 cwd: None,
+                owner: None,
                 repo: Some("git@gh:o/app.git".into())
             }
         ));
@@ -374,6 +445,7 @@ mod tests {
             &r,
             &RunRequest {
                 cwd: None,
+                owner: None,
                 repo: Some("https://github.com/o/app".into())
             }
         ));
@@ -381,14 +453,14 @@ mod tests {
             &r,
             &RunRequest {
                 cwd: Some("/home/u/app".into()),
-                repo: None
+                ..Default::default()
             }
         ));
         assert!(!repo_matches(
             &r,
             &RunRequest {
                 cwd: Some("/workspace/application".into()),
-                repo: None
+                ..Default::default()
             }
         ));
     }
