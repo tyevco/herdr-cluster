@@ -40,9 +40,37 @@ pub struct ServeArgs {
     #[arg(long, env = "HERDR_AGENT_LISTEN", default_value = "0.0.0.0:9477")]
     pub agent_listen: String,
 
-    /// TCP listener for hc clients (bind it to a Tailscale address).
+    /// Unauthenticated TCP listener for hc clients: every client on it is an
+    /// operator. Only with `--client-auth none` (`--no-k8s`, tests).
     #[arg(long, env = "HERDR_CLIENT_LISTEN")]
     pub client_listen: Option<String>,
+
+    /// How TCP clients are identified: `tailscale` (the default with
+    /// Kubernetes) or `none` (the default with `--no-k8s`).
+    #[arg(long, env = "HERDR_CLIENT_AUTH", value_enum)]
+    pub client_auth: Option<crate::identity::ClientAuthMode>,
+
+    /// Allow `--client-auth none` with Kubernetes.
+    #[arg(long, env = "HERDR_INSECURE_CLIENTS", value_parser = clap::builder::FalseyValueParser::new())]
+    pub insecure_clients: bool,
+
+    /// The listener `tailscale serve --proxy-protocol=2 --tcp=<port>` forwards
+    /// to (each connection starts with a PROXY header).
+    #[arg(long, env = "HERDR_TS_LISTEN", default_value = "127.0.0.1:9479")]
+    pub ts_listen: String,
+
+    /// tailscaled's LocalAPI socket (the sidecar's, on a shared volume).
+    #[arg(
+        long,
+        env = "HERDR_TS_SOCKET",
+        default_value = "/var/run/tailscale/tailscaled.sock"
+    )]
+    pub ts_socket: PathBuf,
+
+    /// The tailnet grant capability that lets a person in, valued
+    /// `[{"role": "user"|"admin"}]` (e.g. `example.com/cap/herdr`).
+    #[arg(long, env = "HERDR_TS_CAPABILITY", default_value = "")]
+    pub ts_capability: String,
 
     /// Unix socket for hc clients (`HC_SOCKET=<this> hc ls`).
     #[arg(
@@ -145,6 +173,11 @@ pub struct ClusterConfig {
     pub agent_listen: String,
     pub client_listen: Option<String>,
     pub client_sock: Option<PathBuf>,
+    pub client_auth: crate::identity::ClientAuthMode,
+    /// Tailnet listener (PROXY protocol) for `--client-auth tailscale`.
+    pub ts_listen: Option<String>,
+    pub ts_socket: PathBuf,
+    pub ts_capability: String,
     pub token: String,
     pub auth: crate::auth::AuthMode,
     /// Full username of the workers' ServiceAccount.
@@ -170,9 +203,33 @@ pub struct ClusterConfig {
 }
 
 impl ClusterConfig {
-    pub fn from_args(a: ServeArgs) -> Self {
+    pub fn from_args(a: ServeArgs) -> anyhow::Result<Self> {
         use crate::auth::AuthMode;
-        ClusterConfig {
+        use crate::identity::ClientAuthMode;
+        let client_auth = a.client_auth.unwrap_or(if a.no_k8s {
+            ClientAuthMode::None
+        } else {
+            ClientAuthMode::Tailscale
+        });
+        match client_auth {
+            ClientAuthMode::None if !a.no_k8s && !a.insecure_clients => anyhow::bail!(
+                "--client-auth none lets anyone who reaches the cluster in as an operator: \
+                 use it with --no-k8s, or set HERDR_INSECURE_CLIENTS=1"
+            ),
+            ClientAuthMode::Tailscale if a.client_listen.is_some() => anyhow::bail!(
+                "HERDR_CLIENT_LISTEN is an unauthenticated listener, only for --client-auth none; \
+                 tailnet clients come through HERDR_TS_LISTEN"
+            ),
+            ClientAuthMode::Tailscale if a.ts_capability.trim().is_empty() => anyhow::bail!(
+                "--client-auth tailscale needs HERDR_TS_CAPABILITY (the tailnet grant capability)"
+            ),
+            _ => {}
+        }
+        Ok(ClusterConfig {
+            client_auth,
+            ts_listen: (client_auth == ClientAuthMode::Tailscale).then(|| a.ts_listen.clone()),
+            ts_socket: a.ts_socket.clone(),
+            ts_capability: a.ts_capability.trim().to_string(),
             auth: a.auth.unwrap_or(if a.no_k8s {
                 AuthMode::Shared
             } else {
@@ -222,7 +279,7 @@ impl ClusterConfig {
                     drain_grace: Duration::from_secs(3),
                 })
             },
-        }
+        })
     }
 
     /// Defaults for tests: ephemeral ports, no k8s, short timeouts.
@@ -231,6 +288,10 @@ impl ClusterConfig {
             agent_listen: "127.0.0.1:0".into(),
             client_listen: Some("127.0.0.1:0".into()),
             client_sock: None,
+            client_auth: crate::identity::ClientAuthMode::None,
+            ts_listen: None,
+            ts_socket: PathBuf::from("/nonexistent/tailscaled.sock"),
+            ts_capability: String::new(),
             token: "test-token".into(),
             auth: crate::auth::AuthMode::Shared,
             worker_service_account: "system:serviceaccount:herdr:herdr-worker".into(),

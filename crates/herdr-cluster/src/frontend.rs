@@ -30,6 +30,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio_util::codec::{Framed, FramedParts};
 
+use crate::identity::ClientIdentity;
 use crate::scheduler::RunRequest;
 use crate::store::{PersistedSession, SessionState};
 use crate::{agents, upstream, Shared};
@@ -150,6 +151,9 @@ struct Conn {
     /// references mean that pod's terminals, and its runs stay there while it
     /// has room.
     origin: Option<Origin>,
+    /// Who a tailnet client is; `None` on the operator's unix socket (and
+    /// with `--client-auth none`) and for in-pod clients.
+    ident: Option<ClientIdentity>,
 }
 
 /// Where an in-pod `hc` client runs.
@@ -236,6 +240,77 @@ pub async fn serve_conn_from<S>(io: S, shared: Arc<Shared>, origin: Option<Origi
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_as(io, shared, origin, None).await
+}
+
+/// A connection on the tailnet listener: a PROXY header names the peer,
+/// tailscaled says who it is, and the grant capability says what they may do.
+/// Anything short of that is refused.
+pub async fn serve_tailnet<S>(mut io: S, shared: Arc<Shared>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let peer = match tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::identity::read_proxy_header(&mut io),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            tracing::warn!("tailnet client refused: {e}");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!("tailnet client refused: no PROXY header within 5 s");
+            return;
+        }
+    };
+    let Some(auth) = &shared.clients else {
+        return;
+    };
+    match auth.identify(peer).await {
+        Ok(id) => {
+            tracing::info!(%peer, login = %id.login, role = id.role.as_str(), node = %id.node, "tailnet client");
+            serve_as(io, shared, None, Some(id)).await
+        }
+        Err(why) => {
+            tracing::warn!(%peer, "tailnet client refused: {why}");
+            refuse_conn(io, &why).await
+        }
+    }
+}
+
+/// Answer the client's first request with why it is refused, then close.
+async fn refuse_conn<S>(io: S, why: &str)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut line = Framed::new(io, LineCodec::with_max(hcwire::MAX_RPC));
+    let first = tokio::time::timeout(Duration::from_secs(5), line.next()).await;
+    let id = match first {
+        Ok(Some(Ok(b))) => serde_json::from_slice::<Value>(&b)
+            .ok()
+            .and_then(|v| v.get("id").cloned())
+            .unwrap_or(Value::Null),
+        _ => return,
+    };
+    let msg = json!({"jsonrpc": "2.0", "id": id, "error": {
+        "code": -32000,
+        "message": format!("herdr-cluster refused this connection: {why}"),
+        "data": {"kind": "unauthenticated"},
+    }});
+    let _ = line.send(msg).await;
+}
+
+async fn serve_as<S>(
+    io: S,
+    shared: Arc<Shared>,
+    origin: Option<Origin>,
+    ident: Option<ClientIdentity>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (out_tx, mut out_rx) = mpsc::channel::<Out>(256);
     let conn = Arc::new(Conn {
         shared,
@@ -248,6 +323,7 @@ where
         calls_you: Mutex::new(None),
         inflight: AtomicU32::new(0),
         origin,
+        ident,
     });
 
     let mut line = Framed::new(io, LineCodec::with_max(hcwire::MAX_RPC));
@@ -396,6 +472,9 @@ fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value
                     *on = rest.to_string();
                 }
             }
+        }
+        if let Some(id) = &conn.ident {
+            tracing::debug!(login = %id.login, role = id.role.as_str(), %method, "client call");
         }
         let reply = match &conn.origin {
             Some(origin) => {
