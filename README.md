@@ -175,8 +175,8 @@ What a deployment must provide for herdr-cluster:
   only for `--auth shared`.
 * tailnet clients (`--client-auth tailscale`, the default with Kubernetes): a
   userspace `tailscaled` sidecar whose LocalAPI socket is shared with the
-  cluster (`HERDR_TS_SOCKET`, default `/var/run/tailscale/tailscaled.sock`),
-  serving the tailnet port with the PROXY protocol to `HERDR_TS_LISTEN`
+  cluster (`HERDR_TS_LOCALAPI_SOCK`, default `/run/tailscale/tailscaled.sock`),
+  serving the tailnet port with the PROXY protocol to `HERDR_CLIENT_PROXY_LISTEN`
   (default `127.0.0.1:9479`):
   `tailscale serve --bg --proxy-protocol=2 --tcp=9478 tcp://127.0.0.1:9479`
   (or `"TCP": {"9478": {"TCPForward": "127.0.0.1:9479", "ProxyProtocol": 2}}`
@@ -211,9 +211,9 @@ What a deployment must provide for herdr-cluster:
 
 * `tailscale` (the default with Kubernetes): clients reach the cluster only
   through the tailscaled sidecar's `tailscale serve`, which forwards each
-  connection to `HERDR_TS_LISTEN` after a PROXY protocol header (v2 or v1)
+  connection to `HERDR_CLIENT_PROXY_LISTEN` after a PROXY protocol header (v2 or v1)
   naming the real tailnet peer. The cluster asks the sidecar's LocalAPI
-  (`GET /localapi/v0/whois?addr=<ip:port>` on `HERDR_TS_SOCKET`) who that is,
+  (`GET /localapi/v0/whois?addr=<ip:port>` on `HERDR_TS_LOCALAPI_SOCK`) who that is,
   and takes the role from the tailnet grant capability named by
   `HERDR_TS_CAPABILITY` (e.g. `example.com/cap/herdr`), valued
   `[{"role": "user"}]` or `[{"role": "admin"}]` (the highest one counts):
@@ -266,6 +266,6 @@ live terminals (`terminal.list`), so an agent that reports itself idle cannot
 get a busy pod removed.
 
 The agent link is plain TCP inside the cluster network; TLS on it is not done
-yet. Clients come in only through the tailnet (above); `HERDR_TS_LISTEN` binds
+yet. Clients come in only through the tailnet (above); `HERDR_CLIENT_PROXY_LISTEN` binds
 loopback, where only the sidecar reaches it.
 # herdr-cluster
