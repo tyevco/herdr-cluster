@@ -150,11 +150,30 @@ it reports mock telemetry. `HERDR_CORE_SOCK` selects the core: a socket path,
 
 ## Deploy
 
-`deploy/k3s-manifests.yaml` contains: Namespace, a Secret (token and stable core
-id), RBAC for `statefulsets/scale`, the control-plane Deployment with a redb PVC, an
-agent Service, a Tailscale-only client Service, and a worker StatefulSet with a
-`/workspace` PVC per pod. Images come from `deploy/Dockerfile.worker` (static musl
-`herdr-agent`, hc, git, Node, Claude Code, Codex) and `deploy/Dockerfile.cluster`.
+Images, manifests and RBAC live in
+[herdr-deploy](https://github.com/tyevco/herdr-deploy): its `Dockerfile` builds
+the control image (with `herdr-cluster`) and the worker image (with
+`herdr-agent`), and `k8s/stack.yaml` holds the namespace, ServiceAccounts,
+RBAC, the control-plane Deployment, Services and the worker StatefulSet.
+
+Two worker files stay here because they follow this repo's behaviour, and
+herdr-deploy's `Dockerfile` copies them from it:
+
+* `deploy/hc-shim.sh`: installed as `hc`; sends `hc` inside terminals to the
+  agent's cluster socket.
+* `deploy/worker-entrypoint.sh`: starts the pod's herdr-core, then runs
+  `herdr-agent`.
+
+What a deployment must provide for herdr-cluster:
+
+* the cluster: `--auth k8s` (the default), a ServiceAccount allowed to
+  `create` `authentication.k8s.io/tokenreviews`, `get/list/watch` pods and
+  `get/patch` `statefulsets/scale` in the namespace; `HERDR_CLUSTER_TOKEN`
+  only for `--auth shared`.
+* worker pods: ServiceAccount `herdr-worker`
+  (`automountServiceAccountToken: false`), a projected token with audience
+  `herdr-cluster` mounted at `/var/run/secrets/herdr/herdr-cluster/token`,
+  and `HERDR_CLUSTER_TOKEN_FILE` pointing at it; no `HERDR_CLUSTER_TOKEN`.
 
 ## Security
 
