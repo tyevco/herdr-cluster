@@ -218,6 +218,7 @@ async fn heartbeat_loop(
             mem_psi_avg10: s.mem_psi_avg10,
             cpu_usage_ratio: s.cpu_usage_ratio,
             active_sessions: tracker.live_count(),
+            busy_sessions: Some(tracker.busy_count()),
             draining: draining.load(Ordering::SeqCst),
         };
         if poll.is_ok() {
@@ -303,6 +304,14 @@ impl SessionTracker {
         self.known.values().filter(|s| s.state == "live").count() as u32
     }
 
+    /// Live terminals whose agent isn't sitting idle after its turn.
+    pub fn busy_count(&self) -> u32 {
+        self.known
+            .values()
+            .filter(|s| s.state == "live" && !matches!(s.status.as_deref(), Some("done" | "idle")))
+            .count() as u32
+    }
+
     pub fn sessions(&self) -> Vec<RemoteSession> {
         self.known.values().cloned().collect()
     }
@@ -324,6 +333,7 @@ pub fn remote_session(t: &Value) -> Option<RemoteSession> {
             .unwrap_or_default(),
         cwd: t.get("cwd").and_then(Value::as_str).unwrap_or("").to_string(),
         state: t.get("state").and_then(Value::as_str).unwrap_or("live").to_string(),
+        status: t.get("status").and_then(Value::as_str).map(String::from),
         exit_code: t.get("exit_code").and_then(Value::as_i64).map(|c| c as i32),
         created_ms: t.get("created_ms").and_then(Value::as_u64).unwrap_or(0),
     })
@@ -340,6 +350,7 @@ mod tests {
             argv: vec![],
             cwd: "/".into(),
             state: state.into(),
+            status: None,
             exit_code: if state == "finished" { Some(0) } else { None },
             created_ms: 0,
         }
@@ -358,6 +369,30 @@ mod tests {
         assert_eq!(t.live_count(), 1);
         t.diff([("t2".into(), rs("t2", "live"))].into());
         assert_eq!(t.take_events(), vec![SessionEvent::Removed { address: "t1".into() }]);
+    }
+
+    #[test]
+    fn idle_agents_are_live_but_not_busy() {
+        let mut t = SessionTracker::default();
+        let with = |addr: &str, state: &str, status: Option<&str>| RemoteSession {
+            status: status.map(String::from),
+            ..rs(addr, state)
+        };
+        t.diff(
+            [
+                ("t1".into(), with("t1", "live", Some("working"))),
+                ("t2".into(), with("t2", "live", Some("done"))),
+                ("t3".into(), with("t3", "live", Some("idle"))),
+                ("t4".into(), with("t4", "live", Some("blocked"))),
+                ("t5".into(), with("t5", "live", None)),
+                ("t6".into(), with("t6", "finished", Some("done"))),
+            ]
+            .into(),
+        );
+        assert_eq!(t.live_count(), 5, "scale-down still sees every live terminal");
+        assert_eq!(t.busy_count(), 3, "working, blocked and a plain shell take slots");
+        let v = json!({"address":"t9","state":"live","status":"done"});
+        assert_eq!(remote_session(&v).unwrap().status.as_deref(), Some("done"));
     }
 
     #[test]

@@ -274,6 +274,7 @@ mod tests {
                 mem_psi_avg10: 1.5,
                 cpu_usage_ratio: 0.25,
                 active_sessions: 3,
+                busy_sessions: None,
                 draining: false,
             }),
             AgentToCluster::WorkspaceSnapshot(vec![RepoInfo {
@@ -288,6 +289,7 @@ mod tests {
                 argv: vec!["bash".into()],
                 cwd: "/".into(),
                 state: "live".into(),
+                status: None,
                 exit_code: None,
                 created_ms: 1,
             }]),
