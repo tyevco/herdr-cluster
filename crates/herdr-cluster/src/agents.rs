@@ -9,18 +9,24 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use crate::registry::{DrainState, PodEntry};
-use crate::store::{now_ms, PersistedSession, SessionState};
+use crate::store::{now_ms, Batch, PersistedSession, SessionState};
 use crate::Shared;
 
 pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(crate::MAX_AGENT_CONNS));
     loop {
         match listener.accept().await {
             Ok((sock, peer)) => {
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    tracing::warn!(%peer, "agent refused: {} connections already open", crate::MAX_AGENT_CONNS);
+                    continue;
+                };
                 let shared = shared.clone();
                 tokio::spawn(async move {
                     if let Err(e) = handle(sock, shared).await {
                         tracing::warn!(%peer, "agent connection: {e:#}");
                     }
+                    drop(slot);
                 });
             }
             Err(e) => {
@@ -145,7 +151,7 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
     let reader = tokio::spawn(async move {
         loop {
             match read_msg::<_, AgentToCluster>(&mut rd).await {
-                Ok(Some(msg)) => on_message(&s2, &pod2, conn_id, msg),
+                Ok(Some(msg)) => on_message(&s2, &pod2, conn_id, msg).await,
                 Ok(None) => break,
                 Err(e) => {
                     tracing::warn!(pod = %pod2, "control stream: {e}");
@@ -161,11 +167,17 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
     // Streams the agent opens later: `hc` clients inside the pod.
     let s3 = shared.clone();
     let pod3 = pod.clone();
+    let rpc_slots = Arc::new(tokio::sync::Semaphore::new(crate::MAX_CLIENT_RPC_PER_POD));
     let drain_inbound = tokio::spawn(async move {
         while let Some(mut s) = inbound.recv().await {
             let shared = s3.clone();
             let pod = pod3.clone();
+            let Ok(slot) = rpc_slots.clone().try_acquire_owned() else {
+                tracing::warn!(%pod, "hc client refused: {} already open from this pod", crate::MAX_CLIENT_RPC_PER_POD);
+                continue;
+            };
             tokio::spawn(async move {
+                let _slot = slot;
                 match read_msg::<_, StreamHeader>(&mut s).await {
                     Ok(Some(StreamHeader::ClientRpc { caller_terminal })) => {
                         let origin = crate::frontend::Origin {
@@ -208,7 +220,7 @@ pub fn disconnected(shared: &Shared, pod: &str, conn_id: u64, why: &str) {
     }
 }
 
-fn on_message(shared: &Shared, pod: &str, conn_id: u64, msg: AgentToCluster) {
+async fn on_message(shared: &Arc<Shared>, pod: &str, conn_id: u64, msg: AgentToCluster) {
     let reg = &shared.registry;
     match msg {
         AgentToCluster::Heartbeat(h) => {
@@ -230,30 +242,49 @@ fn on_message(shared: &Shared, pod: &str, conn_id: u64, msg: AgentToCluster) {
                 };
             });
         }
-        AgentToCluster::SessionSync(list) => {
+        AgentToCluster::SessionSync(mut list) => {
+            let cap = shared.cfg.wal_sessions_per_pod;
+            if list.len() > cap {
+                tracing::warn!(%pod, sessions = list.len(), cap, "session list over the cap; keeping the first {cap}");
+                list.truncate(cap);
+            }
             let repos = reg.with_pod(pod, |p| p.repos.clone()).unwrap_or_default();
-            if let Err(e) = sync_sessions(shared, pod, &list, &repos) {
-                tracing::error!("store: {e}");
+            let (s2, p2, l2) = (shared.clone(), pod.to_string(), list.clone());
+            let res =
+                tokio::task::spawn_blocking(move || sync_sessions(&s2, &p2, &l2, &repos)).await;
+            match res {
+                Ok(Err(e)) => tracing::error!("store: {e}"),
+                Err(e) => tracing::error!("store task: {e}"),
+                Ok(Ok(())) => {}
             }
             reg.update(pod, conn_id, |p| p.sessions = list);
         }
         AgentToCluster::SessionEvent(ev) => {
             let repos = reg.with_pod(pod, |p| p.repos.clone()).unwrap_or_default();
-            let res = match ev {
-                SessionEvent::Created(s) => record(shared, pod, &s, &repos),
-                SessionEvent::Finished { address, exit_code } => shared
-                    .store
-                    .set_state(
-                        &format!("{pod}/{address}"),
-                        SessionState::Exited(exit_code.unwrap_or(-1)),
-                    )
-                    .map(|_| ()),
-                SessionEvent::Removed { address } => {
-                    shared.store.remove(&format!("{pod}/{address}")).map(|_| ())
-                }
-            };
-            if let Err(e) = res {
-                tracing::error!("store: {e}");
+            let (shared, pod) = (shared.clone(), pod.to_string());
+            let res = tokio::task::spawn_blocking(move || {
+                let cap = shared.cfg.wal_sessions_per_pod;
+                shared.store.batch(|b| match ev {
+                    SessionEvent::Created(s) => record_in(b, &pod, &s, &repos, cap),
+                    SessionEvent::Finished { address, exit_code } => {
+                        let id = format!("{pod}/{address}");
+                        if let Some(mut row) = b.get(&id)? {
+                            row.state = SessionState::Exited(exit_code.unwrap_or(-1));
+                            row.updated_at = now_ms();
+                            b.put(&row)?;
+                        }
+                        Ok(())
+                    }
+                    SessionEvent::Removed { address } => {
+                        b.remove(&format!("{pod}/{address}")).map(|_| ())
+                    }
+                })
+            })
+            .await;
+            match res {
+                Ok(Err(e)) => tracing::error!("store: {e}"),
+                Err(e) => tracing::error!("store task: {e}"),
+                Ok(Ok(())) => {}
             }
         }
     }
@@ -274,8 +305,21 @@ pub fn record(
     s: &RemoteSession,
     repos: &[RepoInfo],
 ) -> crate::store::Result<()> {
+    let cap = shared.cfg.wal_sessions_per_pod;
+    shared.store.batch(|b| record_in(b, pod, s, repos, cap))
+}
+
+/// [`record`] inside a transaction. A pod has at most `cap` rows: a new one
+/// past that displaces the pod's oldest finished row, or is not recorded.
+pub fn record_in(
+    b: &mut Batch<'_, '_>,
+    pod: &str,
+    s: &RemoteSession,
+    repos: &[RepoInfo],
+    cap: usize,
+) -> crate::store::Result<()> {
     let id = format!("{pod}/{}", s.address);
-    let existing = shared.store.get(&id)?;
+    let existing = b.get(&id)?;
     // The same address with another creation time is a new terminal (the
     // pod's core restarted and counts from t1 again): it inherits nothing,
     // above all not the old one's place in someone's run tree.
@@ -284,11 +328,30 @@ pub fn record(
         Some(e)
             if e.core_created_ms != 0 && s.created_ms != 0 && e.core_created_ms != s.created_ms =>
         {
-            shared.store.remove(&id)?;
+            b.remove(&id)?;
             None
         }
         e => e,
     };
+    if existing.is_none() {
+        let rows = b.pod_rows(pod)?;
+        if rows.len() >= cap {
+            let oldest_done = rows
+                .iter()
+                .filter(|r| r.state != SessionState::Running)
+                .min_by_key(|r| r.updated_at);
+            match oldest_done {
+                Some(r) => {
+                    let gone = r.session_id.clone();
+                    b.remove(&gone)?;
+                }
+                None => {
+                    tracing::warn!(%pod, cap, "WAL full for this pod; not recording {id}");
+                    return Ok(());
+                }
+            }
+        }
+    }
     let repo_remote = existing
         .as_ref()
         .and_then(|e| e.repo_remote.clone())
@@ -306,7 +369,11 @@ pub fn record(
             .as_ref()
             .map(|e| e.created_at)
             .unwrap_or(if s.created_ms > 0 { s.created_ms } else { now }),
-        updated_at: now,
+        updated_at: existing
+            .as_ref()
+            .filter(|e| e.state == state_of(s))
+            .map(|e| e.updated_at)
+            .unwrap_or(now),
         parent: existing.as_ref().and_then(|e| e.parent.clone()),
         started_by: existing.as_ref().and_then(|e| e.started_by.clone()),
         core_created_ms: if s.created_ms > 0 {
@@ -316,7 +383,7 @@ pub fn record(
         },
     };
     if existing.as_ref() != Some(&p) {
-        shared.store.upsert(&p)?;
+        b.put(&p)?;
     }
     Ok(())
 }
@@ -332,33 +399,60 @@ pub fn repo_for_cwd(repos: &[RepoInfo], cwd: &str) -> Option<String> {
         .and_then(|r| r.remote.clone())
 }
 
-/// Reconcile the WAL with a pod's full session list.
+/// Reconcile the WAL with a pod's full session list, in one transaction.
 fn sync_sessions(
     shared: &Shared,
     pod: &str,
     list: &[RemoteSession],
     repos: &[RepoInfo],
 ) -> crate::store::Result<()> {
-    for s in list {
-        record(shared, pod, s, repos)?;
-    }
-    // Running sessions the pod no longer reports were lost.
-    shared.store.update_pod(pod, |p| {
-        let local = p
-            .session_id
-            .strip_prefix(&format!("{pod}/"))
-            .unwrap_or(&p.session_id);
-        let present = list.iter().any(|s| s.address == local);
-        (!present && p.state == SessionState::Running).then_some(SessionState::Orphaned)
-    })?;
-    Ok(())
+    let cap = shared.cfg.wal_sessions_per_pod;
+    shared.store.batch(|b| {
+        for s in list {
+            record_in(b, pod, s, repos, cap)?;
+        }
+        // Running sessions the pod no longer reports were lost.
+        for mut row in b.pod_rows(pod)? {
+            let local = row
+                .session_id
+                .strip_prefix(&format!("{pod}/"))
+                .unwrap_or(&row.session_id);
+            let present = list.iter().any(|s| s.address == local);
+            if !present && row.state == SessionState::Running {
+                row.state = SessionState::Orphaned;
+                row.updated_at = now_ms();
+                b.put(&row)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Every second: pods without a heartbeat for `orphan_after` are cut off.
+/// Every minute: old finished and orphaned rows leave the WAL.
 pub async fn reaper(shared: Arc<Shared>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut n: u64 = 0;
     loop {
         tick.tick().await;
+        n += 1;
+        if n >= 60 {
+            n = 0;
+            let s = shared.clone();
+            let pruned = tokio::task::spawn_blocking(move || {
+                let now = now_ms();
+                let ms = |d: Duration| now.saturating_sub(d.as_millis() as u64);
+                s.store
+                    .prune(ms(s.cfg.wal_exited_ttl), ms(s.cfg.wal_orphaned_ttl))
+            })
+            .await;
+            match pruned {
+                Ok(Ok(0)) => {}
+                Ok(Ok(k)) => tracing::info!(rows = k, "pruned old sessions from the WAL"),
+                Ok(Err(e)) => tracing::error!("store: {e}"),
+                Err(e) => tracing::error!("prune task: {e}"),
+            }
+        }
         for (pod, conn_id) in shared.registry.stale(shared.cfg.orphan_after) {
             if let Some(Some(a)) = shared.registry.with_pod(&pod, |p| p.abort.clone()) {
                 a.abort();

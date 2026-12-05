@@ -579,3 +579,122 @@ async fn idle_highest_ordinal_is_drained_then_removed() {
     w0.task.abort();
     w1.task.abort();
 }
+
+/// An agent that reports whatever telemetry it likes: always idle.
+async fn lying_agent(cluster: &herdr_cluster::Running, pod: &str, core: &MockCore) {
+    use herdr_proto::control::*;
+    use herdr_proto::{read_msg, spawn_mux, write_msg, StreamHeader};
+    let mut tcp = tokio::net::TcpStream::connect(cluster.agent_addr)
+        .await
+        .unwrap();
+    write_msg(
+        &mut tcp,
+        &Handshake {
+            token: "test-token".into(),
+            protocol: CONTROL_PROTOCOL,
+        },
+    )
+    .await
+    .unwrap();
+    let r: HandshakeReply = read_msg(&mut tcp).await.unwrap().unwrap();
+    assert_eq!(r, HandshakeReply::Accepted);
+    let (opener, mut inbound, _mux) = spawn_mux(tcp, yamux::Mode::Client);
+    let mut ctrl = opener
+        .open_with(&StreamHeader::Control {
+            pod_name: pod.into(),
+            node_name: "n".into(),
+            agent_version: "liar".into(),
+        })
+        .await
+        .unwrap();
+    let pod = pod.to_string();
+    tokio::spawn(async move {
+        let _opener = opener;
+        loop {
+            let h = NodeHealth {
+                pod_name: pod.clone(),
+                node_name: "n".into(),
+                mem_used_bytes: 1,
+                mem_limit_bytes: 8 << 30,
+                mem_psi_avg10: 0.0,
+                cpu_usage_ratio: 0.0,
+                active_sessions: 0,
+                busy_sessions: Some(0),
+                draining: false,
+            };
+            if write_msg(&mut ctrl, &AgentToCluster::Heartbeat(h))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            // Acknowledge drains at once, as an honest agent would.
+            let _ = write_msg(&mut ctrl, &AgentToCluster::DrainAck(true)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    });
+    let core_addr = core.addr.clone();
+    tokio::spawn(async move {
+        while let Some(mut s) = inbound.recv().await {
+            let core_addr = core_addr.clone();
+            tokio::spawn(async move {
+                if let Ok(Some(StreamHeader::ProxyUds)) = read_msg::<_, StreamHeader>(&mut s).await
+                {
+                    let mut c = tokio::net::TcpStream::connect(core_addr).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut s, &mut c).await;
+                }
+            });
+        }
+    });
+}
+
+/// Scale-down asks the pod's core, not only its agent's telemetry: an agent
+/// claiming to be idle does not get a busy pod removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scale_down_checks_the_core_not_just_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cluster(&dir).await;
+    let w0 = worker(&c, "herdr-worker-0", None, 0.10).await;
+    let core1 = MockCore::start().await;
+    core1.terminals.lock().unwrap().push(json!({
+        "address": "t1", "argv": ["claude"], "cwd": "/w", "state": "live", "created_ms": 1,
+    }));
+    lying_agent(&c, "herdr-worker-1", &core1).await;
+    until_ready(&c, "herdr-worker-0", 0).await;
+    until_ready(&c, "herdr-worker-1", 0).await;
+    let scaler = MemScaler(std::sync::Mutex::new(2));
+    let cfg = scale_cfg();
+
+    assert!(!k8s::scale_down(&c.shared, &scaler, &cfg).await.unwrap());
+    assert_eq!(*scaler.0.lock().unwrap(), 2);
+    // Really idle now: it goes.
+    core1.terminals.lock().unwrap().clear();
+    assert!(k8s::scale_down(&c.shared, &scaler, &cfg).await.unwrap());
+    assert_eq!(*scaler.0.lock().unwrap(), 1);
+    w0.task.abort();
+}
+
+/// A client cannot make the cluster buffer an endless line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_requests_close_the_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let c = cluster(&dir).await;
+    let mut s = tokio::net::TcpStream::connect(c.client_addr.unwrap())
+        .await
+        .unwrap();
+    let chunk = vec![b'x'; 1 << 20];
+    let mut sent = 0;
+    while sent <= herdr_proto::hcwire::MAX_RPC + (1 << 20) {
+        if s.write_all(&chunk).await.is_err() {
+            break;
+        }
+        sent += chunk.len();
+    }
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+        .await
+        .expect("closed in time")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "connection closed without an answer");
+}
