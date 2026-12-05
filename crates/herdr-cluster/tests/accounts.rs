@@ -140,3 +140,19 @@ async fn no_scale_up_while_pods_wait_for_accounts() {
     assert!(scale_up(&c.shared, &scaler, &cfg, &mut last).await.unwrap());
     assert_eq!(scaler.replicas().await.unwrap(), 2);
 }
+
+/// A client treats a feature missing from `hello` as an older core: without
+/// `shell`, hc refuses to start a terminal with the machine's own shell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hello_announces_what_a_real_core_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = herdr_cluster::start(ClusterConfig::for_tests(dir.path().join("state.redb")), None)
+        .await
+        .unwrap();
+    let mut client = Client::connect(c.client_addr.unwrap()).await;
+    let h = client.call("hello", json!({"generation": 1})).await;
+    let features: Vec<&str> = h["result"]["features"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    for f in ["framed", "attach", "events", "shell", "restart_environment", "put_chunks"] {
+        assert!(features.contains(&f), "missing {f} in {features:?}");
+    }
+}
