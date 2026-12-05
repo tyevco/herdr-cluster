@@ -31,8 +31,11 @@ hc run --bg --on k3s --label herdr-cluster/on=herdr-worker-1 bash   # pin a pod
 hc attach k3s/herdr-worker-0/t1
 ```
 
-**Directly**: `HC_SOCKET=/run/herdr/cluster.sock hc ls` on the control-plane host, or
-any JSON-RPC client on the TCP listener.
+`herdr-cluster:9478` is the cluster's tailnet name: a `tailscaled` sidecar serves
+it, and only people with the tailnet grant get in (see [Client identity](#client-identity)).
+
+**Directly**: `HC_SOCKET=/run/herdr/cluster.sock hc ls` in the control-plane pod
+(`kubectl exec`; an operator), or any JSON-RPC client through the tailnet.
 
 **Extension methods** (no hc subcommand; send them with the bridge):
 
@@ -170,6 +173,15 @@ What a deployment must provide for herdr-cluster:
   `create` `authentication.k8s.io/tokenreviews`, `get/list/watch` pods and
   `get/patch` `statefulsets/scale` in the namespace; `HERDR_CLUSTER_TOKEN`
   only for `--auth shared`.
+* tailnet clients (`--client-auth tailscale`, the default with Kubernetes): a
+  userspace `tailscaled` sidecar whose LocalAPI socket is shared with the
+  cluster (`HERDR_TS_SOCKET`, default `/var/run/tailscale/tailscaled.sock`),
+  serving the tailnet port with the PROXY protocol to `HERDR_TS_LISTEN`
+  (default `127.0.0.1:9479`):
+  `tailscale serve --bg --proxy-protocol=2 --tcp=9478 tcp://127.0.0.1:9479`
+  (or `"TCP": {"9478": {"TCPForward": "127.0.0.1:9479", "ProxyProtocol": 2}}`
+  in a serve config file), and `HERDR_TS_CAPABILITY` naming the grant
+  capability. No NodePort or other TCP listener.
 * worker pods: ServiceAccount `herdr-worker`
   (`automountServiceAccountToken: false`), a projected token with audience
   `herdr-cluster` mounted at `/var/run/secrets/herdr/herdr-cluster/token`,
@@ -194,6 +206,35 @@ What a deployment must provide for herdr-cluster:
 * `shared` (the default with `--no-k8s`): agents present `HERDR_CLUSTER_TOKEN`
   and name their own pod. For development and tests; never give the shared
   token to worker pods.
+
+<a id="client-identity"></a>**Client identity** (`--client-auth`, env `HERDR_CLIENT_AUTH`):
+
+* `tailscale` (the default with Kubernetes): clients reach the cluster only
+  through the tailscaled sidecar's `tailscale serve`, which forwards each
+  connection to `HERDR_TS_LISTEN` after a PROXY protocol header (v2 or v1)
+  naming the real tailnet peer. The cluster asks the sidecar's LocalAPI
+  (`GET /localapi/v0/whois?addr=<ip:port>` on `HERDR_TS_SOCKET`) who that is,
+  and takes the role from the tailnet grant capability named by
+  `HERDR_TS_CAPABILITY` (e.g. `example.com/cap/herdr`), valued
+  `[{"role": "user"}]` or `[{"role": "admin"}]` (the highest one counts):
+
+  ```json
+  "grants": [{"src": ["alice@example.com"], "dst": ["tag:herdr"],
+              "app": {"example.com/cap/herdr": [{"role": "user"}]}}]
+  ```
+
+  No PROXY header, a `LOCAL`/`UNKNOWN` one, WhoIs failing or not knowing the
+  peer, a tagged node (no person), no capability, or no known role: the
+  connection is refused (a client's first request gets
+  `data.kind: "unauthenticated"` with the reason). It never falls back to
+  letting a client in.
+* `none` (the default with `--no-k8s`): every client is an operator. Refused
+  at startup with Kubernetes unless `HERDR_INSECURE_CLIENTS=1`. The plain TCP
+  listener (`--client-listen`, env `HERDR_CLIENT_LISTEN`) exists only in this
+  mode, for development and tests.
+
+The in-pod unix socket (`HERDR_CLIENT_SOCK`, reached with `kubectl exec`) is
+always an operator: whoever can exec into the control pod already controls it.
 
 A newer verified connection for a pod replaces the old one: only that pod
 holds a token for its name, so it is the pod's agent reconnecting before its
@@ -225,6 +266,6 @@ live terminals (`terminal.list`), so an agent that reports itself idle cannot
 get a busy pod removed.
 
 The agent link is plain TCP inside the cluster network; TLS on it is not done
-yet. The client listener has no auth of its own: expose it only on the tailnet,
-never through a public LoadBalancer.
+yet. Clients come in only through the tailnet (above); `HERDR_TS_LISTEN` binds
+loopback, where only the sidecar reaches it.
 # herdr-cluster

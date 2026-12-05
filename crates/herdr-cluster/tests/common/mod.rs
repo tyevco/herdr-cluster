@@ -402,3 +402,121 @@ where
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+impl Client {
+    /// Connect to the tailnet listener as `src` (the PROXY header
+    /// `tailscale serve` would send), then `hello`. Returns the hello answer
+    /// too: a refused client gets an error there.
+    pub async fn connect_tailnet(
+        addr: std::net::SocketAddr,
+        src: std::net::SocketAddr,
+    ) -> (Client, Value) {
+        use tokio::io::AsyncWriteExt;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(&herdr_cluster::identity::proxy_v2_header(src, addr))
+            .await
+            .unwrap();
+        let mut c = Client {
+            line: Some(Framed::new(s, LineCodec::default())),
+            framed: None,
+            next: 1,
+            backlog: vec![],
+            frames: vec![],
+        };
+        let h = c.call("hello", json!({"generation": 1})).await;
+        (c, h)
+    }
+}
+
+/// A stand-in for tailscaled's LocalAPI: answers
+/// `GET /localapi/v0/whois?addr=ip:port` on a unix socket from a table keyed
+/// by IP. `down` makes it fail every request.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct StubLocalApi {
+    pub path: std::path::PathBuf,
+    pub peers: Arc<Mutex<std::collections::HashMap<String, Value>>>,
+    pub down: Arc<std::sync::atomic::AtomicBool>,
+    pub asked: Arc<Mutex<Vec<String>>>,
+}
+
+#[cfg(unix)]
+impl StubLocalApi {
+    pub async fn start(dir: &std::path::Path) -> StubLocalApi {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = dir.join("tailscaled.sock");
+        let l = tokio::net::UnixListener::bind(&path).unwrap();
+        let stub = StubLocalApi {
+            path,
+            peers: Default::default(),
+            down: Default::default(),
+            asked: Default::default(),
+        };
+        let st = stub.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let st = st.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut b = [0u8; 1024];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = s.read(&mut b).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&b[..n]);
+                    }
+                    if st.down.load(std::sync::atomic::Ordering::SeqCst) {
+                        return; // closes without an answer
+                    }
+                    let req = String::from_utf8_lossy(&buf).to_string();
+                    let path = req.split(' ').nth(1).unwrap_or("").to_string();
+                    let addr = path
+                        .strip_prefix("/localapi/v0/whois?addr=")
+                        .map(|a| {
+                            a.replace("%3A", ":")
+                                .replace("%5B", "[")
+                                .replace("%5D", "]")
+                        })
+                        .unwrap_or_default();
+                    st.asked.lock().unwrap().push(addr.clone());
+                    let ip = addr.rsplit_once(':').map(|x| x.0).unwrap_or("").to_string();
+                    let found = st.peers.lock().unwrap().get(&ip).cloned();
+                    let resp = match found {
+                        Some(v) => {
+                            format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{v}")
+                        }
+                        None => "HTTP/1.0 404 Not Found\r\n\r\nno match for IP:port\n".into(),
+                    };
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        stub
+    }
+
+    /// `ip` belongs to `login`, with these values for `cap` (`None`: no grant).
+    pub fn person(&self, ip: &str, login: &str, cap: &str, role: Option<&str>) {
+        let mut v = json!({
+            "Node": {"Name": format!("{}-laptop.example.ts.net.", login.split('@').next().unwrap()), "Tags": null},
+            "UserProfile": {"LoginName": login, "DisplayName": format!("User {login}")},
+            "CapMap": {},
+        });
+        if let Some(r) = role {
+            v["CapMap"][cap] = json!([{"role": r}]);
+        }
+        self.peers.lock().unwrap().insert(ip.into(), v);
+    }
+
+    /// `ip` is a tagged node that has the grant anyway.
+    pub fn tagged(&self, ip: &str, cap: &str) {
+        self.peers.lock().unwrap().insert(
+            ip.into(),
+            json!({
+                "Node": {"Name": "ci.example.ts.net.", "Tags": ["tag:ci"]},
+                "UserProfile": {"LoginName": "tagged-devices", "DisplayName": "Tagged Devices"},
+                "CapMap": {cap: [{"role": "admin"}]},
+            }),
+        );
+    }
+}

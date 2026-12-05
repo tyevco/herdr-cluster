@@ -4,6 +4,7 @@ pub mod agents;
 pub mod auth;
 pub mod config;
 pub mod frontend;
+pub mod identity;
 pub mod k8s;
 pub mod registry;
 pub mod scheduler;
@@ -39,6 +40,8 @@ pub struct Shared {
     pub core_id: String,
     /// Checks worker tokens (`--auth k8s`); `None` in shared-token mode.
     pub auth: Option<auth::Authenticator>,
+    /// Identifies tailnet clients (`--client-auth tailscale`).
+    pub clients: Option<identity::ClientAuth>,
     scaler_status: Mutex<Value>,
 }
 
@@ -84,6 +87,8 @@ pub struct Running {
     pub shared: Arc<Shared>,
     pub agent_addr: SocketAddr,
     pub client_addr: Option<SocketAddr>,
+    /// The tailnet (PROXY protocol) listener, with `--client-auth tailscale`.
+    pub ts_addr: Option<SocketAddr>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -165,6 +170,19 @@ pub async fn start_with(
         }
         auth::AuthMode::Shared => None,
     };
+    let clients = match cfg.client_auth {
+        identity::ClientAuthMode::Tailscale => {
+            anyhow::ensure!(
+                !cfg.ts_capability.is_empty(),
+                "--client-auth tailscale needs HERDR_TS_CAPABILITY"
+            );
+            Some(identity::ClientAuth {
+                whois: Box::new(identity::LocalApi::new(cfg.ts_socket.clone())),
+                capability: cfg.ts_capability.clone(),
+            })
+        }
+        identity::ClientAuthMode::None => None,
+    };
     let admission =
         scheduler::Admission::new(registry.clone(), cfg.sched.clone(), cfg.admission_timeout);
     let shared = Arc::new(Shared {
@@ -174,6 +192,7 @@ pub async fn start_with(
         started: Instant::now(),
         core_id,
         auth,
+        clients,
         scaler_status: Mutex::new(json!({"enabled": scaler.is_some()})),
         cfg,
     });
@@ -213,6 +232,37 @@ pub async fn start_with(
                     }
                     Err(e) => {
                         tracing::warn!("client accept: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        }));
+    }
+
+    let mut ts_addr = None;
+    if let (Some(addr), Some(_)) = (&shared.cfg.ts_listen, &shared.clients) {
+        let l = TcpListener::bind(addr).await?;
+        ts_addr = Some(l.local_addr()?);
+        tracing::info!(addr = %l.local_addr()?, "tailnet client listener (PROXY protocol, WhoIs)");
+        let s = shared.clone();
+        let slots = client_slots.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                match l.accept().await {
+                    Ok((sock, peer)) => {
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            tracing::warn!(%peer, "client refused: {MAX_CLIENT_CONNS} connections already open");
+                            continue;
+                        };
+                        let _ = sock.set_nodelay(true);
+                        let s = s.clone();
+                        tokio::spawn(async move {
+                            frontend::serve_tailnet(sock, s).await;
+                            drop(slot);
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!("tailnet accept: {e}");
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     }
                 }
@@ -267,6 +317,7 @@ pub async fn start_with(
         shared,
         agent_addr,
         client_addr,
+        ts_addr,
         tasks,
     })
 }

@@ -23,7 +23,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let cfg = ClusterConfig::from_args(args);
+    let cfg = ClusterConfig::from_args(args)?;
     let k8s_auth = cfg.auth == AuthMode::K8s;
     if !k8s_auth && cfg.token.is_empty() {
         anyhow::bail!("--auth shared needs HERDR_CLUSTER_TOKEN: agents are refused without it");
