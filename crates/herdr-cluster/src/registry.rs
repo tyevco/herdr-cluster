@@ -77,10 +77,16 @@ impl PodEntry {
         fleet: &Fleet,
     ) -> PodView {
         let set = fleet.set_of(&self.pod);
+        // A person's own pod waits for cluster-swap to lease it one of their
+        // accounts (the annotation); others count as healthy until told not.
+        let owner_pod = set.is_some_and(|s| s.owner.is_some() && s.name != fleet.legacy);
         PodView {
             owner: set.and_then(|s| s.owner.clone()),
             set: set.map(|s| s.name.clone()),
-            account_healthy: accounts.get(&self.pod).is_none_or(|a| a.healthy),
+            account_healthy: match accounts.get(&self.pod) {
+                Some(a) => a.healthy,
+                None => !owner_pod,
+            },
             pod: self.pod.clone(),
             health: self.health.clone(),
             heartbeat_age: self.last_heartbeat.map(|t| now.duration_since(t)),

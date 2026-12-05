@@ -347,9 +347,14 @@ pub fn ordinal(statefulset: &str, pod: &str) -> Option<i32> {
         .ok()
 }
 
-/// Whether `pool` is served by the legacy StatefulSet's autoscaling.
-fn legacy_pool(pool: &crate::scheduler::Pool) -> bool {
-    !matches!(pool, crate::scheduler::Pool::Sets(_))
+/// Whether `pool` is served by the legacy StatefulSet's autoscaling: any
+/// pool but an owner's own sets, and an owner's that include the legacy set
+/// (the admin who owns it).
+fn legacy_pool(pool: &crate::scheduler::Pool, legacy: &str) -> bool {
+    match pool {
+        crate::scheduler::Pool::Sets(sets) => sets.iter().any(|s| s == legacy),
+        _ => true,
+    }
 }
 
 /// Pods the legacy autoscaler manages: the legacy set's, and pods of no
@@ -359,6 +364,24 @@ fn legacy_pod(shared: &Shared, pod: &str) -> bool {
         Some(s) => s.name == shared.registry.legacy_set(),
         None => true,
     }
+}
+
+/// Runs waiting for the legacy pool.
+fn legacy_queued(shared: &Shared) -> bool {
+    let legacy = shared.registry.legacy_set();
+    shared
+        .admission
+        .queued_where(|q| legacy_pool(&q.pool, &legacy))
+        > 0
+}
+
+/// Runs waiting for owner set `set`.
+fn set_wanted(shared: &Shared, set: &str) -> bool {
+    shared
+        .admission
+        .waiting_pools()
+        .iter()
+        .any(|p| matches!(p, crate::scheduler::Pool::Sets(s) if s.iter().any(|x| x == set)))
 }
 
 pub async fn run_autoscaler(shared: Arc<Shared>, scaler: Arc<dyn Scaler>, cfg: ScaleConfig) {
@@ -372,7 +395,8 @@ pub async fn run_autoscaler(shared: Arc<Shared>, scaler: Arc<dyn Scaler>, cfg: S
                 if let Err(e) = scale_up_owners(&shared, scaler.as_ref()).await {
                     tracing::warn!("owner scale up: {e:#}");
                 }
-                if shared.admission.queued_where(|r| legacy_pool(&r.pool)) == 0 {
+                let legacy = shared.registry.legacy_set();
+                if shared.admission.queued_where(|r| legacy_pool(&r.pool, &legacy)) == 0 {
                     continue;
                 }
                 if let Err(e) = scale_up(&shared, scaler.as_ref(), &cfg, &mut last_up).await {
@@ -430,7 +454,6 @@ pub async fn scale_down_owners(
 ) -> anyhow::Result<Vec<String>> {
     let legacy = shared.registry.legacy_set();
     let views = shared.registry.views();
-    let waiting = shared.admission.waiting_pools();
     let mut down = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for set in shared.registry.worker_sets() {
@@ -443,9 +466,7 @@ pub async fn scale_down_owners(
         }
         let victim = format!("{}-{}", set.name, r - 1);
         seen.insert(victim.clone());
-        let wanted = waiting
-            .iter()
-            .any(|p| matches!(p, crate::scheduler::Pool::Sets(s) if s.contains(&set.name)));
+        let wanted = set_wanted(shared, &set.name);
         let idle = match views.iter().find(|v| v.pod == victim) {
             Some(v) => v.health.as_ref().is_some_and(|h| h.active_sessions == 0) && v.pending == 0,
             // Not connected (starting, or no room to start): nothing runs there.
@@ -464,6 +485,14 @@ pub async fn scale_down_owners(
         if shared.registry.contains(&victim) {
             tracing::info!(pod = %victim, "owner's pod idle; draining before scaling to 0");
             if !drain_for_removal(shared, &victim, cfg.drain_grace).await {
+                idle_since.remove(&victim);
+                continue;
+            }
+            // The owner started a run while the pod drained: it queued
+            // (a draining pod takes nothing) and wants this pod back.
+            if set_wanted(shared, &set.name) {
+                tracing::info!(pod = %victim, "a run queued during the drain; keeping the pod");
+                undrain(shared, &victim);
                 idle_since.remove(&victim);
                 continue;
             }
@@ -546,7 +575,7 @@ pub async fn scale_down(
     cfg: &ScaleConfig,
 ) -> anyhow::Result<bool> {
     let r = scaler.replicas(&cfg.statefulset).await?;
-    if r <= cfg.min_replicas || shared.admission.queued_where(|q| legacy_pool(&q.pool)) > 0 {
+    if r <= cfg.min_replicas || legacy_queued(shared) {
         return Ok(false);
     }
     let views: Vec<_> = shared
@@ -575,6 +604,12 @@ pub async fn scale_down(
     // The agent's telemetry says idle; the drain asks the pod's core too.
     tracing::info!(pod = %victim, "draining idle worker before scale-down");
     if !drain_for_removal(shared, &victim, cfg.drain_grace).await {
+        return Ok(false);
+    }
+    // A run that queued while the pod drained (it could not go there) wants it.
+    if legacy_queued(shared) {
+        tracing::info!(pod = %victim, "a run queued during the drain; keeping the pod");
+        undrain(shared, &victim);
         return Ok(false);
     }
     scaler.set_replicas(&cfg.statefulset, r - 1).await?;

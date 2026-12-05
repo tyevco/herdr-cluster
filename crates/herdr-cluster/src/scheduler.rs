@@ -42,7 +42,8 @@ pub struct PodView {
     pub pending: u32,
     /// False while cluster-swap says the pod has no usable Claude account
     /// (annotation `cluster-swap.dev/account-healthy: "false"`). Pods without
-    /// the annotation count as healthy.
+    /// the annotation count as healthy, except a person's own pods: those
+    /// wait for the annotation (an account of theirs leased).
     pub account_healthy: bool,
     /// The worker StatefulSet the pod belongs to, when known.
     pub set: Option<String>,
