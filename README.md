@@ -259,13 +259,20 @@ What a deployment must provide for herdr-cluster:
   only for `--auth shared`.
 * tailnet clients (`--client-auth tailscale`, the default with Kubernetes): a
   userspace `tailscaled` sidecar whose LocalAPI socket is shared with the
-  cluster (`HERDR_TS_LOCALAPI_SOCK`, default `/run/tailscale/tailscaled.sock`),
-  serving the tailnet port with the PROXY protocol to `HERDR_CLIENT_PROXY_LISTEN`
-  (default `127.0.0.1:9479`):
-  `tailscale serve --bg --proxy-protocol=2 --tcp=9478 tcp://127.0.0.1:9479`
-  (or `"TCP": {"9478": {"TCPForward": "127.0.0.1:9479", "ProxyProtocol": 2}}`
+  cluster (`HERDR_TS_SOCKET`, default `/run/tailscale/tailscaled.sock`),
+  serving the tailnet port with the PROXY protocol to `HERDR_TS_LISTEN`
+  (default `127.0.0.2:9479`):
+  `tailscale serve --bg --proxy-protocol=2 --tcp=9478 tcp://127.0.0.2:9479`
+  (or `"TCP": {"9478": {"TCPForward": "127.0.0.2:9479", "ProxyProtocol": 2}}`
   in a serve config file), and `HERDR_TS_CAPABILITY` naming the grant
-  capability. No NodePort or other TCP listener.
+  capability. No NodePort or other TCP listener. The older names
+  `HERDR_CLIENT_PROXY_LISTEN` and `HERDR_TS_LOCALAPI_SOCK` are still read
+  (both set: they must agree).
+  `HERDR_TS_LISTEN` must be a loopback IPv4 address other than `127.0.0.1`,
+  or the cluster refuses to start: whoever reaches that listener writes the
+  PROXY header and so picks who they are, and userspace tailscaled forwards
+  tailnet connections `serve` does not take to `127.0.0.1` and `::1` on the
+  same port.
 * worker pods: ServiceAccount `herdr-worker`
   (`automountServiceAccountToken: false`), a projected token with audience
   `herdr-cluster` mounted at `/var/run/secrets/herdr/herdr-cluster/token`,
@@ -295,9 +302,9 @@ What a deployment must provide for herdr-cluster:
 
 * `tailscale` (the default with Kubernetes): clients reach the cluster only
   through the tailscaled sidecar's `tailscale serve`, which forwards each
-  connection to `HERDR_CLIENT_PROXY_LISTEN` after a PROXY protocol header (v2 or v1)
+  connection to `HERDR_TS_LISTEN` after a PROXY protocol header (v2 or v1)
   naming the real tailnet peer. The cluster asks the sidecar's LocalAPI
-  (`GET /localapi/v0/whois?addr=<ip:port>` on `HERDR_TS_LOCALAPI_SOCK`) who that is,
+  (`GET /localapi/v0/whois?addr=<ip:port>` on `HERDR_TS_SOCKET`) who that is,
   and takes the role from the tailnet grant capability named by
   `HERDR_TS_CAPABILITY` (e.g. `example.com/cap/herdr`), valued
   `[{"role": "user"}]` or `[{"role": "admin"}]` (the highest one counts):
@@ -307,11 +314,11 @@ What a deployment must provide for herdr-cluster:
               "app": {"example.com/cap/herdr": [{"role": "user"}]}}]
   ```
 
-  No PROXY header, a `LOCAL`/`UNKNOWN` one, WhoIs failing or not knowing the
-  peer, a tagged node (no person), no capability, or no known role: the
-  connection is refused (a client's first request gets
-  `data.kind: "unauthenticated"` with the reason). It never falls back to
-  letting a client in.
+  No PROXY header, or a `LOCAL`/`UNKNOWN` one: the connection is closed
+  without an answer. WhoIs failing or not knowing the peer, a tagged node (no
+  person), no capability, or no known role: the client's first request gets
+  `data.kind: "unauthenticated"` with the reason, then the connection closes.
+  It never falls back to letting a client in.
 * `none` (the default with `--no-k8s`): every client is an operator. Refused
   at startup with Kubernetes unless `HERDR_INSECURE_CLIENTS=1`. The plain TCP
   listener (`--client-listen`, env `HERDR_CLIENT_LISTEN`) exists only in this
@@ -351,6 +358,6 @@ live terminals (`terminal.list`), so an agent that reports itself idle cannot
 get a busy pod removed.
 
 The agent link is plain TCP inside the cluster network; TLS on it is not done
-yet. Clients come in only through the tailnet (above); `HERDR_CLIENT_PROXY_LISTEN` binds
-loopback, where only the sidecar reaches it.
+yet. Clients come in only through the tailnet (above); `HERDR_TS_LISTEN` binds
+a loopback address tailscaled never forwards to, where only the sidecar reaches it.
 # herdr-cluster
