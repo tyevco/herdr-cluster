@@ -145,7 +145,12 @@ pub async fn watch_worker_sets(shared: Arc<Shared>, namespace: String) {
     let client = match kube::Client::try_default().await {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!("no Kubernetes client ({e:#}); owner StatefulSets are not followed");
+            // The fleet stays unknown, so no run is placed: better than
+            // taking every owner's pod for nobody's.
+            tracing::error!(
+                "no Kubernetes client ({e:#}); worker StatefulSets are not followed and no run \
+                 will be placed"
+            );
             return;
         }
     };

@@ -1565,6 +1565,20 @@ fn pool_for(shared: &Shared, owner: Option<&Owner>) -> Result<Pool, Reply> {
     }
 }
 
+/// Whether `caller` may pin a run of `pool` to `pod`: operators anywhere;
+/// tailnet admins within their pool and on pods nobody owns (the legacy
+/// pool), never on someone else's; everyone else within their pool.
+fn may_pin(shared: &Shared, caller: Caller<'_>, pool: &Pool, pod: &str) -> bool {
+    match caller {
+        Caller::Operator => true,
+        Caller::Person(id) if id.role == Role::Admin => {
+            let legacy = shared.registry.legacy_set();
+            pool_has(shared, pool, pod) || pool_has(shared, &Pool::Admin { legacy }, pod)
+        }
+        _ => pool_has(shared, pool, pod),
+    }
+}
+
 /// Whether `pool` may use `pod`.
 fn pool_has(shared: &Shared, pool: &Pool, pod: &str) -> bool {
     let set = shared.registry.set_of(pod);
@@ -1724,7 +1738,9 @@ impl Drop for Placing<'_> {
 }
 
 /// Whose a run from `caller` is: a tailnet person's own; an in-pod run, the
-/// owner of the tree it is started from; an operator's, nobody's.
+/// owner of the tree it is started from, else the owner of the pod it comes
+/// from (a tree the WAL has no owner for yet, or no row at all, is still on
+/// someone's pod); an operator's, nobody's.
 fn run_owner(shared: &Shared, caller: Caller<'_>) -> Option<Owner> {
     match caller {
         Caller::Operator => None,
@@ -1732,13 +1748,35 @@ fn run_owner(shared: &Shared, caller: Caller<'_>) -> Option<Owner> {
             login: id.login.clone(),
             admin: id.role == Role::Admin,
         }),
-        Caller::Pod(o) => {
-            let s = shared.store.get(&o.root()?).ok().flatten()?;
-            s.owner.map(|login| Owner {
-                login,
-                admin: s.owner_admin,
+        Caller::Pod(o) => o
+            .root()
+            .and_then(|r| shared.store.get(&r).ok().flatten())
+            .and_then(|s| {
+                s.owner.map(|login| Owner {
+                    login,
+                    admin: s.owner_admin,
+                })
             })
-        }
+            .or_else(|| {
+                shared.registry.owner_of_pod(&o.pod).map(|login| Owner {
+                    login,
+                    admin: false,
+                })
+            }),
+    }
+}
+
+/// Runs wait for the worker StatefulSets to be known: before that every
+/// owner's pod looks like nobody's.
+fn fleet_known(shared: &Shared) -> Result<(), Reply> {
+    if shared.registry.fleet_loaded() {
+        Ok(())
+    } else {
+        Err(err(
+            "unavailable",
+            "the cluster has not listed its worker StatefulSets yet (starting, or it cannot \
+             reach Kubernetes); try again shortly",
+        ))
     }
 }
 
@@ -1750,6 +1788,9 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
         Caller::Pod(o) => Some(o),
         _ => None,
     };
+    if let Err(r) = fleet_known(shared) {
+        return r;
+    }
     let owner = run_owner(shared, caller);
     let user_run = owner.as_ref().filter(|o| !o.admin);
     if user_run.is_some() && !shared.admission_open.load(Ordering::SeqCst) {
@@ -1804,8 +1845,7 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
                 Some((p, r)) => (p.to_string(), Some(r.to_string())),
                 None => (on.clone(), None),
             };
-            // Admins pin anywhere; others only within their own pool.
-            if !caller.admin() && !pool_has(shared, &pool, &pod) {
+            if !may_pin(shared, caller, &pool, &pod) {
                 return forbidden(format!("{pod} is not one of your workers"));
             }
             let Some(r) = shared.registry.reserve_on(&pod) else {
@@ -2382,6 +2422,26 @@ pub fn safe_clone_remote(r: &str) -> bool {
     }
 }
 
+/// What a restarted session must pass, like a new `terminal.run`: the
+/// worker sets are known, and for a non-admin owner admission is open and
+/// the quota has room (the claim counts until the run is in the WAL).
+fn new_run_gate<'a>(
+    shared: &'a Shared,
+    owner: Option<&Owner>,
+) -> Result<Option<Placing<'a>>, Reply> {
+    fleet_known(shared)?;
+    let Some(o) = owner.filter(|o| !o.admin) else {
+        return Ok(None);
+    };
+    if !shared.admission_open.load(Ordering::SeqCst) {
+        return Err(err(
+            "closed",
+            "admission is closed: the cluster takes no new runs from users right now",
+        ));
+    }
+    Placing::claim(shared, &o.login).map(Some)
+}
+
 async fn resume(shared: &Shared, params: Value) -> Reply {
     let Some(target) = params.get("terminal").and_then(Value::as_str) else {
         return err("usage", "terminal is required");
@@ -2407,6 +2467,25 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
         .split_once('/')
         .map(|x| x.1.to_string())
         .unwrap_or_default();
+    // Whose the restarted session is: the row's owner, else its pod's.
+    let owner = s
+        .owner
+        .clone()
+        .map(|login| Owner {
+            login,
+            admin: s.owner_admin,
+        })
+        .or_else(|| {
+            shared
+                .registry
+                .owner_of_pod(&s.pod_name)
+                .map(|login| Owner {
+                    login,
+                    admin: false,
+                })
+        });
+    // Placing it below; held until it is in the WAL.
+    let _placing;
 
     let pod = if shared.registry.contains(&s.pod_name) {
         // Still there? Then there is nothing to recover.
@@ -2425,13 +2504,18 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
                 return Reply::Ok(json!({"resumed": "live", "pod": s.pod_name, "terminal": t}));
             }
         }
-        // Same pod, same volume: the working tree is intact; run the command again.
+        // Same pod, same volume: the working tree is intact; run the command
+        // again. That is a new run: the kill switch and quota hold.
+        _placing = match new_run_gate(shared, owner.as_ref()) {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
         s.pod_name.clone()
     } else if allow_relocate {
-        let owner = s.owner.clone().map(|login| Owner {
-            login,
-            admin: s.owner_admin,
-        });
+        _placing = match new_run_gate(shared, owner.as_ref()) {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
         let pool = match pool_for(shared, owner.as_ref()) {
             Ok(p) => p,
             Err(r) => return r,
@@ -2439,7 +2523,7 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
         let req = RunRequest {
             cwd: Some(s.cwd.clone()),
             repo: s.repo_remote.clone(),
-            owner: s.owner.clone(),
+            owner: owner.as_ref().map(|o| o.login.clone()),
             pool,
         };
         match shared.admission.admit(&req).await {
@@ -2499,10 +2583,7 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
     let lineage = Lineage {
         parent: s.parent.clone(),
         started_by: s.started_by.clone(),
-        owner: s.owner.clone().map(|login| Owner {
-            login,
-            admin: s.owner_admin,
-        }),
+        owner,
     };
     let mut reply = run_on(shared, &pod, run.clone(), lineage.clone()).await;
     if let Reply::Raw(raw) = &reply {

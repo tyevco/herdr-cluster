@@ -387,7 +387,8 @@ pub fn record_in(
             existing.as_ref().map(|e| e.core_created_ms).unwrap_or(0)
         },
         owner: match &existing {
-            Some(e) => e.owner.clone(),
+            // A row recorded before the pod's owner was known takes it now.
+            Some(e) => e.owner.clone().or_else(|| default_owner.map(String::from)),
             None => default_owner.map(String::from),
         },
         owner_admin: existing.as_ref().is_some_and(|e| e.owner_admin),
