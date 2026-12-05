@@ -321,6 +321,11 @@ pub async fn scale_down(
     if !idle(v) {
         return Ok(false);
     }
+    // The agent's telemetry says idle; ask the pod's core itself too.
+    if let Some(n) = live_terminals(shared, &victim).await {
+        tracing::info!(pod = %victim, live = n, "agent reported idle, but its core has live terminals; keeping it");
+        return Ok(false);
+    }
 
     tracing::info!(pod = %victim, "draining idle worker before scale-down");
     shared
@@ -350,7 +355,7 @@ pub async fn scale_down(
         .find(|v| v.pod == victim)
         .map(idle)
         .unwrap_or(true);
-    if !still_idle {
+    if !still_idle || live_terminals(shared, &victim).await.is_some() {
         tracing::info!(pod = %victim, "worker picked up work during drain; keeping it");
         undrain(shared, &victim);
         return Ok(false);
@@ -359,6 +364,39 @@ pub async fn scale_down(
     tracing::info!(pod = %victim, from = r, to = r - 1, "scaled worker StatefulSet down");
     shared.set_scaler_status(json!({"enabled": true, "replicas": r - 1, "last": format!("down {r} -> {} ({victim})", r - 1)}));
     Ok(true)
+}
+
+/// `Some(n)` unless `pod`'s core answers `terminal.list` with no live
+/// terminals; a core that cannot be asked counts as busy (`Some(0)`).
+async fn live_terminals(shared: &Shared, pod: &str) -> Option<usize> {
+    let r = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::upstream::call(shared, pod, "terminal.list", json!({"all": false})),
+    )
+    .await;
+    match r {
+        Ok(Ok(v)) => {
+            let live = v
+                .get("terminals")
+                .and_then(serde_json::Value::as_array)
+                .map(|ts| {
+                    ts.iter()
+                        .filter(|t| {
+                            t.get("state").and_then(serde_json::Value::as_str) != Some("finished")
+                        })
+                        .count()
+                })?;
+            (live > 0).then_some(live)
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(%pod, "terminal.list before scale-down: {e}");
+            Some(0)
+        }
+        Err(_) => {
+            tracing::warn!(%pod, "terminal.list before scale-down timed out");
+            Some(0)
+        }
+    }
 }
 
 fn undrain(shared: &Shared, pod: &str) {

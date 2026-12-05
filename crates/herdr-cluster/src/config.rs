@@ -102,6 +102,11 @@ pub struct ServeArgs {
     #[arg(long, env = "HERDR_MAX_SESSIONS_PER_POD", default_value_t = 12)]
     pub max_sessions_per_pod: u32,
 
+    /// Sessions the WAL keeps per pod; past that a new one displaces the
+    /// pod's oldest finished session.
+    #[arg(long, env = "HERDR_WAL_SESSIONS_PER_POD", default_value_t = 512)]
+    pub wal_sessions_per_pod: usize,
+
     /// Memory use ratio at or above which a pod takes no new sessions.
     #[arg(long, default_value_t = 0.80)]
     pub mem_ceiling: f64,
@@ -153,6 +158,10 @@ pub struct ClusterConfig {
     pub name: String,
     pub core_id: Option<String>,
     pub sched: crate::scheduler::SchedConfig,
+    pub wal_sessions_per_pod: usize,
+    /// How long finished and orphaned sessions stay in the WAL.
+    pub wal_exited_ttl: Duration,
+    pub wal_orphaned_ttl: Duration,
     pub admission_timeout: Duration,
     /// No heartbeat for this long marks a pod lost and its sessions orphaned.
     pub orphan_after: Duration,
@@ -193,6 +202,9 @@ impl ClusterConfig {
                 max_sessions: a.max_sessions_per_pod,
                 heartbeat_stale: Duration::from_secs(5),
             },
+            wal_sessions_per_pod: a.wal_sessions_per_pod.max(1),
+            wal_exited_ttl: Duration::from_secs(24 * 3600),
+            wal_orphaned_ttl: Duration::from_secs(7 * 24 * 3600),
             admission_timeout: Duration::from_secs(a.admission_timeout_secs),
             orphan_after: Duration::from_secs(6),
             ls_timeout: Duration::from_secs(2),
@@ -229,6 +241,9 @@ impl ClusterConfig {
             name: "herdr-cluster".into(),
             core_id: None,
             sched: crate::scheduler::SchedConfig::default(),
+            wal_sessions_per_pod: 512,
+            wal_exited_ttl: Duration::from_secs(24 * 3600),
+            wal_orphaned_ttl: Duration::from_secs(7 * 24 * 3600),
             admission_timeout: Duration::from_secs(5),
             orphan_after: Duration::from_secs(6),
             ls_timeout: Duration::from_secs(2),
