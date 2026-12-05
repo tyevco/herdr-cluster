@@ -5,6 +5,9 @@ use herdr_cluster::config::{Cli, ClusterConfig, Command};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // kube (and anything else on rustls) panics on its first TLS connection
+    // when more than one crypto backend is compiled in, as here: pick one.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
     let args = match cli.cmd {
         Some(Command::Bridge { addr, .. }) => return bridge(&addr).await,
