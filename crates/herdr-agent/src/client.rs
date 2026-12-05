@@ -81,7 +81,14 @@ async fn session(
 ) -> anyhow::Result<()> {
     let mut tcp = tokio::net::TcpStream::connect(&cfg.cluster_addr).await?;
     tcp.set_nodelay(true)?;
-    write_msg(&mut tcp, &Handshake { token: cfg.token.clone(), protocol: CONTROL_PROTOCOL }).await?;
+    write_msg(
+        &mut tcp,
+        &Handshake {
+            token: cfg.token.clone(),
+            protocol: CONTROL_PROTOCOL,
+        },
+    )
+    .await?;
     match read_msg::<_, HandshakeReply>(&mut tcp).await? {
         Some(HandshakeReply::Accepted) => {}
         Some(HandshakeReply::Rejected(why)) => anyhow::bail!("cluster rejected handshake: {why}"),
@@ -135,12 +142,19 @@ async fn session(
 
     // Workspace snapshots: the current one now, then every change.
     let snap = repos_rx.borrow_and_update().clone();
-    out_tx.send(AgentToCluster::WorkspaceSnapshot(snap)).await.ok();
+    out_tx
+        .send(AgentToCluster::WorkspaceSnapshot(snap))
+        .await
+        .ok();
     let ws_tx = out_tx.clone();
     let ws_task = tokio::spawn(async move {
         while repos_rx.changed().await.is_ok() {
             let snap = repos_rx.borrow_and_update().clone();
-            if ws_tx.send(AgentToCluster::WorkspaceSnapshot(snap)).await.is_err() {
+            if ws_tx
+                .send(AgentToCluster::WorkspaceSnapshot(snap))
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -148,7 +162,12 @@ async fn session(
 
     // Heartbeats + session tracking.
     let (sync_tx, sync_rx) = mpsc::channel::<()>(4);
-    let hb_task = tokio::spawn(heartbeat_loop(cfg.clone(), draining.clone(), out_tx.clone(), sync_rx));
+    let hb_task = tokio::spawn(heartbeat_loop(
+        cfg.clone(),
+        draining.clone(),
+        out_tx.clone(),
+        sync_rx,
+    ));
 
     // Commands from the cluster.
     let reader = async {
@@ -224,7 +243,11 @@ async fn heartbeat_loop(
         if poll.is_ok() {
             // A full sync on connect, on request, and every ~30 s as a safety net.
             if first || force_sync || ticks.is_multiple_of(20) {
-                if out.send(AgentToCluster::SessionSync(tracker.sessions())).await.is_err() {
+                if out
+                    .send(AgentToCluster::SessionSync(tracker.sessions()))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 first = false;
@@ -257,7 +280,11 @@ impl SessionTracker {
             self.client = Some(c);
         }
         let c = self.client.as_mut().expect("client");
-        let res = tokio::time::timeout(Duration::from_secs(5), c.call("terminal.list", json!({"all": true}))).await;
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            c.call("terminal.list", json!({"all": true})),
+        )
+        .await;
         let list = match res {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
@@ -271,7 +298,12 @@ impl SessionTracker {
         };
         let now: BTreeMap<String, RemoteSession> = list["terminals"]
             .as_array()
-            .map(|a| a.iter().filter_map(remote_session).map(|s| (s.address.clone(), s)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(remote_session)
+                    .map(|s| (s.address.clone(), s))
+                    .collect()
+            })
             .unwrap_or_default();
         self.diff(now);
         Ok(())
@@ -283,18 +315,26 @@ impl SessionTracker {
                 None => {
                     self.events.push(SessionEvent::Created(s.clone()));
                     if s.state == "finished" {
-                        self.events.push(SessionEvent::Finished { address: addr.clone(), exit_code: s.exit_code });
+                        self.events.push(SessionEvent::Finished {
+                            address: addr.clone(),
+                            exit_code: s.exit_code,
+                        });
                     }
                 }
                 Some(old) if old.state != "finished" && s.state == "finished" => {
-                    self.events.push(SessionEvent::Finished { address: addr.clone(), exit_code: s.exit_code });
+                    self.events.push(SessionEvent::Finished {
+                        address: addr.clone(),
+                        exit_code: s.exit_code,
+                    });
                 }
                 _ => {}
             }
         }
         for addr in self.known.keys() {
             if !now.contains_key(addr) {
-                self.events.push(SessionEvent::Removed { address: addr.clone() });
+                self.events.push(SessionEvent::Removed {
+                    address: addr.clone(),
+                });
             }
         }
         self.known = now;
@@ -329,10 +369,22 @@ pub fn remote_session(t: &Value) -> Option<RemoteSession> {
         argv: t
             .get("argv")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default(),
-        cwd: t.get("cwd").and_then(Value::as_str).unwrap_or("").to_string(),
-        state: t.get("state").and_then(Value::as_str).unwrap_or("live").to_string(),
+        cwd: t
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        state: t
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("live")
+            .to_string(),
         // After `hello` (generation 1) the core reports
         // {"app": "claude-code", "state": "done"}; older clients get "done".
         status: match t.get("status") {
@@ -366,15 +418,32 @@ mod tests {
     fn tracker_diffs() {
         let mut t = SessionTracker::default();
         t.diff([("t1".into(), rs("t1", "live"))].into());
-        assert_eq!(t.take_events(), vec![SessionEvent::Created(rs("t1", "live"))]);
+        assert_eq!(
+            t.take_events(),
+            vec![SessionEvent::Created(rs("t1", "live"))]
+        );
         assert_eq!(t.live_count(), 1);
-        t.diff([("t1".into(), rs("t1", "finished")), ("t2".into(), rs("t2", "live"))].into());
+        t.diff(
+            [
+                ("t1".into(), rs("t1", "finished")),
+                ("t2".into(), rs("t2", "live")),
+            ]
+            .into(),
+        );
         let ev = t.take_events();
-        assert!(ev.contains(&SessionEvent::Finished { address: "t1".into(), exit_code: Some(0) }));
+        assert!(ev.contains(&SessionEvent::Finished {
+            address: "t1".into(),
+            exit_code: Some(0)
+        }));
         assert!(ev.contains(&SessionEvent::Created(rs("t2", "live"))));
         assert_eq!(t.live_count(), 1);
         t.diff([("t2".into(), rs("t2", "live"))].into());
-        assert_eq!(t.take_events(), vec![SessionEvent::Removed { address: "t1".into() }]);
+        assert_eq!(
+            t.take_events(),
+            vec![SessionEvent::Removed {
+                address: "t1".into()
+            }]
+        );
     }
 
     #[test]
@@ -395,12 +464,21 @@ mod tests {
             ]
             .into(),
         );
-        assert_eq!(t.live_count(), 5, "scale-down still sees every live terminal");
-        assert_eq!(t.busy_count(), 3, "working, blocked and a plain shell take slots");
+        assert_eq!(
+            t.live_count(),
+            5,
+            "scale-down still sees every live terminal"
+        );
+        assert_eq!(
+            t.busy_count(),
+            3,
+            "working, blocked and a plain shell take slots"
+        );
         let v = json!({"address":"t9","state":"live","status":"done"});
         assert_eq!(remote_session(&v).unwrap().status.as_deref(), Some("done"));
         // The shape a core sends after `hello`, which the agent always sends.
-        let v = json!({"address":"t9","state":"live","status":{"app":"claude-code","state":"done"}});
+        let v =
+            json!({"address":"t9","state":"live","status":{"app":"claude-code","state":"done"}});
         assert_eq!(remote_session(&v).unwrap().status.as_deref(), Some("done"));
         let v = json!({"address":"t9","state":"live","status":null});
         assert_eq!(remote_session(&v).unwrap().status, None);

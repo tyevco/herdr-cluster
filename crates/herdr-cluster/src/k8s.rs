@@ -45,7 +45,10 @@ pub struct KubeScaler {
 impl KubeScaler {
     pub async fn new(cfg: &ScaleConfig) -> anyhow::Result<Self> {
         let client = kube::Client::try_default().await?;
-        Ok(KubeScaler { api: kube::Api::namespaced(client, &cfg.namespace), name: cfg.statefulset.clone() })
+        Ok(KubeScaler {
+            api: kube::Api::namespaced(client, &cfg.namespace),
+            name: cfg.statefulset.clone(),
+        })
     }
 }
 
@@ -61,7 +64,9 @@ impl Scaler for KubeScaler {
     fn set_replicas(&self, n: i32) -> BoxFut<'_, ()> {
         Box::pin(async move {
             let patch = kube::api::Patch::Merge(json!({"spec": {"replicas": n}}));
-            self.api.patch_scale(&self.name, &kube::api::PatchParams::default(), &patch).await?;
+            self.api
+                .patch_scale(&self.name, &kube::api::PatchParams::default(), &patch)
+                .await?;
             Ok(())
         })
     }
@@ -88,7 +93,9 @@ pub const ACTIVE_ACCOUNT: &str = "cluster-swap.dev/active-account";
 
 /// A pod's account state from its annotations; `None` when cluster-swap does
 /// not manage it. Only an explicit `"false"` is unhealthy.
-pub fn account_state(annotations: &std::collections::BTreeMap<String, String>) -> Option<crate::registry::AccountState> {
+pub fn account_state(
+    annotations: &std::collections::BTreeMap<String, String>,
+) -> Option<crate::registry::AccountState> {
     let healthy = annotations.get(ACCOUNT_HEALTHY)?;
     Some(crate::registry::AccountState {
         healthy: healthy.trim() != "false",
@@ -110,7 +117,11 @@ pub struct AccountTracker {
 #[cfg(feature = "k8s")]
 impl AccountTracker {
     pub fn new(statefulset: impl Into<String>) -> Self {
-        AccountTracker { statefulset: statefulset.into(), seen: Default::default(), relist: Default::default() }
+        AccountTracker {
+            statefulset: statefulset.into(),
+            seen: Default::default(),
+            relist: Default::default(),
+        }
     }
 
     /// The registry updates one event calls for: `(pod, state)`, where `None`
@@ -194,7 +205,10 @@ pub async fn watch_accounts(shared: Arc<Shared>, namespace: String, statefulset:
 
 /// `herdr-worker-3` -> 3.
 pub fn ordinal(statefulset: &str, pod: &str) -> Option<i32> {
-    pod.strip_prefix(statefulset)?.strip_prefix('-')?.parse().ok()
+    pod.strip_prefix(statefulset)?
+        .strip_prefix('-')?
+        .parse()
+        .ok()
 }
 
 pub async fn run_autoscaler(shared: Arc<Shared>, scaler: Arc<dyn Scaler>, cfg: ScaleConfig) {
@@ -232,30 +246,45 @@ pub async fn scale_up(
     // spent: a new pod would wait too, and that one gets the next free account.
     let waiting = shared.registry.waiting_for_account();
     if !waiting.is_empty() {
-        let status = json!({"enabled": true, "last": "held: pods waiting for accounts", "waiting": waiting});
+        let status =
+            json!({"enabled": true, "last": "held: pods waiting for accounts", "waiting": waiting});
         // Pressure arrives about every second while runs queue: say it once
         // per change, not every time.
         if shared.scaler_status() != status {
-            tracing::info!(?waiting, "runs are queued but pods are waiting for Claude accounts; not scaling up");
+            tracing::info!(
+                ?waiting,
+                "runs are queued but pods are waiting for Claude accounts; not scaling up"
+            );
             shared.set_scaler_status(status);
         }
         return Ok(false);
     }
     let r = scaler.replicas().await?;
     if r >= cfg.max_replicas {
-        tracing::warn!(replicas = r, max = cfg.max_replicas, "runs are queued but the worker StatefulSet is at max replicas");
-        shared.set_scaler_status(json!({"enabled": true, "replicas": r, "last": "at max replicas"}));
+        tracing::warn!(
+            replicas = r,
+            max = cfg.max_replicas,
+            "runs are queued but the worker StatefulSet is at max replicas"
+        );
+        shared
+            .set_scaler_status(json!({"enabled": true, "replicas": r, "last": "at max replicas"}));
         return Ok(false);
     }
     scaler.set_replicas(r + 1).await?;
     *last_up = Some(Instant::now());
     tracing::info!(from = r, to = r + 1, "scaled worker StatefulSet up");
-    shared.set_scaler_status(json!({"enabled": true, "replicas": r + 1, "last": format!("up {r} -> {}", r + 1)}));
+    shared.set_scaler_status(
+        json!({"enabled": true, "replicas": r + 1, "last": format!("up {r} -> {}", r + 1)}),
+    );
     Ok(true)
 }
 
 /// One scale-down check. Returns true if a pod was removed.
-pub async fn scale_down(shared: &Shared, scaler: &dyn Scaler, cfg: &ScaleConfig) -> anyhow::Result<bool> {
+pub async fn scale_down(
+    shared: &Shared,
+    scaler: &dyn Scaler,
+    cfg: &ScaleConfig,
+) -> anyhow::Result<bool> {
     let r = scaler.replicas().await?;
     if r <= cfg.min_replicas || shared.admission.queued() > 0 {
         return Ok(false);
@@ -264,7 +293,9 @@ pub async fn scale_down(shared: &Shared, scaler: &dyn Scaler, cfg: &ScaleConfig)
     let (used, limit) = views
         .iter()
         .filter_map(|v| v.health.as_ref())
-        .fold((0u128, 0u128), |(u, l), h| (u + h.mem_used_bytes as u128, l + h.mem_limit_bytes as u128));
+        .fold((0u128, 0u128), |(u, l), h| {
+            (u + h.mem_used_bytes as u128, l + h.mem_limit_bytes as u128)
+        });
     if limit == 0 || (used as f64 / limit as f64) >= cfg.scale_down_mem {
         return Ok(false);
     }
@@ -273,16 +304,29 @@ pub async fn scale_down(shared: &Shared, scaler: &dyn Scaler, cfg: &ScaleConfig)
     let Some(v) = views.iter().find(|v| v.pod == victim) else {
         return Ok(false);
     };
-    let idle = |v: &crate::scheduler::PodView| v.health.as_ref().map(|h| h.active_sessions == 0).unwrap_or(false) && v.pending == 0;
+    let idle = |v: &crate::scheduler::PodView| {
+        v.health
+            .as_ref()
+            .map(|h| h.active_sessions == 0)
+            .unwrap_or(false)
+            && v.pending == 0
+    };
     if !idle(v) {
         return Ok(false);
     }
 
     tracing::info!(pod = %victim, "draining idle worker before scale-down");
-    shared.registry.set_drain(&victim, DrainState::Requested(Instant::now()));
-    shared.registry.send(&victim, ClusterToAgent::SetDrain(true));
+    shared
+        .registry
+        .set_drain(&victim, DrainState::Requested(Instant::now()));
+    shared
+        .registry
+        .send(&victim, ClusterToAgent::SetDrain(true));
     let acked = wait_for(Duration::from_secs(10), || {
-        shared.registry.with_pod(&victim, |p| matches!(p.drain, DrainState::Acked(_))).unwrap_or(false)
+        shared
+            .registry
+            .with_pod(&victim, |p| matches!(p.drain, DrainState::Acked(_)))
+            .unwrap_or(false)
     })
     .await;
     if !acked {
@@ -292,7 +336,13 @@ pub async fn scale_down(shared: &Shared, scaler: &dyn Scaler, cfg: &ScaleConfig)
     }
     tokio::time::sleep(cfg.drain_grace).await;
     // Re-check after the grace period: nothing may have landed meanwhile.
-    let still_idle = shared.registry.views().iter().find(|v| v.pod == victim).map(idle).unwrap_or(true);
+    let still_idle = shared
+        .registry
+        .views()
+        .iter()
+        .find(|v| v.pod == victim)
+        .map(idle)
+        .unwrap_or(true);
     if !still_idle {
         tracing::info!(pod = %victim, "worker picked up work during drain; keeping it");
         undrain(shared, &victim);
@@ -349,21 +399,45 @@ mod account_tests {
     }
 
     fn state(healthy: bool) -> Option<AccountState> {
-        Some(AccountState { healthy, account: None })
+        Some(AccountState {
+            healthy,
+            account: None,
+        })
     }
 
     #[test]
     fn follows_worker_pods_only() {
         let mut t = AccountTracker::new("herdr-worker");
-        assert_eq!(t.handle(Event::Apply(pod("herdr-worker-0", Some("false")))), [("herdr-worker-0".into(), state(false))]);
-        assert_eq!(t.handle(Event::Apply(pod("herdr-worker-0", Some("true")))), [("herdr-worker-0".into(), state(true))]);
+        assert_eq!(
+            t.handle(Event::Apply(pod("herdr-worker-0", Some("false")))),
+            [("herdr-worker-0".into(), state(false))]
+        );
+        assert_eq!(
+            t.handle(Event::Apply(pod("herdr-worker-0", Some("true")))),
+            [("herdr-worker-0".into(), state(true))]
+        );
         // Not a worker: the controller, or another StatefulSet.
-        assert!(t.handle(Event::Apply(pod("cluster-swap-controller-7d9", Some("false")))).is_empty());
-        assert!(t.handle(Event::Apply(pod("herdr-cluster-0", Some("false")))).is_empty());
+        assert!(t
+            .handle(Event::Apply(pod(
+                "cluster-swap-controller-7d9",
+                Some("false")
+            )))
+            .is_empty());
+        assert!(t
+            .handle(Event::Apply(pod("herdr-cluster-0", Some("false"))))
+            .is_empty());
         // Annotation removed (cluster-swap uninstalled): forget the state.
-        assert_eq!(t.handle(Event::Apply(pod("herdr-worker-0", None))), [("herdr-worker-0".into(), None)]);
-        assert_eq!(t.handle(Event::Delete(pod("herdr-worker-0", None))), [("herdr-worker-0".into(), None)]);
-        assert!(t.handle(Event::Delete(pod("herdr-worker-0", None))).is_empty());
+        assert_eq!(
+            t.handle(Event::Apply(pod("herdr-worker-0", None))),
+            [("herdr-worker-0".into(), None)]
+        );
+        assert_eq!(
+            t.handle(Event::Delete(pod("herdr-worker-0", None))),
+            [("herdr-worker-0".into(), None)]
+        );
+        assert!(t
+            .handle(Event::Delete(pod("herdr-worker-0", None)))
+            .is_empty());
     }
 
     #[test]
@@ -373,10 +447,18 @@ mod account_tests {
         t.handle(Event::Apply(pod("herdr-worker-1", Some("false"))));
 
         assert!(t.handle(Event::Init).is_empty());
-        assert_eq!(t.handle(Event::InitApply(pod("herdr-worker-0", Some("false")))), [("herdr-worker-0".into(), state(false))]);
+        assert_eq!(
+            t.handle(Event::InitApply(pod("herdr-worker-0", Some("false")))),
+            [("herdr-worker-0".into(), state(false))]
+        );
         assert_eq!(t.handle(Event::InitDone), [("herdr-worker-1".into(), None)]);
         // After the relist, worker-1 is no longer tracked.
-        assert!(t.handle(Event::Delete(pod("herdr-worker-1", None))).is_empty());
-        assert_eq!(t.handle(Event::Delete(pod("herdr-worker-0", None))), [("herdr-worker-0".into(), None)]);
+        assert!(t
+            .handle(Event::Delete(pod("herdr-worker-1", None)))
+            .is_empty());
+        assert_eq!(
+            t.handle(Event::Delete(pod("herdr-worker-0", None))),
+            [("herdr-worker-0".into(), None)]
+        );
     }
 }

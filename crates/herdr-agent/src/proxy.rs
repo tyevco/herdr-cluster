@@ -65,7 +65,11 @@ impl CoreTarget {
                 let mut child = cmd.spawn()?;
                 let stdin = child.stdin.take().expect("piped stdin");
                 let stdout = child.stdout.take().expect("piped stdout");
-                Ok(CoreConn::Child { _child: Box::new(child), stdin, stdout })
+                Ok(CoreConn::Child {
+                    _child: Box::new(child),
+                    stdin,
+                    stdout,
+                })
             }
         }
     }
@@ -84,7 +88,11 @@ pub enum CoreConn {
 }
 
 impl AsyncRead for CoreConn {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             #[cfg(unix)]
             CoreConn::Unix(s) => Pin::new(s).poll_read(cx, buf),
@@ -95,7 +103,11 @@ impl AsyncRead for CoreConn {
 }
 
 impl AsyncWrite for CoreConn {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
             #[cfg(unix)]
             CoreConn::Unix(s) => Pin::new(s).poll_write(cx, buf),
@@ -122,18 +134,32 @@ impl AsyncWrite for CoreConn {
 }
 
 /// Serve one data stream the cluster opened. The header was already read.
-pub async fn serve_stream(mut stream: MuxStream, header: StreamHeader, core: &CoreTarget) -> std::io::Result<()> {
+pub async fn serve_stream(
+    mut stream: MuxStream,
+    header: StreamHeader,
+    core: &CoreTarget,
+) -> std::io::Result<()> {
     match header {
         StreamHeader::ProxyUds => {
             let mut c = core.connect().await?;
             splice(&mut stream, &mut c).await
         }
-        StreamHeader::PtyAttach { session_id, cols, rows } => {
+        StreamHeader::PtyAttach {
+            session_id,
+            cols,
+            rows,
+        } => {
             // Hand the cluster a connection already in framed mode with the attach
             // request issued; its reply is the first frame the cluster reads.
             let mut c = core.connect().await?;
-            hello_framed(&mut c, json!({})).await.map_err(std::io::Error::other)?;
-            let req = hcwire::request(1, "terminal.attach", json!({"terminal": session_id, "cols": cols, "rows": rows}));
+            hello_framed(&mut c, json!({}))
+                .await
+                .map_err(std::io::Error::other)?;
+            let req = hcwire::request(
+                1,
+                "terminal.attach",
+                json!({"terminal": session_id, "cols": cols, "rows": rows}),
+            );
             let mut buf = bytes::BytesMut::new();
             FrameCodec.encode(Frame::rpc(&req), &mut buf)?;
             c.write_all(&buf).await?;
@@ -154,7 +180,14 @@ where
 {
     match tokio::io::copy_bidirectional(a, b).await {
         Ok(_) => Ok(()),
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(())
+        }
         Err(e) => Err(e),
     }
 }
@@ -165,12 +198,26 @@ mod tests {
 
     #[test]
     fn parse_targets() {
-        assert_eq!(CoreTarget::parse("/run/hc.sock").unwrap(), CoreTarget::Unix("/run/hc.sock".into()));
-        assert_eq!(CoreTarget::parse("unix:/x").unwrap(), CoreTarget::Unix("/x".into()));
-        assert_eq!(CoreTarget::parse("tcp:127.0.0.1:1").unwrap(), CoreTarget::Tcp("127.0.0.1:1".into()));
+        assert_eq!(
+            CoreTarget::parse("/run/hc.sock").unwrap(),
+            CoreTarget::Unix("/run/hc.sock".into())
+        );
+        assert_eq!(
+            CoreTarget::parse("unix:/x").unwrap(),
+            CoreTarget::Unix("/x".into())
+        );
+        assert_eq!(
+            CoreTarget::parse("tcp:127.0.0.1:1").unwrap(),
+            CoreTarget::Tcp("127.0.0.1:1".into())
+        );
         assert_eq!(
             CoreTarget::parse("cmd:hc connect --session s").unwrap(),
-            CoreTarget::Command(vec!["hc".into(), "connect".into(), "--session".into(), "s".into()])
+            CoreTarget::Command(vec![
+                "hc".into(),
+                "connect".into(),
+                "--session".into(),
+                "s".into()
+            ])
         );
         assert!(CoreTarget::parse("cmd:").is_err());
     }

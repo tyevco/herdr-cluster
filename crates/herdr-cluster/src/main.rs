@@ -31,7 +31,11 @@ async fn main() -> anyhow::Result<()> {
     let mut running = herdr_cluster::start(cfg, scaler).await?;
     #[cfg(feature = "k8s")]
     if let Some(sc) = accounts {
-        tokio::spawn(herdr_cluster::k8s::watch_accounts(running.shared.clone(), sc.namespace, sc.statefulset));
+        tokio::spawn(herdr_cluster::k8s::watch_accounts(
+            running.shared.clone(),
+            sc.namespace,
+            sc.statefulset,
+        ));
     }
     #[cfg(not(feature = "k8s"))]
     let _ = accounts;

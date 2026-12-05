@@ -23,7 +23,11 @@ async fn worker(cluster: &herdr_cluster::Running, pod: &str) -> Worker {
     let ws = tempfile::tempdir().unwrap();
     let cfg = agent_config(&cluster.agent_addr.to_string(), pod, &core, ws.path(), 0.1);
     let task = tokio::spawn(herdr_agent::run(cfg));
-    Worker { _core: core, _task: task, _ws: ws }
+    Worker {
+        _core: core,
+        _task: task,
+        _ws: ws,
+    }
 }
 
 async fn until_ready(cluster: &herdr_cluster::Running, pods: &[&str]) {
@@ -34,7 +38,12 @@ async fn until_ready(cluster: &herdr_cluster::Running, pods: &[&str]) {
         let pods = pods.clone();
         async move {
             pods.iter()
-                .all(|p| shared.registry.with_pod(p, |e| e.health.is_some()).unwrap_or(false))
+                .all(|p| {
+                    shared
+                        .registry
+                        .with_pod(p, |e| e.health.is_some())
+                        .unwrap_or(false)
+                })
                 .then_some(())
         }
     })
@@ -42,11 +51,17 @@ async fn until_ready(cluster: &herdr_cluster::Running, pods: &[&str]) {
 }
 
 fn unhealthy() -> Option<AccountState> {
-    Some(AccountState { healthy: false, account: None })
+    Some(AccountState {
+        healthy: false,
+        account: None,
+    })
 }
 
 fn healthy(slot: &str) -> Option<AccountState> {
-    Some(AccountState { healthy: true, account: Some(slot.into()) })
+    Some(AccountState {
+        healthy: true,
+        account: Some(slot.into()),
+    })
 }
 
 fn address(v: &Value) -> &str {
@@ -58,10 +73,19 @@ fn address(v: &Value) -> &str {
 fn reads_cluster_swaps_annotations() {
     let mut a = BTreeMap::new();
     assert_eq!(account_state(&a), None);
-    a.insert("cluster-swap.dev/account-healthy".to_string(), "true".to_string());
-    a.insert("cluster-swap.dev/active-account".to_string(), "acct-primary-1".to_string());
+    a.insert(
+        "cluster-swap.dev/account-healthy".to_string(),
+        "true".to_string(),
+    );
+    a.insert(
+        "cluster-swap.dev/active-account".to_string(),
+        "acct-primary-1".to_string(),
+    );
     assert_eq!(account_state(&a), healthy("acct-primary-1"));
-    a.insert("cluster-swap.dev/account-healthy".to_string(), "false".to_string());
+    a.insert(
+        "cluster-swap.dev/account-healthy".to_string(),
+        "false".to_string(),
+    );
     a.remove("cluster-swap.dev/active-account");
     assert_eq!(account_state(&a), unhealthy());
 }
@@ -82,12 +106,19 @@ async fn runs_avoid_pods_without_an_account_and_wait_for_one() {
     reg.set_account("herdr-worker-0", unhealthy());
     reg.set_account("herdr-worker-1", healthy("acct-1"));
     for _ in 0..3 {
-        let r = client.call("terminal.run", json!({"argv": ["claude"]})).await;
+        let r = client
+            .call("terminal.run", json!({"argv": ["claude"]}))
+            .await;
         assert!(address(&r).starts_with("herdr-worker-1/"), "{r}");
     }
 
     // An explicit pin still goes where it is told.
-    let r = client.call("terminal.run", json!({"argv": ["bash"], "on": "herdr-worker-0"})).await;
+    let r = client
+        .call(
+            "terminal.run",
+            json!({"argv": ["bash"], "on": "herdr-worker-0"}),
+        )
+        .await;
     assert!(address(&r).starts_with("herdr-worker-0/"));
 
     // With no pod holding an account, a run waits; it goes as soon as one
@@ -102,7 +133,10 @@ async fn runs_avoid_pods_without_an_account_and_wait_for_one() {
     assert!(!waiting.is_finished(), "run should be queued");
     assert_eq!(c.shared.admission.queued(), 1);
     reg.set_account("herdr-worker-0", healthy("acct-2"));
-    let r = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(address(&r).starts_with("herdr-worker-0/"), "{r}");
 
     // cluster.status shows each pod's account.
@@ -115,9 +149,12 @@ async fn runs_avoid_pods_without_an_account_and_wait_for_one() {
 #[tokio::test]
 async fn no_scale_up_while_pods_wait_for_accounts() {
     let dir = tempfile::tempdir().unwrap();
-    let c = herdr_cluster::start(ClusterConfig::for_tests(dir.path().join("state.redb")), None)
-        .await
-        .unwrap();
+    let c = herdr_cluster::start(
+        ClusterConfig::for_tests(dir.path().join("state.redb")),
+        None,
+    )
+    .await
+    .unwrap();
     let scaler = MemScaler(std::sync::Mutex::new(1));
     let cfg = ScaleConfig {
         namespace: "herdr".into(),
@@ -136,7 +173,9 @@ async fn no_scale_up_while_pods_wait_for_accounts() {
     assert_eq!(scaler.replicas().await.unwrap(), 1);
 
     // Once the pod has an account, queued runs mean real demand again.
-    c.shared.registry.set_account("herdr-worker-0", healthy("acct-1"));
+    c.shared
+        .registry
+        .set_account("herdr-worker-0", healthy("acct-1"));
     assert!(scale_up(&c.shared, &scaler, &cfg, &mut last).await.unwrap());
     assert_eq!(scaler.replicas().await.unwrap(), 2);
 }
@@ -146,13 +185,28 @@ async fn no_scale_up_while_pods_wait_for_accounts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hello_announces_what_a_real_core_does() {
     let dir = tempfile::tempdir().unwrap();
-    let c = herdr_cluster::start(ClusterConfig::for_tests(dir.path().join("state.redb")), None)
-        .await
-        .unwrap();
+    let c = herdr_cluster::start(
+        ClusterConfig::for_tests(dir.path().join("state.redb")),
+        None,
+    )
+    .await
+    .unwrap();
     let mut client = Client::connect(c.client_addr.unwrap()).await;
     let h = client.call("hello", json!({"generation": 1})).await;
-    let features: Vec<&str> = h["result"]["features"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    for f in ["framed", "attach", "events", "shell", "restart_environment", "put_chunks"] {
+    let features: Vec<&str> = h["result"]["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for f in [
+        "framed",
+        "attach",
+        "events",
+        "shell",
+        "restart_environment",
+        "put_chunks",
+    ] {
         assert!(features.contains(&f), "missing {f} in {features:?}");
     }
 }

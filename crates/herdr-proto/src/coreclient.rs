@@ -17,7 +17,11 @@ pub enum RpcError {
     Bad(String),
     /// The core answered with an error object; `kind` is its stable `data.kind`.
     #[error("{kind}: {message}")]
-    Remote { kind: String, message: String, error: Value },
+    Remote {
+        kind: String,
+        message: String,
+        error: Value,
+    },
 }
 
 impl RpcError {
@@ -38,7 +42,10 @@ pub struct LineClient<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> LineClient<S> {
     pub fn new(io: S) -> Self {
-        LineClient { io: Framed::new(io, LineCodec::default()), next_id: 1 }
+        LineClient {
+            io: Framed::new(io, LineCodec::default()),
+            next_id: 1,
+        }
     }
 
     /// Connect-time handshake in line mode. Returns the `hello` result.
@@ -53,7 +60,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> LineClient<S> {
         self.io.send(hcwire::request(id, method, params)).await?;
         loop {
             let line = self.io.next().await.ok_or(RpcError::Closed)??;
-            let v: Value = serde_json::from_slice(&line).map_err(|e| RpcError::Bad(e.to_string()))?;
+            let v: Value =
+                serde_json::from_slice(&line).map_err(|e| RpcError::Bad(e.to_string()))?;
             if v.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
@@ -68,7 +76,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> LineClient<S> {
         self.io.send(hcwire::request(id, method, params)).await?;
         loop {
             let line = self.io.next().await.ok_or(RpcError::Closed)??;
-            let v: Value = serde_json::from_slice(&line).map_err(|e| RpcError::Bad(e.to_string()))?;
+            let v: Value =
+                serde_json::from_slice(&line).map_err(|e| RpcError::Bad(e.to_string()))?;
             if v.get("id").and_then(Value::as_u64) == Some(id) {
                 return Ok(v);
             }
@@ -88,9 +97,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> LineClient<S> {
 
 pub fn into_result(mut v: Value) -> Result<Value, RpcError> {
     if let Some(err) = v.get_mut("error").map(Value::take) {
-        let kind = err.pointer("/data/kind").and_then(Value::as_str).unwrap_or("internal").to_string();
-        let message = err.get("message").and_then(Value::as_str).unwrap_or("").to_string();
-        return Err(RpcError::Remote { kind, message, error: err });
+        let kind = err
+            .pointer("/data/kind")
+            .and_then(Value::as_str)
+            .unwrap_or("internal")
+            .to_string();
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        return Err(RpcError::Remote {
+            kind,
+            message,
+            error: err,
+        });
     }
     Ok(v.get_mut("result").map(Value::take).unwrap_or(Value::Null))
 }
@@ -102,14 +123,20 @@ pub async fn read_line_exact<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result
     loop {
         let n = r.read(&mut b).await?;
         if n == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof before newline"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof before newline",
+            ));
         }
         if b[0] == b'\n' {
             return Ok(out);
         }
         out.push(b[0]);
         if out.len() > hcwire::MAX_LINE {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "line too long",
+            ));
         }
     }
 }

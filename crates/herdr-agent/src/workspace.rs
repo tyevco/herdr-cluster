@@ -14,8 +14,23 @@ use notify::{RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
 pub const MAX_DEPTH: usize = 3;
-pub const WARM_CACHE_DIRS: &[&str] = &["target", "node_modules", ".venv", "venv", ".cargo", "__pycache__"];
-const SKIP_DIRS: &[&str] = &["node_modules", "target", ".venv", "venv", "__pycache__", ".cache", "lost+found"];
+pub const WARM_CACHE_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".cargo",
+    "__pycache__",
+];
+const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".cache",
+    "lost+found",
+];
 
 /// Scan `root` (to [`MAX_DEPTH`]) for git working trees. Sorted by path.
 pub fn scan(root: &Path) -> Vec<RepoInfo> {
@@ -36,7 +51,9 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<RepoInfo>) {
     if depth >= MAX_DEPTH {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut children: Vec<PathBuf> = rd
         .filter_map(Result::ok)
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
@@ -81,7 +98,11 @@ fn resolve_git_dir(work: &Path, dot_git: &Path) -> Option<PathBuf> {
     let s = std::fs::read_to_string(dot_git).ok()?;
     let p = s.trim().strip_prefix("gitdir:")?.trim();
     let p = Path::new(p);
-    Some(if p.is_absolute() { p.to_path_buf() } else { work.join(p) })
+    Some(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        work.join(p)
+    })
 }
 
 /// `url` of `[remote "origin"]` in a git config file.
@@ -108,7 +129,11 @@ pub fn parse_origin_url(config: &str) -> Option<String> {
 pub fn parse_head(head: &str) -> String {
     let h = head.trim();
     match h.strip_prefix("ref:") {
-        Some(r) => r.trim().strip_prefix("refs/heads/").unwrap_or(r.trim()).to_string(),
+        Some(r) => r
+            .trim()
+            .strip_prefix("refs/heads/")
+            .unwrap_or(r.trim())
+            .to_string(),
         None => "HEAD".to_string(),
     }
 }
@@ -130,7 +155,10 @@ fn watch_set(root: &Path, repos: &[RepoInfo]) -> BTreeSet<PathBuf> {
             for e in rd.filter_map(Result::ok) {
                 let n = e.file_name();
                 let n = n.to_string_lossy();
-                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) && !n.starts_with('.') && !SKIP_DIRS.contains(&n.as_ref()) {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                    && !n.starts_with('.')
+                    && !SKIP_DIRS.contains(&n.as_ref())
+                {
                     dirs(&e.path(), depth + 1, set);
                 }
             }
@@ -149,28 +177,40 @@ fn watch_set(root: &Path, repos: &[RepoInfo]) -> BTreeSet<PathBuf> {
 
 /// Scan now, then rescan on filesystem changes (debounced) and every
 /// `fallback` interval. Sends a snapshot whenever the result changes.
-pub async fn watch(root: PathBuf, debounce: Duration, fallback: Duration, tx: mpsc::Sender<Vec<RepoInfo>>) {
+pub async fn watch(
+    root: PathBuf,
+    debounce: Duration,
+    fallback: Duration,
+    tx: mpsc::Sender<Vec<RepoInfo>>,
+) {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<()>();
-    let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if res.is_ok() {
-            let _ = ev_tx.send(());
-        }
-    }) {
-        Ok(w) => Some(w),
-        Err(e) => {
-            tracing::warn!("filesystem watcher unavailable ({e}); rescanning every {fallback:?}");
-            None
-        }
-    };
+    let mut watcher =
+        match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if res.is_ok() {
+                let _ = ev_tx.send(());
+            }
+        }) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                tracing::warn!(
+                    "filesystem watcher unavailable ({e}); rescanning every {fallback:?}"
+                );
+                None
+            }
+        };
     let mut watched: BTreeSet<PathBuf> = BTreeSet::new();
     let mut last: Option<Vec<RepoInfo>> = None;
     loop {
         let r = root.clone();
-        let repos = tokio::task::spawn_blocking(move || scan(&r)).await.unwrap_or_default();
+        let repos = tokio::task::spawn_blocking(move || scan(&r))
+            .await
+            .unwrap_or_default();
         if let Some(w) = watcher.as_mut() {
             let r = root.clone();
             let rr = repos.clone();
-            let want = tokio::task::spawn_blocking(move || watch_set(&r, &rr)).await.unwrap_or_default();
+            let want = tokio::task::spawn_blocking(move || watch_set(&r, &rr))
+                .await
+                .unwrap_or_default();
             for gone in watched.difference(&want) {
                 let _ = w.unwatch(gone);
             }
@@ -208,7 +248,9 @@ mod tests {
         std::fs::write(dir.join(".git/HEAD"), head).unwrap();
         let mut cfg = String::from("[core]\n\tbare = false\n");
         if let Some(r) = remote {
-            cfg.push_str(&format!("[remote \"origin\"]\n\turl = {r}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"));
+            cfg.push_str(&format!(
+                "[remote \"origin\"]\n\turl = {r}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+            ));
         }
         std::fs::write(dir.join(".git/config"), cfg).unwrap();
     }
@@ -217,12 +259,20 @@ mod tests {
     fn finds_repos_and_caches() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
-        mkrepo(&root.join("app"), Some("git@github.com:o/app.git"), "ref: refs/heads/main\n");
+        mkrepo(
+            &root.join("app"),
+            Some("git@github.com:o/app.git"),
+            "ref: refs/heads/main\n",
+        );
         std::fs::create_dir_all(root.join("app/target")).unwrap();
         mkrepo(&root.join("org/lib"), None, "0123456789abcdef\n");
         mkrepo(&root.join("a/b/c/too-deep"), None, "ref: refs/heads/x\n");
         // a repo inside node_modules must be ignored
-        mkrepo(&root.join("app/node_modules/dep"), None, "ref: refs/heads/x\n");
+        mkrepo(
+            &root.join("app/node_modules/dep"),
+            None,
+            "ref: refs/heads/x\n",
+        );
 
         let repos = scan(root);
         assert_eq!(repos.len(), 2, "{repos:#?}");
@@ -241,7 +291,11 @@ mod tests {
     fn worktree_gitdir_file() {
         let d = tempfile::tempdir().unwrap();
         let main = d.path().join("main");
-        mkrepo(&main, Some("https://x/y/proj.git"), "ref: refs/heads/main\n");
+        mkrepo(
+            &main,
+            Some("https://x/y/proj.git"),
+            "ref: refs/heads/main\n",
+        );
         let wt_git = main.join(".git/worktrees/feat");
         std::fs::create_dir_all(&wt_git).unwrap();
         std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
@@ -260,10 +314,18 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (tx, mut rx) = mpsc::channel(4);
         let root = d.path().to_path_buf();
-        tokio::spawn(watch(root.clone(), Duration::from_millis(50), Duration::from_millis(300), tx));
+        tokio::spawn(watch(
+            root.clone(),
+            Duration::from_millis(50),
+            Duration::from_millis(300),
+            tx,
+        ));
         assert!(rx.recv().await.unwrap().is_empty());
         mkrepo(&root.join("new"), None, "ref: refs/heads/main\n");
-        let snap = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        let snap = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(snap.len(), 1);
     }
 }
