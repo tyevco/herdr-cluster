@@ -1,0 +1,28 @@
+// The grants herdr-cluster reads: the app capability on the server node,
+// valued [{"role": "user"|"admin"}]. carol has network access but no grant.
+{
+  "tagOwners": {
+    "tag:herdr-cluster": ["boss@"],
+    "tag:ci": ["boss@"],
+  },
+  "grants": [
+    // Plain connectivity for everyone (users and tagged nodes).
+    {"src": ["*"], "dst": ["*"], "ip": ["*"]},
+    {
+      "src": ["alice@"],
+      "dst": ["tag:herdr-cluster"],
+      "app": {"example.com/cap/herdr": [{"role": "user"}]},
+    },
+    {
+      "src": ["boss@"],
+      "dst": ["tag:herdr-cluster"],
+      "app": {"example.com/cap/herdr": [{"role": "admin"}]},
+    },
+    // A tagged node with the grant: herdr-cluster must still refuse it.
+    {
+      "src": ["tag:ci"],
+      "dst": ["tag:herdr-cluster"],
+      "app": {"example.com/cap/herdr": [{"role": "admin"}]},
+    },
+  ],
+}

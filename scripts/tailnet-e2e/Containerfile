@@ -1,0 +1,10 @@
+# One small image for every tailnet node in the test: Debian slim, tailscale
+# and tailscaled (static Go binaries from the official image), and a
+# herdr-cluster built for Linux (bin/herdr-cluster, see run.sh).
+ARG TS_IMAGE=ghcr.io/tailscale/tailscale:v1.106.4
+FROM ${TS_IMAGE} AS ts
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates jq \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=ts /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
+COPY bin/herdr-cluster /usr/local/bin/herdr-cluster
