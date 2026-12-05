@@ -406,6 +406,48 @@ async fn k8s_tokens_name_the_pod() {
     honest.abort();
 }
 
+/// A name whose first holder has ended resolves to the running terminal
+/// that reuses it, not to "ambiguous".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reused_name_resolves_to_the_running_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cluster(&dir).await;
+    let w0 = worker(&c, "herdr-worker-0", None, 0.1).await;
+    let w1 = worker(&c, "herdr-worker-1", None, 0.1).await;
+    until_ready(&c, "herdr-worker-0", 0).await;
+    until_ready(&c, "herdr-worker-1", 0).await;
+    // An earlier "build" on worker-0 that has exited.
+    c.shared
+        .store
+        .upsert(&herdr_cluster::store::PersistedSession {
+            session_id: "herdr-worker-0/t9".into(),
+            name: Some("build".into()),
+            pod_name: "herdr-worker-0".into(),
+            cwd: "/".into(),
+            command: vec!["bash".into()],
+            repo_remote: None,
+            state: herdr_cluster::store::SessionState::Exited(0),
+            created_at: 1,
+            updated_at: 1,
+            parent: None,
+            started_by: None,
+            core_created_ms: 0,
+        })
+        .unwrap();
+    let mut cl = Client::connect(c.client_addr.unwrap()).await;
+    let r = cl
+        .call(
+            "terminal.run",
+            json!({"argv": ["bash"], "on": "herdr-worker-1", "name": "build"}),
+        )
+        .await;
+    result(&r);
+    let r = cl.call("terminal.read", json!({"terminal": "build"})).await;
+    assert_eq!(result(&r)["text"], "screen of t1", "{r}");
+    w0.task.abort();
+    w1.task.abort();
+}
+
 /// A bare name two pods answer to is refused, not routed to whichever pod
 /// answered first: otherwise a pod could capture calls by taking a name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
