@@ -153,11 +153,18 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
 
 /// A pod is gone: unregister and orphan its running sessions.
 pub fn disconnected(shared: &Shared, pod: &str, conn_id: u64, why: &str) {
+    // Orphan the sessions before the pod leaves the registry: a listing in
+    // between would otherwise see neither the pod's live sessions nor the
+    // orphans. If the pod reconnects meanwhile, its next sync marks the
+    // sessions still alive Running again.
+    if !shared.registry.is_current(pod, conn_id) {
+        return;
+    }
+    let n = shared.store.mark_orphaned(pod).unwrap_or_else(|e| {
+        tracing::error!("store: {e}");
+        0
+    });
     if shared.registry.remove(pod, conn_id) {
-        let n = shared.store.mark_orphaned(pod).unwrap_or_else(|e| {
-            tracing::error!("store: {e}");
-            0
-        });
         tracing::warn!(%pod, orphaned = n, "worker lost: {why}");
     }
 }
