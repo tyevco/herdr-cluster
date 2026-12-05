@@ -15,15 +15,49 @@ hc / apps ──► herdr-cluster ──yamux over TCP/Tailscale──► herdr-
 | `herdr-proto` | control messages (MessagePack, u32 BE length), yamux stream headers and driver, herdr-core line and framed codecs, line-mode JSON-RPC client |
 | `herdr-agent` | per-pod sidecar: cgroup v2 telemetry, workspace and git scanner, `terminal.list` session sync, splicing data streams into the local core |
 | `herdr-cluster` | agent listener, registry, scheduler and admission queue, redb store, client frontend, StatefulSet autoscaler, `bridge` subcommand |
+| `herdr-bridge` | the small, portable stdin/stdout ↔ client-listener pipe teammates install (macOS, Linux, Windows); `herdr-cluster bridge` is the same code |
 
 The wire protocol was traced from a live hc 0.1.23. See [docs/protocol.md](docs/protocol.md).
+
+## Connect as a teammate
+
+You need: the tailnet grant from the cluster's admin, and **hc 0.1.23**. No Rust,
+no repo access. The install scripts download `herdr-bridge` from this repo's
+[releases](../../releases), check its SHA-256, install it, and add the cluster to
+your hc as the machine `k3s`. Run them again any time; they change nothing that
+is already right.
+
+macOS, Linux, WSL (hc inside WSL):
+
+```sh
+curl -fsSL https://github.com/tyevco/herdr-cluster/releases/latest/download/install-bridge.sh \
+  | sh -s -- <tailnet-host>
+```
+
+Windows (PowerShell, hc for Windows):
+
+```powershell
+irm https://github.com/tyevco/herdr-cluster/releases/latest/download/install-bridge.ps1 -OutFile $env:TEMP\install-bridge.ps1
+powershell -ExecutionPolicy Bypass -File $env:TEMP\install-bridge.ps1 <tailnet-host>
+```
+
+`<tailnet-host>` is the name your admin gives you (default `herdr`). No hc yet? The
+script prints the pinned installer command and checksum, e.g.
+`curl -fsSL https://releases.herdr.dev/core/install.sh | HC_VERSION=0.1.23 sh`.
+Options: `--port`, `--name`, `--version vX.Y.Z`, `--sha256 <archive sum>` (to pin
+a sum handed to you out-of-band), `--no-machine`, `--force` (replace an existing
+machine of that name); PowerShell takes the same as `-Port`, `-Name`, ….
+Then `hc ls`, `hc run --bg --on k3s claude`. You see and touch only your own
+sessions.
+
+Releases are cut by pushing a `v*` tag (`.github/workflows/release.yml`).
 
 ## Using it
 
 **As a machine of your local hc** (recommended; works from any OS):
 
 ```sh
-hc machine add --via "herdr-cluster bridge --addr herdr-cluster:9478" --name k3s
+hc machine add --via "herdr-bridge --addr <tailnet-host>:9478" --name k3s
 hc ls                                    # ... k3s/herdr-worker-0/t1 ...
 hc run --bg --on k3s claude              # the cluster's scheduler picks the pod
 hc run --bg --on k3s --label repo=app claude                    # prefer pods holding `app`
@@ -31,15 +65,22 @@ hc run --bg --on k3s --label herdr-cluster/on=herdr-worker-1 bash   # pin a pod
 hc attach k3s/herdr-worker-0/t1
 ```
 
-**Directly**: `HC_SOCKET=/run/herdr/cluster.sock hc ls` on the control-plane host, or
-any JSON-RPC client on the TCP listener.
+`<tailnet-host>` is the hostname the cluster's `tailscaled` sidecar joins the tailnet
+under (e.g. `herdr`, so `herdr:9478`); it serves port 9478, and only people
+with the tailnet grant get in (see [Client identity](#client-identity)).
+
+**Directly**: `HC_SOCKET=/run/herdr/cluster.sock hc ls` in the control-plane pod
+(`kubectl exec`; an operator), or any JSON-RPC client through the tailnet.
 
 **Extension methods** (no hc subcommand; send them with the bridge):
 
 ```sh
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.status"}' | herdr-cluster bridge --addr herdr-cluster:9478
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.status"}' | herdr-bridge --addr <tailnet-host>:9478
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.resume","params":{"terminal":"herdr-worker-1/t3","allow_relocate":true}}' \
-  | herdr-cluster bridge --addr herdr-cluster:9478
+  | herdr-bridge --addr <tailnet-host>:9478
+# admins: stop (or allow again) new runs from users
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"open":false}}' \
+  | herdr-bridge --addr <tailnet-host>:9478
 ```
 
 ## How requests are routed
@@ -48,18 +89,28 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.resume","params":{"term
   with `pod/`, and appends WAL sessions whose pod was lost (`reason: "orphaned"`).
 * `terminal.run`: `on: <pod>` (or label `herdr-cluster/on`) pins the pod.
   Otherwise the scheduler excludes pods that are draining, at ≥80% memory,
-  at PSI avg10 ≥15, full, or stale (>5 s since the last heartbeat). It then scores
+  at PSI avg10 ≥15, full, stale (>5 s since the last heartbeat), or waiting for
+  a Claude account (below). It then scores
   the rest: +50 for a repo match (cwd or label `repo`), +25 for a warm cache,
   0–30 for memory headroom, and −2 per session. With no eligible pod, the run waits
   in the admission queue (45 s) and the autoscaler adds a replica.
+* **Claude accounts:** with [cluster-swap](https://github.com/tyevco/cluster-swap-rs)
+  deployed, the cluster watches the worker pods' `cluster-swap.dev/account-healthy`
+  annotation. A pod marked `"false"` (waiting for an account) takes no new runs
+  unless pinned, and a queued run goes as soon as a pod gets one. While any pod
+  waits for an account the autoscaler does not add replicas: the pool is spent,
+  so a new pod would wait too. Pods without the annotation are unaffected.
+  `cluster.status` shows each pod's `account`.
 * `get/read/send/wait/keys/kill/rm/keep/label/interrupt/put`: `pod/tN` is routed to
-  that pod. A bare name is looked up in the WAL, then on every pod.
+  that pod. A bare name is looked up in the WAL, then on every pod. A name (or
+  `tN`) that more than one pod answers to is refused as `ambiguous`; use `pod/tN`.
 * `terminal.attach` (framed): one private upstream per attach. Channel ids are
   rewritten both ways, and payloads (PTY bytes, RESIZE, CREDIT) are never parsed.
 * `events.subscribe`: per-pod subscriptions merged under one `seq`. Pods that
   connect later join the stream.
 * `machine.exec`, `file.*`: need `on: <pod>`. `doc.*` without `on` is stored in
-  the cluster's redb.
+  the cluster's redb; names under `__herdr_cluster/` are the cluster's own and
+  refused to `doc.set`.
 * A core dialing in (`hello.calls_you = "k3s"`) gets `k3s/pod/tN` addresses. hc
   does not re-prefix addresses that already contain a `/`.
 
@@ -67,12 +118,158 @@ Sessions on a lost pod (connection drop or 6 s without a heartbeat) are marked
 `Orphaned`. When the pod's agent returns, the next sync marks the sessions still
 alive as `Running`. `cluster.resume` reattaches if the session is still live,
 re-runs the command on the original pod (same PVC), or with `allow_relocate`
-clones `repo_remote` on another pod and runs it there.
+clones `repo_remote` on another pod and runs it there. Only `https://` and ssh
+remotes (`ssh://`, `user@host:path`) are cloned, always after `--`.
 
-Scale-down considers only the highest ordinal (`herdr-worker-N`). That pod must be
+Scale-down of the legacy set considers only the highest ordinal (`herdr-worker-N`). That pod must be
 idle with no pending placements, and cluster memory must be under 35%. The cluster
 sends `SetDrain(true)`, waits for the agent's `DrainAck` plus 3 s, re-checks that the
-pod is still idle, and only then lowers `replicas`.
+pod is still idle (by its telemetry and by its core's `terminal.list`), and only
+then lowers `replicas`.
+
+## Sessions belong to people
+
+Every session has an **owner**: the tailnet login that started it
+(`PersistedSession.owner` in the WAL). A run from `hc` inside a worker pod
+belongs to whoever owns the run tree it starts from, so an orchestrator's
+sub-agents are its user's. Operators (the unix socket, `--client-auth none`)
+start sessions that belong to nobody. An in-pod run whose tree the WAL has
+no owner for (not recorded yet, or not at all) belongs to its pod's owner; a
+row recorded before its pod's owner was known takes that owner on the next
+sync.
+
+A tailnet **user** (grant role `user`):
+
+* sees only their own sessions: `terminal.list`, `events.subscribe`,
+  `server.status` counts and `cluster.status` (a short view of their own
+  sessions, queue and quota) leave everyone else's out;
+* reaches only their own: `get/read/send/keys/wait/kill/rm/keep/label/
+  interrupt/put/attach/resume` on another owner's terminal is refused with
+  `data.kind: "forbidden"`; a bare name or `tN` means one of their own
+  sessions, never someone else's (`not_found` otherwise);
+* cannot use `machine.exec`, `file.*`, `doc.*`, `cluster.admission` or
+  `cluster.resume` with `allow_relocate` (admin only);
+* starts runs whose `started-by` (and `HERDR_STARTED_BY`) is always
+  `Display Name <login>` from WhoIs; a label or variable they send is dropped.
+  The workers' git hook adds `Co-authored-by` only when the login is an email.
+
+A tailnet **admin** (grant role `admin`) and an operator reach everything.
+
+**Quota:** a user may have `HERDR_MAX_SESSIONS_PER_USER` (default 3) sessions
+live, starting or queued at once, sub-agents included; past that `terminal.run`
+answers `data.kind: "quota"`. `cluster.resume` of a user's session that
+starts it again counts the same way. Admins have no quota.
+
+**Fair queue:** runs waiting for room are admitted round-robin across owners:
+when a slot frees, the owner admitted longest ago goes first.
+
+**Admission switch:** an admin's `cluster.admission {"open": false}` refuses
+new runs from users and their sub-agents, restarts by `cluster.resume`
+included (`data.kind: "closed"`), until
+`{"open": true}`; admins' runs go on. It is kept in the store across restarts.
+
+**Audit:** every client call writes one JSON line to stdout:
+`{"ts": <ms>, "login", "role", "method", "target", "outcome"}`. `target` is
+the terminal, pod or document named; `outcome` is `ok` or the error's kind.
+Arguments and payloads (argv, text, keys, files) are never logged. In-pod
+calls log `role: "pod"` and the tree's owner.
+
+## One owner per pod
+
+Each person has their **own worker StatefulSet** `herdr-worker-<slug>`
+(created by an admin; herdr-deploy's `scripts/add-teammate.sh`), labelled
+`app: herdr-worker` and `herdr.dev/owner-slug: <slug>`, annotated
+`herdr.dev/owner: <login>` (the tailnet login), at 0 or 1 replicas. The
+cluster watches every StatefulSet labelled `app=herdr-worker` in its namespace
+and knows each pod's owner from the set it belongs to (`<set>-<ordinal>`).
+Worker pods are followed by the same label (or by being a pod of the legacy
+set).
+
+* **Placement:** a run of owner X (a person, or a sub-agent of X's tree) goes
+  only to X's pods; a pin (`on`, `herdr-cluster/on`) to any other pod is
+  `forbidden`. A tailnet admin may also pin to the legacy pool and pods
+  nobody owns, never to another person's pod; only operators (the unix
+  socket) pin anywhere. A user with no StatefulSet is refused: `forbidden`,
+  "not onboarded".
+* **Until the sets are listed** (after a restart, or for good if the cluster
+  cannot reach Kubernetes) no run is placed: `terminal.run` and restarts
+  answer `data.kind: "unavailable"`. Every owner's pod would otherwise look
+  like nobody's.
+* **On demand:** if X's set is at 0 replicas, the run waits in the admission
+  queue and the autoscaler scales the set to 1; the run goes once the pod's
+  agent connects and cluster-swap has annotated it with a healthy account
+  (an owner's pod without `cluster-swap.dev/account-healthy` takes no runs;
+  other pods count as healthy until it says `"false"`). If the pod cannot start
+  (Pending, no room), the run fails after the admission timeout
+  (`HERDR_ADMISSION_TIMEOUT`) with "cluster at capacity". Raise the timeout to
+  cover a pod's start.
+* **Idle:** an owner's pod with no live sessions (and no run waiting for it)
+  for `HERDR_OWNER_IDLE_SECS` (default 900) is drained with the usual
+  handshake and its set scaled to 0; a run that queues for it during the
+  drain undrains it instead. One replica per owner.
+* **The legacy set** (`HERDR_WORKER_STATEFULSET`, default `herdr-worker`) is
+  the admin's own pool: operators' runs (the unix socket, `--client-auth
+  none`) and admins without a set of their own go there (and to pods of no
+  known set), and it keeps the min/max autoscaling above, never scaled to 0
+  by the idle rule. Giving it the owner label and annotation makes it that
+  admin's owner set without renaming it (its PVCs stay); their queued runs
+  then drive its min/max autoscaling.
+* A user's `terminal.list`, `events.subscribe` and `machine.list` ask only
+  their own pods. A terminal the WAL has not recorded yet belongs to its pod's
+  owner.
+
+RBAC: `get/list/watch` on `statefulsets` and `get/patch` on
+`statefulsets/scale` in the namespace (no create or delete).
+
+## `hc` inside a worker pod
+
+A session on a pod that runs `hc` (an orchestrator starting sub-agents, say)
+reaches its own **run tree** across the cluster: its terminal and the
+terminals it, or they, started through the cluster, on any pod.
+
+```
+hc (in a terminal) ─► hc shim ─► herdr-agent /run/herdr/hc.sock
+   ─► ClientRpc stream on the agent's authenticated link ─► cluster frontend
+```
+
+* **The shim** (`deploy/hc-shim.sh`, installed as `hc`) sets `HC_SOCKET` to the
+  agent's socket only inside a terminal (`HC_TERMINAL_ID` is set). The
+  entrypoint's `hc server start` and the agent's own `hc connect` still reach
+  the local core. `HC_LOCAL=1` forces the local core for one call.
+* **Placement:** `hc run` without `--on` stays on the caller's pod (same
+  volume, same uncommitted work) while that pod passes the scheduler's
+  filters, and is scheduled like any other run when it doesn't, within the
+  tree owner's own pods.
+* **Bare references:** `t3` or a name means this pod's terminal when it has
+  one; otherwise the usual cluster-wide lookup. Answers use `pod/tN`.
+* **Run tree:** every `terminal.run` from a pod records its caller as the new
+  terminal's parent in the WAL (so it survives a cluster restart). A session
+  may then `get/read/send/wait/keys/kill/rm/attach/put/resume` only terminals
+  in its tree, and its `terminal.list` and `events.subscribe` show only its
+  tree. It may run new terminals on its owner's pods (they become its children) and use
+  `machine.exec`/`file.*`/`doc.*` on its own pod (`on` defaults to it). The
+  cluster's documents, other pods' machines, `cluster.status` and anything
+  else are refused with `data.kind: "forbidden"`. When a terminal in the
+  middle of a tree is removed, its children move up to its parent; a resumed
+  session takes its predecessor's place. A terminal started on the pod's core
+  directly (`HC_LOCAL=1`) is not in anyone's tree. The trust unit is the pod:
+  a session can already drive any terminal on its own pod through the local
+  core, so this boundary is about other pods.
+* **Caller and started-by:** the caller is always the terminal the agent found
+  for the client, whatever the client sends. `started-by` (and
+  `HERDR_STARTED_BY`) is inherited from the caller as the cluster recorded it
+  at run time; a label or variable the pod sends is dropped. A tailnet
+  person's runs always carry their own identity; an operator's label must be
+  one line, `Name <email>`.
+* **Parent links:** hc names its caller `ppid:N` on a foreign socket, and a core
+  only honours that from inside the caller's process tree. The agent maps the
+  client's pid (from the socket) up its parents to the terminal that runs it
+  and passes that terminal id instead. A run that spills to another pod starts
+  without a parent, so it does not end with the caller's program.
+
+The agent serves the socket at `HERDR_HC_SOCKET` (default
+`/run/herdr/hc.sock`, mode 0600; empty turns it off). While the cluster link is
+down, a client waits up to 5 s and is then refused.
 
 ## Build and test
 
@@ -80,7 +277,7 @@ Linux is the target. On this Windows machine there is no MSVC linker, so build i
 
 ```sh
 cargo build --workspace
-cargo test --workspace          # 43 unit + 5 end-to-end tests (mock herdr-cores, real agents)
+cargo test --workspace          # 45 unit + 10 end-to-end tests (mock herdr-cores, real agents)
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -90,13 +287,136 @@ it reports mock telemetry. `HERDR_CORE_SOCK` selects the core: a socket path,
 
 ## Deploy
 
-`deploy/k3s-manifests.yaml` contains: Namespace, a Secret (token and stable core
-id), RBAC for `statefulsets/scale`, the control-plane Deployment with a redb PVC, an
-agent Service, a Tailscale-only client Service, and a worker StatefulSet with a
-`/workspace` PVC per pod. Images come from `deploy/Dockerfile.worker` (static musl
-`herdr-agent`, hc, git, Node, Claude Code, Codex) and `deploy/Dockerfile.cluster`.
+Images, manifests and RBAC live in
+[herdr-deploy](https://github.com/tyevco/herdr-deploy): its `Dockerfile` builds
+the control image (with `herdr-cluster`) and the worker image (with
+`herdr-agent`), and `k8s/stack.yaml` holds the namespace, ServiceAccounts,
+RBAC, the control-plane Deployment, Services and the worker StatefulSet.
 
-**Security:** agents must present `HERDR_CLUSTER_TOKEN`. The client listener has no
-auth of its own: expose it only on the tailnet (as the manifest does), never through
-a public LoadBalancer.
+Two worker files stay here because they follow this repo's behaviour, and
+herdr-deploy's `Dockerfile` copies them from it:
+
+* `deploy/hc-shim.sh`: installed as `hc`; sends `hc` inside terminals to the
+  agent's cluster socket.
+* `deploy/worker-entrypoint.sh`: starts the pod's herdr-core, then runs
+  `herdr-agent`.
+
+What a deployment must provide for herdr-cluster:
+
+* the cluster: `--auth k8s` (the default), a ServiceAccount allowed to
+  `create` `authentication.k8s.io/tokenreviews`, `get/list/watch` pods and
+  `statefulsets`, and `get/patch` `statefulsets/scale` in the namespace; `HERDR_CLUSTER_TOKEN`
+  only for `--auth shared`.
+* tailnet clients (`--client-auth tailscale`, the default with Kubernetes): a
+  userspace `tailscaled` sidecar whose LocalAPI socket is shared with the
+  cluster (`HERDR_TS_SOCKET`, default `/run/tailscale/tailscaled.sock`),
+  serving the tailnet port with the PROXY protocol to `HERDR_TS_LISTEN`
+  (default `127.0.0.2:9479`):
+  `tailscale serve --bg --proxy-protocol=2 --tcp=9478 tcp://127.0.0.2:9479`
+  (or `"TCP": {"9478": {"TCPForward": "127.0.0.2:9479", "ProxyProtocol": 2}}`
+  in a serve config file), and `HERDR_TS_CAPABILITY` naming the grant
+  capability. No NodePort or other TCP listener. The older names
+  `HERDR_CLIENT_PROXY_LISTEN` and `HERDR_TS_LOCALAPI_SOCK` are still read
+  (both set: they must agree).
+  `HERDR_TS_LISTEN` must be a loopback IPv4 address other than `127.0.0.1`,
+  or the cluster refuses to start: whoever reaches that listener writes the
+  PROXY header and so picks who they are, and userspace tailscaled forwards
+  tailnet connections `serve` does not take to `127.0.0.1` and `::1` on the
+  same port.
+* worker pods: ServiceAccount `herdr-worker`
+  (`automountServiceAccountToken: false`), a projected token with audience
+  `herdr-cluster` mounted at `/var/run/secrets/herdr/herdr-cluster/token`,
+  and `HERDR_CLUSTER_TOKEN_FILE` pointing at it; no `HERDR_CLUSTER_TOKEN`.
+
+## Security
+
+**Agent identity** (`--auth`, env `AUTH_MODE`):
+
+* `k8s` (the default with Kubernetes): each worker pod runs as the
+  `herdr-worker` ServiceAccount and gets a projected token with audience
+  `herdr-cluster`. The agent reads it from `HERDR_CLUSTER_TOKEN_FILE` on every
+  connection (the kubelet rotates it) and sends it in the handshake. The
+  cluster checks it with a `TokenReview` and takes the pod name from the token
+  (`authentication.kubernetes.io/pod-name`). The agent's own claim must match
+  it, and the pod must be a current pod of the worker StatefulSet (the cluster
+  watches them). Verdicts are cached for a minute by the token's SHA-256. The
+  cluster's ServiceAccount needs `create` on
+  `authentication.k8s.io/tokenreviews`. `--worker-service-account` (env
+  `WORKER_SERVICE_ACCOUNT`, default `herdr-worker`) names the workers'
+  ServiceAccount.
+* `shared` (the default with `--no-k8s`): agents present `HERDR_CLUSTER_TOKEN`
+  and name their own pod. For development and tests; never give the shared
+  token to worker pods.
+
+<a id="client-identity"></a>**Client identity** (`--client-auth`, env `HERDR_CLIENT_AUTH`):
+
+* `tailscale` (the default with Kubernetes): clients reach the cluster only
+  through the tailscaled sidecar's `tailscale serve`, which forwards each
+  connection to `HERDR_TS_LISTEN` after a PROXY protocol header (v2 or v1)
+  naming the real tailnet peer. The cluster asks the sidecar's LocalAPI
+  (`GET /localapi/v0/whois?addr=<ip:port>` on `HERDR_TS_SOCKET`) who that is,
+  and takes the role from the tailnet grant capability named by
+  `HERDR_TS_CAPABILITY` (e.g. `example.com/cap/herdr`), valued
+  `[{"role": "user"}]` or `[{"role": "admin"}]` (the highest one counts):
+
+  ```json
+  "grants": [{"src": ["alice@example.com"], "dst": ["tag:herdr"],
+              "app": {"example.com/cap/herdr": [{"role": "user"}]}}]
+  ```
+
+  No PROXY header, or a `LOCAL`/`UNKNOWN` one: the connection is closed
+  without an answer. WhoIs failing or not knowing the peer, a tagged node (no
+  person), no capability, or no known role: the client's first request gets
+  `data.kind: "unauthenticated"` with the reason, then the connection closes.
+  It never falls back to letting a client in.
+
+  `scripts/tailnet-e2e/run.sh` checks this end to end against real tailscaled
+  (v1.106) and a throwaway Headscale (0.29.8; grants need 0.29) in podman: a
+  user and an admin get in with their role, a person without the grant and a
+  tagged node holding it are refused, a PROXY header a client sends itself
+  stays payload, nothing answers on `127.0.0.1`, and stopping tailscaled
+  refuses. On Headscale, a user without an email logs in as the bare user
+  name (`bob`, not `bob@...`), and a tagged pre-auth key must not be combined
+  with `--advertise-tags` (Headscale refuses the login).
+* `none` (the default with `--no-k8s`): every client is an operator. Refused
+  at startup with Kubernetes unless `HERDR_INSECURE_CLIENTS=1`. The plain TCP
+  listener (`--client-listen`, env `HERDR_CLIENT_LISTEN`) exists only in this
+  mode, for development and tests.
+
+The in-pod unix socket (`HERDR_CLIENT_SOCK`, reached with `kubectl exec`) is
+always an operator: whoever can exec into the control pod already controls it.
+
+A newer verified connection for a pod replaces the old one: only that pod
+holds a token for its name, so it is the pod's agent reconnecting before its
+old link timed out. The scheduler trusts telemetry only from verified pods.
+
+**Version and features** reported to clients come from the workers' cores:
+the oldest version among them (or `--core-version`, env `HERDR_CORE_VERSION`),
+and only the features every one of them announces.
+
+**Limits** (so one client or pod cannot exhaust the control plane):
+
+| what | limit |
+|---|---|
+| client JSON-RPC line, or channel-0 frame | 12 MiB (hc sends at most 8 MB raw as base64); other channels are untouched |
+| client connections (TCP and unix together) | 256 |
+| agent connections | 256 |
+| `hc` clients per pod through its agent | 32 |
+| requests in progress per connection | 64 (more get `data.kind: "busy"`) |
+| chunked puts open per connection | 8 |
+| yamux per agent link | 256 streams, 64 MiB receive window |
+| calls to a worker | 60 s; waits (`terminal.wait`, `machine.exec`, `wait: true`) their own `timeout` + 30 s, else 1 h (exec 630 s) |
+| WAL rows per pod | `--wal-sessions-per-pod` (env `HERDR_WAL_SESSIONS_PER_POD`, 512); a new one displaces the pod's oldest finished row |
+| WAL retention | exited rows 24 h, orphaned rows 7 days (children move up to the removed row's parent) |
+| cluster documents | 1024, 64 MiB together |
+| sessions per tailnet user | `HERDR_MAX_SESSIONS_PER_USER` (3), live + starting + queued |
+
+A pod's session sync is written in one redb transaction, off the async
+runtime. Before scaling a pod away, the cluster also asks the pod's core for
+live terminals (`terminal.list`), so an agent that reports itself idle cannot
+get a busy pod removed.
+
+The agent link is plain TCP inside the cluster network; TLS on it is not done
+yet. Clients come in only through the tailnet (above); `HERDR_TS_LISTEN` binds
+a loopback address tailscaled never forwards to, where only the sidecar reaches it.
 # herdr-cluster

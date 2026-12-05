@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/herdr-proto",
+    "crates/herdr-agent",
+    "crates/herdr-cluster",
+    "crates/herdr-bridge",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.80"
+
+[workspace.dependencies]
+herdr-proto = { path = "crates/herdr-proto" }
+herdr-agent = { path = "crates/herdr-agent" }
+herdr-bridge = { path = "crates/herdr-bridge" }
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec", "compat"] }
+futures = "0.3"
+yamux = "0.13"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rmp-serde = "1"
+kube = { version = "5", default-features = false, features = ["client", "runtime", "rustls-tls"] }
+k8s-openapi = { version = "0.29", default-features = false }
+redb = "2"
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+anyhow = "1"
+notify = "8"
+rand = "0.9"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true

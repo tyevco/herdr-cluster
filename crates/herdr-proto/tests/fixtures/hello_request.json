@@ -1,0 +1,1 @@
+{"id":1,"jsonrpc":"2.0","method":"hello","params":{"calls_you":"tr","core":{"id":"f6afd3f2652e9feecc867ac7f86adb5d","name":"msi"},"features":["framed","attach","events","status","shell","resize_notifications","automatic_input","restart_environment","put_chunks"],"framed":true,"generation":1}}

@@ -1,0 +1,44 @@
+[package]
+name = "herdr-cluster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Control plane that presents many herdr-core worker pods as one herdr-core"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "herdr-cluster"
+path = "src/main.rs"
+
+[features]
+default = ["k8s"]
+k8s = ["dep:kube", "dep:k8s-openapi"]
+
+[dependencies]
+herdr-proto = { workspace = true }
+herdr-bridge = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+yamux = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rmp-serde = { workspace = true }
+redb = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+kube = { workspace = true, optional = true }
+k8s-openapi = { workspace = true, optional = true, features = ["v1_33"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+# SHA-256 for the token-review cache key; already linked in through rustls.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+
+[dev-dependencies]
+herdr-agent = { workspace = true }
+tempfile = { workspace = true }

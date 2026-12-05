@@ -1,0 +1,972 @@
+//! Tailnet users own their sessions: A cannot see or touch B's, started-by is
+//! who they are, quotas and the admission switch hold; admins see everything.
+#![cfg(unix)]
+
+mod common;
+
+use common::*;
+use herdr_cluster::identity::ClientAuthMode;
+use herdr_cluster::registry::WorkerSet;
+use herdr_cluster::ClusterConfig;
+use serde_json::{json, Value};
+
+const CAP: &str = "example.com/cap/herdr";
+const ALICE: &str = "100.64.0.1:40001";
+const BOB: &str = "100.64.0.2:40002";
+const CAROL: &str = "100.64.0.3:40003";
+const DAVE: &str = "100.64.0.4:40004";
+const A_POD: &str = "herdr-worker-alice-0";
+const B_POD: &str = "herdr-worker-bob-0";
+/// The legacy pool (the admin's).
+const L_POD: &str = "herdr-worker-0";
+
+fn owner_set(slug: &str, login: &str, replicas: i32) -> WorkerSet {
+    WorkerSet {
+        name: format!("herdr-worker-{slug}"),
+        owner: Some(login.into()),
+        slug: Some(slug.into()),
+        replicas: Some(replicas),
+    }
+}
+
+struct Worker {
+    core: MockCore,
+    _task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    _ws: tempfile::TempDir,
+}
+
+async fn worker(cluster: &herdr_cluster::Running, pod: &str) -> Worker {
+    let core = MockCore::start().await;
+    let ws = tempfile::tempdir().unwrap();
+    let cfg = agent_config(&cluster.agent_addr.to_string(), pod, &core, ws.path(), 0.1);
+    let task = tokio::spawn(herdr_agent::run(cfg));
+    Worker {
+        core,
+        _task: task,
+        _ws: ws,
+    }
+}
+
+async fn until_ready(cluster: &herdr_cluster::Running, pod: &str) {
+    let shared = cluster.shared.clone();
+    let pod = pod.to_string();
+    eventually(10, "worker ready", || {
+        let shared = shared.clone();
+        let pod = pod.clone();
+        async move {
+            shared
+                .registry
+                .with_pod(&pod, |e| e.health.is_some())
+                .unwrap_or(false)
+                .then_some(())
+        }
+    })
+    .await;
+}
+
+async fn setup(dir: &tempfile::TempDir, max: usize) -> (herdr_cluster::Running, StubLocalApi) {
+    setup_with(dir, max, |_| {}, None).await
+}
+
+async fn setup_with(
+    dir: &tempfile::TempDir,
+    max: usize,
+    tweak: impl FnOnce(&mut ClusterConfig),
+    scaler: Option<std::sync::Arc<dyn herdr_cluster::k8s::Scaler>>,
+) -> (herdr_cluster::Running, StubLocalApi) {
+    let ts = StubLocalApi::start(dir.path()).await;
+    ts.person("100.64.0.4", "dave@example.com", CAP, Some("user"));
+    ts.person("100.64.0.1", "alice@example.com", CAP, Some("user"));
+    ts.person("100.64.0.2", "bob@example.com", CAP, Some("user"));
+    ts.person("100.64.0.3", "carol@example.com", CAP, Some("admin"));
+    let mut cfg = ClusterConfig::for_tests(dir.path().join("state.redb"));
+    cfg.client_auth = ClientAuthMode::Tailscale;
+    cfg.ts_listen = Some("127.0.0.1:0".into());
+    cfg.ts_socket = ts.path.clone();
+    cfg.ts_capability = CAP.into();
+    cfg.max_sessions_per_user = max;
+    cfg.sched.max_sessions = 50;
+    cfg.admission_timeout = std::time::Duration::from_secs(2);
+    tweak(&mut cfg);
+    let c = herdr_cluster::start(cfg, scaler).await.unwrap();
+    // What the StatefulSet watch would find: Alice's and Bob's own sets.
+    c.shared.registry.set_worker_sets(vec![
+        owner_set("alice", "alice@example.com", 1),
+        owner_set("bob", "bob@example.com", 1),
+    ]);
+    // cluster-swap has leased each of them an account of their own.
+    for p in [A_POD, B_POD] {
+        leased(&c, p);
+    }
+    (c, ts)
+}
+
+fn leased(c: &herdr_cluster::Running, pod: &str) {
+    c.shared.registry.set_account(
+        pod,
+        Some(herdr_cluster::registry::AccountState {
+            healthy: true,
+            account: Some(format!("{pod}-seat")),
+        }),
+    );
+}
+
+async fn person(c: &herdr_cluster::Running, src: &str) -> Client {
+    let (cl, h) = Client::connect_tailnet(c.ts_addr.unwrap(), src.parse().unwrap()).await;
+    assert!(h.get("result").is_some(), "{h}");
+    cl
+}
+
+fn ok(v: &Value) -> &Value {
+    assert!(v.get("error").is_none(), "unexpected error: {v}");
+    &v["result"]
+}
+
+fn kind(v: &Value) -> &str {
+    v["error"]["data"]["kind"].as_str().unwrap_or("")
+}
+
+fn addresses(ls: &Value) -> Vec<String> {
+    ok(ls)["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["address"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn users_reach_only_their_own_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup(&dir, 3).await;
+    let w = worker(&c, A_POD).await;
+    let wb = worker(&c, B_POD).await;
+    let wl = worker(&c, L_POD).await;
+    for p in [A_POD, B_POD, L_POD] {
+        until_ready(&c, p).await;
+    }
+    let mut alice = person(&c, ALICE).await;
+    let mut bob = person(&c, BOB).await;
+    let mut carol = person(&c, CAROL).await;
+
+    // Alice tries to be someone else: started-by is who she is anyway.
+    let r = alice
+        .call(
+            "terminal.run",
+            json!({"argv": ["claude"], "name": "a-task",
+                   "labels": {"started-by": "Mallory <m@example.com>"},
+                   "env": {"HERDR_STARTED_BY": "Mallory <m@example.com>"}}),
+        )
+        .await;
+    let a = ok(&r)["address"].as_str().unwrap().to_string();
+    // On her own pod.
+    assert_eq!(a, format!("{A_POD}/t1"));
+    let t = w.core.terminals.lock().unwrap()[0].clone();
+    let me = "User alice@example.com <alice@example.com>";
+    assert_eq!(t["labels"]["started-by"], me, "{t}");
+    assert_eq!(t["env"]["HERDR_STARTED_BY"], me, "{t}");
+    assert_eq!(
+        c.shared.store.get(&a).unwrap().unwrap().owner.as_deref(),
+        Some("alice@example.com")
+    );
+
+    let r = bob
+        .call("terminal.run", json!({"argv": ["bash"], "name": "b-task"}))
+        .await;
+    let b = ok(&r)["address"].as_str().unwrap().to_string();
+    assert_eq!(b, format!("{B_POD}/t1"));
+    assert_eq!(wb.core.terminals.lock().unwrap().len(), 1);
+    // Nobody runs on someone else's pod, nor on the admin's.
+    for on in [B_POD, L_POD] {
+        let r = alice
+            .call("terminal.run", json!({"argv": ["bash"], "on": on}))
+            .await;
+        assert_eq!(kind(&r), "forbidden", "{on}: {r}");
+        let r = alice
+            .call(
+                "terminal.run",
+                json!({"argv": ["bash"], "labels": {"herdr-cluster/on": on}}),
+            )
+            .await;
+        assert_eq!(kind(&r), "forbidden", "{on}: {r}");
+    }
+    // An admin without a set of their own runs in the legacy pool.
+    let r = carol.call("terminal.run", json!({"argv": ["bash"]})).await;
+    assert_eq!(ok(&r)["address"], format!("{L_POD}/t1"));
+    assert_eq!(wl.core.terminals.lock().unwrap().len(), 1);
+    // Someone with a grant but no StatefulSet yet is not onboarded.
+    let mut dave = person(&c, DAVE).await;
+    let r = dave.call("terminal.run", json!({"argv": ["bash"]})).await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not onboarded"),
+        "{r}"
+    );
+    // Users see only their own workers.
+    let m = alice.call("machine.list", json!({})).await;
+    let names: Vec<&str> = ok(&m)["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, [A_POD]);
+
+    // Each sees only their own.
+    assert_eq!(
+        addresses(&alice.call("terminal.list", json!({})).await),
+        std::slice::from_ref(&a)
+    );
+    assert_eq!(
+        addresses(&bob.call("terminal.list", json!({})).await),
+        std::slice::from_ref(&b)
+    );
+    // An admin sees all.
+    let all = addresses(&carol.call("terminal.list", json!({})).await);
+    assert!(all.contains(&a) && all.contains(&b), "{all:?}");
+
+    // Bob cannot reach Alice's session, by address or name.
+    for m in [
+        "terminal.get",
+        "terminal.read",
+        "terminal.send",
+        "terminal.keys",
+        "terminal.kill",
+        "terminal.rm",
+        "terminal.wait",
+        "terminal.label",
+    ] {
+        let r = bob.call(m, json!({"terminal": a, "text": "x"})).await;
+        assert_eq!(kind(&r), "forbidden", "{m}: {r}");
+    }
+    let r = bob
+        .call("terminal.read", json!({"terminal": "a-task"}))
+        .await;
+    assert_eq!(kind(&r), "not_found", "{r}");
+    let r = bob.call("cluster.resume", json!({"terminal": a})).await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    // Nor wait on someone's children by naming a caller.
+    let r = bob.call("terminal.wait", json!({"caller": a})).await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    // Nor subscribe to them.
+    let r = bob.call("events.subscribe", json!({"terminal": a})).await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    let r = bob.call("events.subscribe", json!({})).await;
+    let seen: Vec<&str> = ok(&r)["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(seen, [b.as_str()]);
+    // Nor attach.
+    let mut bob_f = Client::connect_tailnet_framed(c.ts_addr.unwrap(), BOB.parse().unwrap()).await;
+    let r = bob_f.call("terminal.attach", json!({"terminal": a})).await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    let r = bob_f.call("terminal.attach", json!({"terminal": b})).await;
+    assert!(r.get("result").is_some(), "{r}");
+
+    // Alice reaches hers, by name too; the session is still live.
+    let r = alice
+        .call("terminal.read", json!({"terminal": "a-task"}))
+        .await;
+    assert!(ok(&r)["text"].as_str().unwrap().starts_with("screen of"));
+    assert_eq!(w.core.terminals.lock().unwrap()[0]["state"], "live");
+
+    // What only admins do.
+    for (m, p) in [
+        ("machine.exec", json!({"on": A_POD, "line": "id"})),
+        ("file.read", json!({"on": A_POD, "path": "/etc/passwd"})),
+        ("doc.get", json!({"name": "x"})),
+        ("doc.set", json!({"name": "x", "value": 1})),
+        ("cluster.admission", json!({"open": false})),
+        ("server.stop", json!({})),
+    ] {
+        let r = alice.call(m, p).await;
+        assert_eq!(kind(&r), "forbidden", "{m}: {r}");
+    }
+    let r = carol
+        .call("machine.exec", json!({"on": A_POD, "line": "id"}))
+        .await;
+    ok(&r);
+    let r = carol.call("terminal.read", json!({"terminal": a})).await;
+    ok(&r);
+    // cluster.status: the user's own view; an admin's full one.
+    let s = alice.call("cluster.status", json!({})).await;
+    assert!(ok(&s).get("pods").is_none(), "{s}");
+    assert_eq!(ok(&s)["sessions"]["running"], 1);
+    let s = carol.call("cluster.status", json!({})).await;
+    assert!(ok(&s)["pods"].is_array(), "{s}");
+
+    // The audit trail: who, what, the outcome; never argv.
+    let lines = c.shared.audit.lines();
+    assert!(lines.iter().any(|l| l["login"] == "bob@example.com"
+        && l["method"] == "terminal.read"
+        && l["target"] == a.as_str()
+        && l["outcome"] == "forbidden"
+        && l["role"] == "user"));
+    assert!(lines.iter().any(|l| l["login"] == "carol@example.com"
+        && l["role"] == "admin"
+        && l["outcome"] == "ok"));
+    let text = serde_json::to_string(&lines).unwrap();
+    assert!(
+        !text.contains("Mallory") && !text.contains("claude"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quotas_and_the_admission_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup(&dir, 2).await;
+    let w = [
+        worker(&c, A_POD).await,
+        worker(&c, B_POD).await,
+        worker(&c, L_POD).await,
+    ];
+    for p in [A_POD, B_POD, L_POD] {
+        until_ready(&c, p).await;
+    }
+    let mut alice = person(&c, ALICE).await;
+    let mut bob = person(&c, BOB).await;
+    let mut carol = person(&c, CAROL).await;
+
+    let first = ok(&alice
+        .call("terminal.run", json!({"argv": ["claude"]}))
+        .await)["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(&alice
+        .call("terminal.run", json!({"argv": ["claude"]}))
+        .await);
+    let r = alice
+        .call("terminal.run", json!({"argv": ["claude"]}))
+        .await;
+    assert_eq!(kind(&r), "quota", "{r}");
+    // Others are not held by Alice's quota; admins have none.
+    ok(&bob.call("terminal.run", json!({"argv": ["bash"]})).await);
+    for _ in 0..3 {
+        ok(&carol.call("terminal.run", json!({"argv": ["bash"]})).await);
+    }
+    // One of hers ends: room again.
+    ok(&alice
+        .call("terminal.kill", json!({"terminal": first}))
+        .await);
+    eventually(10, "the kill to reach the WAL", || {
+        let s = c.shared.clone();
+        let first = first.clone();
+        async move {
+            (s.store.get(&first).unwrap().unwrap().state
+                != herdr_cluster::store::SessionState::Running)
+                .then_some(())
+        }
+    })
+    .await;
+    ok(&alice
+        .call("terminal.run", json!({"argv": ["claude"]}))
+        .await);
+
+    // The kill switch: users refused, admins not.
+    let r = bob.call("cluster.admission", json!({"open": false})).await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    let r = carol
+        .call("cluster.admission", json!({"open": false}))
+        .await;
+    assert_eq!(ok(&r)["open"], false);
+    let r = bob.call("terminal.run", json!({"argv": ["bash"]})).await;
+    assert_eq!(kind(&r), "closed", "{r}");
+    ok(&carol.call("terminal.run", json!({"argv": ["bash"]})).await);
+    // Kept in the store (the_admission_switch_survives_a_restart).
+    assert_eq!(
+        c.shared
+            .store
+            .doc_get(herdr_cluster::ADMISSION_DOC)
+            .unwrap()
+            .0["open"],
+        false
+    );
+    ok(&carol.call("cluster.admission", json!({"open": true})).await);
+    ok(&bob.call("terminal.run", json!({"argv": ["bash"]})).await);
+    let _ = w;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_runs_take_turns_across_owners() {
+    use herdr_cluster::scheduler::RunRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = ClusterConfig::for_tests(dir.path().join("state.redb"));
+    cfg.sched.max_sessions = 1;
+    cfg.admission_timeout = std::time::Duration::from_secs(20);
+    let c = herdr_cluster::start(cfg, None).await.unwrap();
+    let _w = worker(&c, "w0").await;
+    until_ready(&c, "w0").await;
+    // Fill the pod, then queue three of A's runs before one of B's.
+    let hold = c.shared.registry.reserve_on("w0").unwrap();
+    let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut tasks = Vec::new();
+    for (i, who) in ["a", "a", "a", "b"].into_iter().enumerate() {
+        let s = c.shared.clone();
+        let order = order.clone();
+        tasks.push(tokio::spawn(async move {
+            let req = RunRequest {
+                owner: Some(who.into()),
+                ..Default::default()
+            };
+            let r = s.admission.admit(&req).await.unwrap();
+            order.lock().unwrap().push(who);
+            // Hold the slot briefly, then free it for the next.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            drop(r);
+            i
+        }));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(c.shared.admission.queued(), 4);
+    drop(hold);
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let order = order.lock().unwrap().clone();
+    // A's first run, then B's (served longest ago), then A's others.
+    assert_eq!(order, ["a", "b", "a", "a"]);
+}
+
+/// One request the way hc sends it from inside a terminal.
+async fn hc(sock: &std::path::Path, method: &str, params: Value) -> Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut s = eventually(10, "hc socket", || async {
+        tokio::net::UnixStream::connect(sock).await.ok()
+    })
+    .await;
+    let req = json!({"id": 1, "jsonrpc": "2.0", "method": method, "params": params});
+    s.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).await.unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sub_agents_belong_to_whoever_started_the_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup(&dir, 3).await;
+    let core = MockCore::start().await;
+    let ws = tempfile::tempdir().unwrap();
+    let sock = ws.path().join("run/hc.sock");
+    let mut acfg = agent_config(&c.agent_addr.to_string(), A_POD, &core, ws.path(), 0.1);
+    acfg.hc_socket = Some(sock.clone());
+    let _agent = tokio::spawn(herdr_agent::run(acfg));
+    until_ready(&c, A_POD).await;
+    let _b = worker(&c, B_POD).await;
+    until_ready(&c, B_POD).await;
+
+    let mut alice = person(&c, ALICE).await;
+    let mut bob = person(&c, BOB).await;
+    let r = alice
+        .call("terminal.run", json!({"argv": ["claude"], "name": "orch"}))
+        .await;
+    assert_eq!(ok(&r)["address"], format!("{A_POD}/t1"));
+    // That terminal runs this test process, so the agent finds hc's caller.
+    core.terminals.lock().unwrap()[0]["pid"] = json!(std::process::id());
+
+    let r = hc(
+        &sock,
+        "terminal.run",
+        json!({"argv": ["claude"], "caller": "ppid:1", "name": "kid",
+               "labels": {"started-by": "Bob <bob@example.com>"}}),
+    )
+    .await;
+    let kid = ok(&r)["address"].as_str().unwrap().to_string();
+    assert!(kid.starts_with(A_POD), "{kid}");
+    let row = c.shared.store.get(&kid).unwrap().unwrap();
+    assert_eq!(row.owner.as_deref(), Some("alice@example.com"));
+    assert_eq!(
+        row.started_by.as_deref(),
+        Some("User alice@example.com <alice@example.com>")
+    );
+    // So Alice reaches it, and Bob does not.
+    assert!(addresses(&alice.call("terminal.list", json!({})).await).contains(&kid));
+    let r = bob.call("terminal.read", json!({"terminal": kid})).await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    // A sub-agent stays in its owner's pool: not on Bob's pod.
+    let r = hc(
+        &sock,
+        "terminal.run",
+        json!({"argv": ["bash"], "caller": "ppid:1", "on": B_POD}),
+    )
+    .await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    // It counts toward her quota (3): orch + kid + one more.
+    ok(&alice.call("terminal.run", json!({"argv": ["bash"]})).await);
+    let r = hc(
+        &sock,
+        "terminal.run",
+        json!({"argv": ["claude"], "caller": "ppid:1"}),
+    )
+    .await;
+    assert_eq!(kind(&r), "quota", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owners_pod_starts_on_demand_and_stops_when_idle() {
+    use herdr_cluster::k8s::{self, MemScaler, ScaleConfig, Scaler};
+    use std::sync::Arc;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let scaler = Arc::new(MemScaler::new(1));
+    scaler.put("herdr-worker-alice", 0);
+    scaler.put("herdr-worker-bob", 0);
+    let sc = ScaleConfig {
+        namespace: "herdr".into(),
+        statefulset: "herdr-worker".into(),
+        min_replicas: 1,
+        max_replicas: 4,
+        cooldown: Duration::from_secs(30),
+        scale_down_every: Duration::from_secs(3600),
+        scale_down_mem: 0.35,
+        drain_grace: Duration::from_millis(200),
+        owner_idle: Duration::ZERO,
+    };
+    let sc2 = sc.clone();
+    let (c, _ts) = setup_with(
+        &dir,
+        3,
+        move |cfg| {
+            cfg.scale = Some(sc2);
+            cfg.admission_timeout = Duration::from_secs(20);
+        },
+        Some(scaler.clone() as Arc<dyn Scaler>),
+    )
+    .await;
+    let _l = worker(&c, L_POD).await;
+    until_ready(&c, L_POD).await;
+    let ts_addr = c.ts_addr.unwrap();
+
+    // Alice's set is at 0: her run waits, and the set goes to 1.
+    let pending = tokio::spawn(async move {
+        let (mut alice, _) = Client::connect_tailnet(ts_addr, ALICE.parse().unwrap()).await;
+        alice
+            .call("terminal.run", json!({"argv": ["claude"]}))
+            .await
+    });
+    let s2 = scaler.clone();
+    eventually(10, "alice's set scaled to 1", || {
+        let s = s2.clone();
+        async move { (s.get("herdr-worker-alice") == 1).then_some(()) }
+    })
+    .await;
+    // Nothing else moved: not Bob's set, not the legacy pool.
+    assert_eq!(scaler.get("herdr-worker-bob"), 0);
+    assert_eq!(scaler.get("herdr-worker"), 1);
+    // "Kubernetes" starts her pod; the run lands there and nowhere else.
+    let wa = worker(&c, A_POD).await;
+    let r = pending.await.unwrap();
+    let a = ok(&r)["address"].as_str().unwrap().to_string();
+    assert_eq!(a, format!("{A_POD}/t1"));
+
+    // While her session lives, the pod stays.
+    let mut idle = std::collections::HashMap::new();
+    let down = k8s::scale_down_owners(&c.shared, scaler.as_ref(), &sc, &mut idle)
+        .await
+        .unwrap();
+    assert!(down.is_empty(), "{down:?}");
+    assert_eq!(scaler.get("herdr-worker-alice"), 1);
+    // It ends: drained, and the set goes back to 0.
+    wa.core.terminals.lock().unwrap()[0]["state"] = json!("finished");
+    eventually(10, "the pod to report idle", || {
+        let s = c.shared.clone();
+        async move {
+            // No live terminal, and the run's placement grace is over.
+            s.registry
+                .views()
+                .iter()
+                .any(|v| {
+                    v.pod == A_POD
+                        && v.pending == 0
+                        && v.health.as_ref().is_some_and(|h| h.active_sessions == 0)
+                })
+                .then_some(())
+        }
+    })
+    .await;
+    let down = k8s::scale_down_owners(&c.shared, scaler.as_ref(), &sc, &mut idle)
+        .await
+        .unwrap();
+    assert_eq!(down, ["herdr-worker-alice"]);
+    assert_eq!(scaler.get("herdr-worker-alice"), 0);
+    // The legacy pool is the legacy autoscaler's, never scaled to 0 here.
+    assert_eq!(scaler.get("herdr-worker"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_room_for_an_owners_pod_means_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup(&dir, 3).await;
+    // Bob's set exists but its pod never connects (Pending: no room).
+    let _l = worker(&c, L_POD).await;
+    until_ready(&c, L_POD).await;
+    let mut bob = person(&c, BOB).await;
+    let r = bob.call("terminal.run", json!({"argv": ["bash"]})).await;
+    assert_eq!(kind(&r), "unavailable", "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cluster at capacity"),
+        "{r}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_placed_until_the_worker_sets_are_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let ts = StubLocalApi::start(dir.path()).await;
+    ts.person("100.64.0.3", "carol@example.com", CAP, Some("admin"));
+    let mut cfg = ClusterConfig::for_tests(dir.path().join("state.redb"));
+    cfg.client_auth = ClientAuthMode::Tailscale;
+    cfg.ts_listen = Some("127.0.0.1:0".into());
+    cfg.ts_socket = ts.path.clone();
+    cfg.ts_capability = CAP.into();
+    cfg.follow_worker_sets = true;
+    let c = herdr_cluster::start(cfg, None).await.unwrap();
+    // Alice's pod connects before the StatefulSet watch has said whose it is.
+    let _a = worker(&c, A_POD).await;
+    until_ready(&c, A_POD).await;
+    let mut carol = person(&c, CAROL).await;
+    let r = carol.call("terminal.run", json!({"argv": ["bash"]})).await;
+    assert_eq!(kind(&r), "unavailable", "{r}");
+    let mut op = Client::connect(c.client_addr.unwrap()).await;
+    let r = op.call("terminal.run", json!({"argv": ["bash"]})).await;
+    assert_eq!(kind(&r), "unavailable", "{r}");
+    // Listed: Alice's pod is hers, and no admin's run goes there.
+    c.shared
+        .registry
+        .set_worker_sets(vec![owner_set("alice", "alice@example.com", 1)]);
+    let r = carol.call("terminal.run", json!({"argv": ["bash"]})).await;
+    assert_eq!(kind(&r), "unavailable", "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cluster at capacity"),
+        "{r}"
+    );
+    let _l = worker(&c, L_POD).await;
+    until_ready(&c, L_POD).await;
+    let r = carol.call("terminal.run", json!({"argv": ["bash"]})).await;
+    assert!(
+        ok(&r)["address"].as_str().unwrap().starts_with(L_POD),
+        "{r}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_in_pod_run_with_no_recorded_owner_is_the_pods_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup(&dir, 3).await;
+    let core = MockCore::start().await;
+    let ws = tempfile::tempdir().unwrap();
+    let sock = ws.path().join("run/hc.sock");
+    let mut acfg = agent_config(&c.agent_addr.to_string(), A_POD, &core, ws.path(), 0.1);
+    acfg.hc_socket = Some(sock.clone());
+    let _agent = tokio::spawn(herdr_agent::run(acfg));
+    until_ready(&c, A_POD).await;
+    let _l = worker(&c, L_POD).await;
+    until_ready(&c, L_POD).await;
+
+    let mut alice = person(&c, ALICE).await;
+    let mut carol = person(&c, CAROL).await;
+    let root = ok(&alice
+        .call("terminal.run", json!({"argv": ["claude"], "name": "orch"}))
+        .await)["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    core.terminals.lock().unwrap()[0]["pid"] = json!(std::process::id());
+    // The WAL lost the tree's owner (recorded before the pod's owner was
+    // known): the run is still Alice's, not an operator's.
+    c.shared.store.set_lineage(&root, None, None, None).unwrap();
+    assert_eq!(c.shared.store.get(&root).unwrap().unwrap().owner, None);
+    ok(&carol
+        .call("cluster.admission", json!({"open": false}))
+        .await);
+    let r = hc(
+        &sock,
+        "terminal.run",
+        json!({"argv": ["bash"], "caller": "ppid:1"}),
+    )
+    .await;
+    assert_eq!(kind(&r), "closed", "{r}");
+    ok(&carol.call("cluster.admission", json!({"open": true})).await);
+    // Not the admin's pool either.
+    let r = hc(
+        &sock,
+        "terminal.run",
+        json!({"argv": ["bash"], "caller": "ppid:1", "on": L_POD}),
+    )
+    .await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    // No row at all (the WAL was full): the same.
+    c.shared.store.remove(&root).unwrap();
+    let r = hc(
+        &sock,
+        "terminal.run",
+        json!({"argv": ["bash"], "caller": "ppid:1"}),
+    )
+    .await;
+    let kid = ok(&r)["address"].as_str().unwrap().to_string();
+    assert!(kid.starts_with(A_POD), "{kid}");
+    let row = c.shared.store.get(&kid).unwrap().unwrap();
+    assert_eq!(row.owner.as_deref(), Some("alice@example.com"));
+    assert!(!row.owner_admin);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admins_do_not_pin_runs_to_someone_elses_pod() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup(&dir, 3).await;
+    let _b = worker(&c, B_POD).await;
+    let _l = worker(&c, L_POD).await;
+    for p in [B_POD, L_POD] {
+        until_ready(&c, p).await;
+    }
+    let mut carol = person(&c, CAROL).await;
+    let r = carol
+        .call("terminal.run", json!({"argv": ["bash"], "on": B_POD}))
+        .await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    let r = carol
+        .call("terminal.run", json!({"argv": ["bash"], "on": L_POD}))
+        .await;
+    assert!(ok(&r)["address"].as_str().unwrap().starts_with(L_POD));
+    // Operators (the unix socket; here the dev listener) pin anywhere.
+    let mut op = Client::connect(c.client_addr.unwrap()).await;
+    let r = op
+        .call("terminal.run", json!({"argv": ["bash"], "on": B_POD}))
+        .await;
+    assert!(ok(&r)["address"].as_str().unwrap().starts_with(B_POD));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_is_a_new_run_for_the_switch_and_the_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup(&dir, 1).await;
+    let wb = worker(&c, B_POD).await;
+    until_ready(&c, B_POD).await;
+    let mut bob = person(&c, BOB).await;
+    let mut carol = person(&c, CAROL).await;
+    let t = ok(&bob.call("terminal.run", json!({"argv": ["bash"]})).await)["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wb.core.terminals.lock().unwrap()[0]["state"] = json!("finished");
+    eventually(10, "the exit to reach the WAL", || {
+        let s = c.shared.clone();
+        let t = t.clone();
+        async move {
+            (s.store.get(&t).unwrap().unwrap().state != herdr_cluster::store::SessionState::Running)
+                .then_some(())
+        }
+    })
+    .await;
+    ok(&carol
+        .call("cluster.admission", json!({"open": false}))
+        .await);
+    let r = bob.call("cluster.resume", json!({"terminal": t})).await;
+    assert_eq!(kind(&r), "closed", "{r}");
+    ok(&carol.call("cluster.admission", json!({"open": true})).await);
+    // At his quota (1) with another live session: no restart either.
+    ok(&bob.call("terminal.run", json!({"argv": ["bash"]})).await);
+    let r = bob.call("cluster.resume", json!({"terminal": t})).await;
+    assert_eq!(kind(&r), "quota", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_admission_switch_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (c, _ts) = setup(&dir, 3).await;
+        let mut carol = person(&c, CAROL).await;
+        ok(&carol
+            .call("cluster.admission", json!({"open": false}))
+            .await);
+    }
+    // Same state file, a new cluster (once the old one has let go of it).
+    let tsdir = tempfile::tempdir().unwrap();
+    let ts = StubLocalApi::start(tsdir.path()).await;
+    ts.person("100.64.0.2", "bob@example.com", CAP, Some("user"));
+    ts.person("100.64.0.3", "carol@example.com", CAP, Some("admin"));
+    let ts_path = ts.path.clone();
+    let c = eventually(10, "the cluster to restart", || async {
+        let mut cfg = ClusterConfig::for_tests(dir.path().join("state.redb"));
+        cfg.client_auth = ClientAuthMode::Tailscale;
+        cfg.ts_listen = Some("127.0.0.1:0".into());
+        cfg.ts_socket = ts_path.clone();
+        cfg.ts_capability = CAP.into();
+        let c = herdr_cluster::start(cfg, None).await.ok()?;
+        c.shared
+            .registry
+            .set_worker_sets(vec![owner_set("bob", "bob@example.com", 1)]);
+        Some(c)
+    })
+    .await;
+    let _b = worker(&c, B_POD).await;
+    until_ready(&c, B_POD).await;
+    let mut carol = person(&c, CAROL).await;
+    let mut bob = person(&c, BOB).await;
+    let r = carol.call("cluster.admission", json!({})).await;
+    assert_eq!(ok(&r)["open"], false, "{r}");
+    let r = bob.call("terminal.run", json!({"argv": ["bash"]})).await;
+    assert_eq!(kind(&r), "closed", "{r}");
+}
+
+fn scale_cfg() -> herdr_cluster::k8s::ScaleConfig {
+    use std::time::Duration;
+    herdr_cluster::k8s::ScaleConfig {
+        namespace: "herdr".into(),
+        statefulset: "herdr-worker".into(),
+        min_replicas: 1,
+        max_replicas: 4,
+        cooldown: Duration::from_secs(30),
+        scale_down_every: Duration::from_secs(3600),
+        scale_down_mem: 0.35,
+        drain_grace: Duration::from_millis(1500),
+        owner_idle: Duration::ZERO,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owned_legacy_set_still_scales_up_for_its_owner() {
+    use herdr_cluster::k8s::{MemScaler, Scaler};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let scaler = Arc::new(MemScaler::new(1));
+    let sc = scale_cfg();
+    let (c, _ts) = setup_with(
+        &dir,
+        3,
+        move |cfg| {
+            cfg.scale = Some(sc);
+            cfg.sched.max_sessions = 1;
+            cfg.admission_timeout = std::time::Duration::from_secs(20);
+        },
+        Some(scaler.clone() as Arc<dyn Scaler>),
+    )
+    .await;
+    // The legacy set has become Alice's own (label and annotation added).
+    c.shared.registry.set_worker_sets(vec![WorkerSet {
+        name: "herdr-worker".into(),
+        owner: Some("alice@example.com".into()),
+        slug: Some("alice".into()),
+        replicas: Some(1),
+    }]);
+    let _l = worker(&c, L_POD).await;
+    until_ready(&c, L_POD).await;
+    let mut alice = person(&c, ALICE).await;
+    let first = ok(&alice.call("terminal.run", json!({"argv": ["bash"]})).await)["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(first.starts_with(L_POD), "{first}");
+    // Her pod is full: the next run waits, and the legacy set grows for it.
+    let ts_addr = c.ts_addr.unwrap();
+    let _pending = tokio::spawn(async move {
+        let (mut alice, _) = Client::connect_tailnet(ts_addr, ALICE.parse().unwrap()).await;
+        alice.call("terminal.run", json!({"argv": ["bash"]})).await
+    });
+    let s2 = scaler.clone();
+    eventually(10, "the legacy set scaled to 2", || {
+        let s = s2.clone();
+        async move { (s.get("herdr-worker") == 2).then_some(()) }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_started_during_the_drain_keeps_the_owners_pod() {
+    use herdr_cluster::k8s::{self, MemScaler, Scaler};
+    use herdr_cluster::registry::DrainState;
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let scaler = Arc::new(MemScaler::new(1));
+    scaler.put("herdr-worker-alice", 1);
+    scaler.put("herdr-worker-bob", 0);
+    let (c, _ts) = setup_with(
+        &dir,
+        3,
+        |cfg| cfg.admission_timeout = std::time::Duration::from_secs(20),
+        None,
+    )
+    .await;
+    let _a = worker(&c, A_POD).await;
+    until_ready(&c, A_POD).await;
+    let sc = scale_cfg();
+    let (shared, sc2, s2) = (c.shared.clone(), sc.clone(), scaler.clone());
+    let down = tokio::spawn(async move {
+        let mut idle = std::collections::HashMap::new();
+        k8s::scale_down_owners(&shared, s2.as_ref() as &dyn Scaler, &sc2, &mut idle).await
+    });
+    eventually(10, "the drain to be acknowledged", || {
+        let s = c.shared.clone();
+        async move {
+            s.registry
+                .with_pod(A_POD, |p| matches!(p.drain, DrainState::Acked(_)))
+                .unwrap_or(false)
+                .then_some(())
+        }
+    })
+    .await;
+    // Alice starts a run now: it cannot go to the draining pod, so it waits.
+    let ts_addr = c.ts_addr.unwrap();
+    let pending = tokio::spawn(async move {
+        let (mut alice, _) = Client::connect_tailnet(ts_addr, ALICE.parse().unwrap()).await;
+        alice.call("terminal.run", json!({"argv": ["bash"]})).await
+    });
+    let down = down.await.unwrap().unwrap();
+    assert!(down.is_empty(), "{down:?}");
+    assert_eq!(scaler.get("herdr-worker-alice"), 1);
+    // Undrained: the waiting run lands on her pod.
+    let r = pending.await.unwrap();
+    assert!(
+        ok(&r)["address"].as_str().unwrap().starts_with(A_POD),
+        "{r}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owners_pod_waits_for_its_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup_with(
+        &dir,
+        3,
+        |cfg| cfg.admission_timeout = std::time::Duration::from_secs(20),
+        None,
+    )
+    .await;
+    // Not annotated by cluster-swap yet: no account of Alice's leased.
+    c.shared.registry.set_account(A_POD, None);
+    let _a = worker(&c, A_POD).await;
+    until_ready(&c, A_POD).await;
+    let ts_addr = c.ts_addr.unwrap();
+    let pending = tokio::spawn(async move {
+        let (mut alice, _) = Client::connect_tailnet(ts_addr, ALICE.parse().unwrap()).await;
+        alice.call("terminal.run", json!({"argv": ["bash"]})).await
+    });
+    let s = c.shared.clone();
+    eventually(10, "the run to queue", || {
+        let s = s.clone();
+        async move { (s.admission.queued() == 1).then_some(()) }
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!pending.is_finished());
+    leased(&c, A_POD);
+    let r = pending.await.unwrap();
+    assert!(
+        ok(&r)["address"].as_str().unwrap().starts_with(A_POD),
+        "{r}"
+    );
+}
