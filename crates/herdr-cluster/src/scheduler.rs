@@ -44,6 +44,10 @@ pub struct PodView {
     /// (annotation `cluster-swap.dev/account-healthy: "false"`). Pods without
     /// the annotation count as healthy.
     pub account_healthy: bool,
+    /// The worker StatefulSet the pod belongs to, when known.
+    pub set: Option<String>,
+    /// Whose pod it is (its StatefulSet's `herdr.dev/owner`).
+    pub owner: Option<String>,
 }
 
 impl PodView {
@@ -66,6 +70,31 @@ pub struct RunRequest {
     pub repo: Option<String>,
     /// Whose run it is: queued runs are admitted round-robin across owners.
     pub owner: Option<String>,
+    /// Which pods may take it.
+    pub pool: Pool,
+}
+
+/// The pods a run may go to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Pool {
+    /// Any pod.
+    #[default]
+    Any,
+    /// Pods of these StatefulSets: an owner's own.
+    Sets(Vec<String>),
+    /// Operators' runs: the legacy StatefulSet's pods (the admin's own pool,
+    /// owned or not) and pods nobody owns.
+    Admin { legacy: String },
+}
+
+impl Pool {
+    pub fn admits(&self, v: &PodView) -> bool {
+        match self {
+            Pool::Any => true,
+            Pool::Sets(sets) => v.set.as_ref().is_some_and(|s| sets.contains(s)),
+            Pool::Admin { legacy } => v.owner.is_none() || v.set.as_deref() == Some(legacy),
+        }
+    }
 }
 
 pub fn eligible(v: &PodView, cfg: &SchedConfig) -> bool {
@@ -136,7 +165,7 @@ pub fn score(v: &PodView, req: &RunRequest) -> i32 {
 pub fn select_pod(views: &[PodView], req: &RunRequest, cfg: &SchedConfig) -> Option<String> {
     views
         .iter()
-        .filter(|v| eligible(v, cfg))
+        .filter(|v| req.pool.admits(v) && eligible(v, cfg))
         .max_by(|a, b| {
             score(a, req)
                 .cmp(&score(b, req))
@@ -201,6 +230,29 @@ impl Admission {
             .iter()
             .filter(|w| w.req.owner.as_deref() == owner)
             .count()
+    }
+
+    /// Runs waiting whose pool `f` picks.
+    pub fn queued_where(&self, f: impl Fn(&RunRequest) -> bool) -> usize {
+        self.waiters
+            .lock()
+            .expect("waiters")
+            .iter()
+            .filter(|w| f(&w.req))
+            .count()
+    }
+
+    /// The pools runs are waiting for.
+    pub fn waiting_pools(&self) -> Vec<Pool> {
+        let mut v: Vec<Pool> = self
+            .waiters
+            .lock()
+            .expect("waiters")
+            .iter()
+            .map(|w| w.req.pool.clone())
+            .collect();
+        v.dedup();
+        v
     }
 
     pub fn sched(&self) -> &SchedConfig {
@@ -316,6 +368,8 @@ mod tests {
             draining: false,
             pending: 0,
             account_healthy: true,
+            set: None,
+            owner: None,
         }
     }
 
@@ -430,6 +484,7 @@ mod tests {
             &RunRequest {
                 cwd: None,
                 owner: None,
+                pool: Pool::Any,
                 repo: Some("app".into())
             }
         ));
@@ -438,6 +493,7 @@ mod tests {
             &RunRequest {
                 cwd: None,
                 owner: None,
+                pool: Pool::Any,
                 repo: Some("git@gh:o/app.git".into())
             }
         ));
@@ -446,6 +502,7 @@ mod tests {
             &RunRequest {
                 cwd: None,
                 owner: None,
+                pool: Pool::Any,
                 repo: Some("https://github.com/o/app".into())
             }
         ));

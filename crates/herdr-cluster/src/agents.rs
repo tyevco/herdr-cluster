@@ -81,10 +81,7 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
         if !shared.registry.is_member(pod) {
             return Err(refuse(
                 &mut sock,
-                format!(
-                    "{pod} is not a pod of the {} StatefulSet",
-                    shared.cfg.statefulset
-                ),
+                format!("{pod} is not a pod of a worker StatefulSet"),
             )
             .await);
         }
@@ -117,8 +114,7 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
     // worker pod when the pod watch follows them.
     anyhow::ensure!(
         shared.registry.is_member(&pod),
-        "{pod} is not a pod of the {} StatefulSet",
-        shared.cfg.statefulset
+        "{pod} is not a pod of a worker StatefulSet"
     );
 
     // A newer verified connection for the same pod replaces the old one (see
@@ -261,11 +257,14 @@ async fn on_message(shared: &Arc<Shared>, pod: &str, conn_id: u64, msg: AgentToC
         }
         AgentToCluster::SessionEvent(ev) => {
             let repos = reg.with_pod(pod, |p| p.repos.clone()).unwrap_or_default();
+            let owner = reg.owner_of_pod(pod);
             let (shared, pod) = (shared.clone(), pod.to_string());
             let res = tokio::task::spawn_blocking(move || {
                 let cap = shared.cfg.wal_sessions_per_pod;
                 shared.store.batch(|b| match ev {
-                    SessionEvent::Created(s) => record_in(b, &pod, &s, &repos, cap),
+                    SessionEvent::Created(s) => {
+                        record_in(b, &pod, &s, &repos, cap, owner.as_deref())
+                    }
                     SessionEvent::Finished { address, exit_code } => {
                         let id = format!("{pod}/{address}");
                         if let Some(mut row) = b.get(&id)? {
@@ -306,17 +305,23 @@ pub fn record(
     repos: &[RepoInfo],
 ) -> crate::store::Result<()> {
     let cap = shared.cfg.wal_sessions_per_pod;
-    shared.store.batch(|b| record_in(b, pod, s, repos, cap))
+    let owner = shared.registry.owner_of_pod(pod);
+    shared
+        .store
+        .batch(|b| record_in(b, pod, s, repos, cap, owner.as_deref()))
 }
 
 /// [`record`] inside a transaction. A pod has at most `cap` rows: a new one
 /// past that displaces the pod's oldest finished row, or is not recorded.
+/// A new row belongs to `default_owner` (the pod's owner) until the cluster
+/// records who started it.
 pub fn record_in(
     b: &mut Batch<'_, '_>,
     pod: &str,
     s: &RemoteSession,
     repos: &[RepoInfo],
     cap: usize,
+    default_owner: Option<&str>,
 ) -> crate::store::Result<()> {
     let id = format!("{pod}/{}", s.address);
     let existing = b.get(&id)?;
@@ -381,7 +386,10 @@ pub fn record_in(
         } else {
             existing.as_ref().map(|e| e.core_created_ms).unwrap_or(0)
         },
-        owner: existing.as_ref().and_then(|e| e.owner.clone()),
+        owner: match &existing {
+            Some(e) => e.owner.clone(),
+            None => default_owner.map(String::from),
+        },
         owner_admin: existing.as_ref().is_some_and(|e| e.owner_admin),
     };
     if existing.as_ref() != Some(&p) {
@@ -409,9 +417,10 @@ fn sync_sessions(
     repos: &[RepoInfo],
 ) -> crate::store::Result<()> {
     let cap = shared.cfg.wal_sessions_per_pod;
+    let owner = shared.registry.owner_of_pod(pod);
     shared.store.batch(|b| {
         for s in list {
-            record_in(b, pod, s, repos, cap)?;
+            record_in(b, pod, s, repos, cap, owner.as_deref())?;
         }
         // Running sessions the pod no longer reports were lost.
         for mut row in b.pod_rows(pod)? {

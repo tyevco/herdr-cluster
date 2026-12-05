@@ -70,8 +70,16 @@ impl PodEntry {
         }
     }
 
-    fn view(&self, now: Instant, accounts: &BTreeMap<String, AccountState>) -> PodView {
+    fn view(
+        &self,
+        now: Instant,
+        accounts: &BTreeMap<String, AccountState>,
+        fleet: &Fleet,
+    ) -> PodView {
+        let set = fleet.set_of(&self.pod);
         PodView {
+            owner: set.and_then(|s| s.owner.clone()),
+            set: set.map(|s| s.name.clone()),
             account_healthy: accounts.get(&self.pod).is_none_or(|a| a.healthy),
             pod: self.pod.clone(),
             health: self.health.clone(),
@@ -112,8 +120,40 @@ pub struct AccountState {
     pub account: Option<String>,
 }
 
+/// A worker StatefulSet (label `app=herdr-worker`): the legacy pool, or one
+/// person's own (`herdr-worker-<slug>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerSet {
+    pub name: String,
+    /// `herdr.dev/owner` (the tailnet login); `None`: nobody's.
+    pub owner: Option<String>,
+    /// `herdr.dev/owner-slug`.
+    pub slug: Option<String>,
+    /// `spec.replicas` as last seen.
+    pub replicas: Option<i32>,
+}
+
+/// The worker StatefulSets the cluster knows.
+#[derive(Debug, Default)]
+pub struct Fleet {
+    /// `--statefulset`: the admin's own pool, always known.
+    legacy: String,
+    sets: BTreeMap<String, WorkerSet>,
+}
+
+impl Fleet {
+    /// The set `pod` belongs to (`<set>-<ordinal>`).
+    pub fn set_of(&self, pod: &str) -> Option<&WorkerSet> {
+        self.sets
+            .values()
+            .find(|s| crate::k8s::ordinal(&s.name, pod).is_some())
+    }
+}
+
 pub struct Registry {
     pods: RwLock<BTreeMap<String, PodEntry>>,
+    /// Lock order: `pods`, `accounts`, then `fleet`.
+    fleet: RwLock<Fleet>,
     /// Kept apart from `pods`: a pod is annotated before its agent connects
     /// and after it reconnects. Lock order: `pods`, then `accounts`.
     accounts: RwLock<BTreeMap<String, AccountState>>,
@@ -129,6 +169,7 @@ impl Registry {
     pub fn new() -> Arc<Self> {
         Arc::new_cyclic(|me| Registry {
             pods: RwLock::new(BTreeMap::new()),
+            fleet: RwLock::new(Fleet::default()),
             accounts: RwLock::new(BTreeMap::new()),
             members: RwLock::new(None),
             next_conn: AtomicU64::new(1),
@@ -148,6 +189,84 @@ impl Registry {
 
     fn bump(&self) {
         self.changes.send_modify(|g| *g += 1);
+    }
+
+    /// Name the legacy StatefulSet (always known, owned or not).
+    pub fn set_legacy(&self, name: &str) {
+        let mut f = self.fleet.write().expect("fleet lock");
+        f.legacy = name.to_string();
+        f.sets.entry(name.to_string()).or_insert_with(|| WorkerSet {
+            name: name.to_string(),
+            ..Default::default()
+        });
+        drop(f);
+        self.bump();
+    }
+
+    /// Replace the known worker StatefulSets (the legacy one stays).
+    pub fn set_worker_sets(&self, sets: Vec<WorkerSet>) {
+        let mut f = self.fleet.write().expect("fleet lock");
+        let mut new: BTreeMap<String, WorkerSet> =
+            sets.into_iter().map(|s| (s.name.clone(), s)).collect();
+        if !f.legacy.is_empty() {
+            let legacy = f.legacy.clone();
+            new.entry(legacy.clone()).or_insert_with(|| WorkerSet {
+                name: legacy,
+                ..Default::default()
+            });
+        }
+        let changed = new != f.sets;
+        f.sets = new;
+        drop(f);
+        if changed {
+            self.bump();
+        }
+    }
+
+    pub fn worker_sets(&self) -> Vec<WorkerSet> {
+        self.fleet
+            .read()
+            .expect("fleet lock")
+            .sets
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn legacy_set(&self) -> String {
+        self.fleet.read().expect("fleet lock").legacy.clone()
+    }
+
+    /// The set `pod` belongs to.
+    pub fn set_of(&self, pod: &str) -> Option<WorkerSet> {
+        self.fleet.read().expect("fleet lock").set_of(pod).cloned()
+    }
+
+    /// Whose pod it is.
+    pub fn owner_of_pod(&self, pod: &str) -> Option<String> {
+        self.set_of(pod).and_then(|s| s.owner)
+    }
+
+    /// `login`'s own StatefulSets.
+    pub fn sets_of_owner(&self, login: &str) -> Vec<WorkerSet> {
+        self.fleet
+            .read()
+            .expect("fleet lock")
+            .sets
+            .values()
+            .filter(|s| s.owner.as_deref() == Some(login))
+            .cloned()
+            .collect()
+    }
+
+    /// Connected pods of `login`'s StatefulSets.
+    pub fn pods_of_owner(&self, login: &str) -> Vec<String> {
+        let pods = self.pods.read().expect("registry lock");
+        let fleet = self.fleet.read().expect("fleet lock");
+        pods.keys()
+            .filter(|p| fleet.set_of(p).and_then(|s| s.owner.as_deref()) == Some(login))
+            .cloned()
+            .collect()
     }
 
     /// Record a pod's account annotations; `None` forgets the pod (deleted,
@@ -303,7 +422,10 @@ impl Registry {
         let now = Instant::now();
         let pods = self.pods.read().expect("registry lock");
         let accounts = self.accounts.read().expect("accounts lock");
-        pods.values().map(|p| p.view(now, &accounts)).collect()
+        let fleet = self.fleet.read().expect("fleet lock");
+        pods.values()
+            .map(|p| p.view(now, &accounts, &fleet))
+            .collect()
     }
 
     /// Pick a pod for `req` and hold a pending slot on it.
@@ -316,7 +438,12 @@ impl Registry {
                 p.pending.retain(|e| *e > now);
             }
             let accounts = self.accounts.read().expect("accounts lock");
-            let views: Vec<PodView> = pods.values().map(|p| p.view(now, &accounts)).collect();
+            let fleet = self.fleet.read().expect("fleet lock");
+            let views: Vec<PodView> = pods
+                .values()
+                .map(|p| p.view(now, &accounts, &fleet))
+                .collect();
+            drop(fleet);
             drop(accounts);
             let pod = select_pod(&views, req, cfg)?;
             pods.get_mut(&pod)?.pending.push(slot);
@@ -338,7 +465,11 @@ impl Registry {
             let mut pods = self.pods.write().expect("registry lock");
             let p = pods.get_mut(pod)?;
             p.pending.retain(|e| *e > now);
-            let view = p.view(now, &self.accounts.read().expect("accounts lock"));
+            let view = p.view(
+                now,
+                &self.accounts.read().expect("accounts lock"),
+                &self.fleet.read().expect("fleet lock"),
+            );
             if !crate::scheduler::eligible(&view, cfg) {
                 return None;
             }
@@ -396,10 +527,11 @@ impl Registry {
         let now = Instant::now();
         let pods = self.pods.read().expect("registry lock");
         let accounts = self.accounts.read().expect("accounts lock");
+        let fleet = self.fleet.read().expect("fleet lock");
         serde_json::Value::Array(
             pods.values()
                 .map(|p| {
-                    let v = p.view(now, &accounts);
+                    let v = p.view(now, &accounts, &fleet);
                     let account = accounts.get(&p.pod);
                     serde_json::json!({
                         "pod": p.pod,
@@ -409,6 +541,8 @@ impl Registry {
                         "heartbeat_age_ms": v.heartbeat_age.map(|a| a.as_millis() as u64),
                         "drain": match p.drain { DrainState::Active => "active", DrainState::Requested(_) => "requested", DrainState::Acked(_) => "acked" },
                         "pending": v.pending,
+                        "set": v.set,
+                        "owner": v.owner,
                         "slots_used": v.sessions(),
                         "account": account.map(|a| serde_json::json!({"healthy": a.healthy, "slot": a.account})),
                         "health": p.health.as_ref().map(|h| serde_json::json!({

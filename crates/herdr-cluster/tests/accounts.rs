@@ -155,7 +155,7 @@ async fn no_scale_up_while_pods_wait_for_accounts() {
     )
     .await
     .unwrap();
-    let scaler = MemScaler(std::sync::Mutex::new(1));
+    let scaler = MemScaler::new(1);
     let cfg = ScaleConfig {
         namespace: "herdr".into(),
         statefulset: "herdr-worker".into(),
@@ -165,19 +165,20 @@ async fn no_scale_up_while_pods_wait_for_accounts() {
         scale_down_every: Duration::from_secs(3600),
         scale_down_mem: 0.35,
         drain_grace: Duration::from_millis(200),
+        owner_idle: Duration::from_secs(900),
     };
 
     c.shared.registry.set_account("herdr-worker-0", unhealthy());
     let mut last = None;
     assert!(!scale_up(&c.shared, &scaler, &cfg, &mut last).await.unwrap());
-    assert_eq!(scaler.replicas().await.unwrap(), 1);
+    assert_eq!(scaler.replicas("herdr-worker").await.unwrap(), 1);
 
     // Once the pod has an account, queued runs mean real demand again.
     c.shared
         .registry
         .set_account("herdr-worker-0", healthy("acct-1"));
     assert!(scale_up(&c.shared, &scaler, &cfg, &mut last).await.unwrap());
-    assert_eq!(scaler.replicas().await.unwrap(), 2);
+    assert_eq!(scaler.replicas("herdr-worker").await.unwrap(), 2);
 }
 
 /// A client treats a feature missing from `hello` as an older core: without
