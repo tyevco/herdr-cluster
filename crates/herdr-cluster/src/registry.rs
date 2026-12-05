@@ -1,7 +1,7 @@
 //! Live worker pool: connections, telemetry, workspace index, drain state.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -160,6 +160,9 @@ pub struct Registry {
     /// The worker StatefulSet's current pods, when the pod watch follows
     /// them; `None` admits any pod name (no Kubernetes).
     members: RwLock<Option<std::collections::BTreeSet<String>>>,
+    /// The worker StatefulSets have been listed (or nothing lists them):
+    /// until then whose pod is whose is not known, and nothing is placed.
+    fleet_loaded: AtomicBool,
     next_conn: AtomicU64,
     changes: watch::Sender<u64>,
     me: std::sync::Weak<Registry>,
@@ -172,6 +175,7 @@ impl Registry {
             fleet: RwLock::new(Fleet::default()),
             accounts: RwLock::new(BTreeMap::new()),
             members: RwLock::new(None),
+            fleet_loaded: AtomicBool::new(false),
             next_conn: AtomicU64::new(1),
             changes: watch::channel(0).0,
             me: me.clone(),
@@ -215,12 +219,25 @@ impl Registry {
                 ..Default::default()
             });
         }
-        let changed = new != f.sets;
+        let changed = new != f.sets || !self.fleet_loaded.load(Ordering::SeqCst);
         f.sets = new;
         drop(f);
+        self.fleet_loaded.store(true, Ordering::SeqCst);
         if changed {
             self.bump();
         }
+    }
+
+    /// Nothing will list the worker StatefulSets (no Kubernetes): the
+    /// legacy set is all there is.
+    pub fn mark_fleet_loaded(&self) {
+        self.fleet_loaded.store(true, Ordering::SeqCst);
+        self.bump();
+    }
+
+    /// Whether the worker StatefulSets are known (see `fleet_loaded`).
+    pub fn fleet_loaded(&self) -> bool {
+        self.fleet_loaded.load(Ordering::SeqCst)
     }
 
     pub fn worker_sets(&self) -> Vec<WorkerSet> {

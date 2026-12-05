@@ -98,7 +98,10 @@ Every session has an **owner**: the tailnet login that started it
 (`PersistedSession.owner` in the WAL). A run from `hc` inside a worker pod
 belongs to whoever owns the run tree it starts from, so an orchestrator's
 sub-agents are its user's. Operators (the unix socket, `--client-auth none`)
-start sessions that belong to nobody.
+start sessions that belong to nobody. An in-pod run whose tree the WAL has
+no owner for (not recorded yet, or not at all) belongs to its pod's owner; a
+row recorded before its pod's owner was known takes that owner on the next
+sync.
 
 A tailnet **user** (grant role `user`):
 
@@ -119,13 +122,15 @@ A tailnet **admin** (grant role `admin`) and an operator reach everything.
 
 **Quota:** a user may have `HERDR_MAX_SESSIONS_PER_USER` (default 3) sessions
 live, starting or queued at once, sub-agents included; past that `terminal.run`
-answers `data.kind: "quota"`. Admins have no quota.
+answers `data.kind: "quota"`. `cluster.resume` of a user's session that
+starts it again counts the same way. Admins have no quota.
 
 **Fair queue:** runs waiting for room are admitted round-robin across owners:
 when a slot frees, the owner admitted longest ago goes first.
 
 **Admission switch:** an admin's `cluster.admission {"open": false}` refuses
-new runs from users and their sub-agents (`data.kind: "closed"`) until
+new runs from users and their sub-agents, restarts by `cluster.resume`
+included (`data.kind: "closed"`), until
 `{"open": true}`; admins' runs go on. It is kept in the store across restarts.
 
 **Audit:** every client call writes one JSON line to stdout:
@@ -147,8 +152,14 @@ set).
 
 * **Placement:** a run of owner X (a person, or a sub-agent of X's tree) goes
   only to X's pods; a pin (`on`, `herdr-cluster/on`) to any other pod is
-  `forbidden` unless the caller is an admin. A user with no StatefulSet is
-  refused: `forbidden`, "not onboarded".
+  `forbidden`. A tailnet admin may also pin to the legacy pool and pods
+  nobody owns, never to another person's pod; only operators (the unix
+  socket) pin anywhere. A user with no StatefulSet is refused: `forbidden`,
+  "not onboarded".
+* **Until the sets are listed** (after a restart, or for good if the cluster
+  cannot reach Kubernetes) no run is placed: `terminal.run` and restarts
+  answer `data.kind: "unavailable"`. Every owner's pod would otherwise look
+  like nobody's.
 * **On demand:** if X's set is at 0 replicas, the run waits in the admission
   queue and the autoscaler scales the set to 1; the run goes once the pod's
   agent connects and its Claude account is healthy. If the pod cannot start

@@ -175,6 +175,9 @@ pub async fn start_with(
     let core_id = cfg.core_id.clone().unwrap_or_else(|| load_core_id(&store));
     let registry = registry::Registry::new();
     registry.set_legacy(&cfg.statefulset);
+    if !cfg.follow_worker_sets {
+        registry.mark_fleet_loaded();
+    }
     let auth = match cfg.auth {
         auth::AuthMode::K8s => {
             let r =
