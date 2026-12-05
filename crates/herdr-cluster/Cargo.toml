@@ -18,6 +18,7 @@ k8s = ["dep:kube", "dep:k8s-openapi"]
 
 [dependencies]
 herdr-proto = { workspace = true }
+herdr-bridge = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 futures = { workspace = true }

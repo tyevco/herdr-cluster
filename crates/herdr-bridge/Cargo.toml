@@ -1,0 +1,20 @@
+[package]
+name = "herdr-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pipe stdin/stdout to a herdr-cluster client listener, so a local hc can add the cluster as a machine"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "herdr-bridge"
+path = "src/main.rs"
+
+# Kept tiny and portable on purpose: this is what teammates install on macOS,
+# Linux and Windows. No kube, redb or TLS here; the server binary
+# (herdr-cluster) keeps those and calls this crate for its `bridge` subcommand.
+[dependencies]
+tokio = { version = "1", features = ["rt", "net", "io-std", "io-util", "macros"] }

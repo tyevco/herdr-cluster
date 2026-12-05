@@ -11,7 +11,18 @@ async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
     let args = match cli.cmd {
-        Some(Command::Bridge { addr, .. }) => return bridge(&addr).await,
+        Some(Command::Bridge { addr, .. }) => {
+            // Exit rather than return: dropping the runtime would wait for
+            // the blocking stdin read, which cannot be cancelled.
+            let code = match bridge(&addr).await {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("herdr-cluster bridge: {e:#}");
+                    1
+                }
+            };
+            std::process::exit(code);
+        }
         Some(Command::Serve(a)) => *a,
         None => cli.serve,
     };
@@ -94,17 +105,10 @@ async fn make_scaler(cfg: &ClusterConfig) -> Option<Arc<dyn herdr_cluster::k8s::
 }
 
 /// stdin/stdout <-> the cluster's client listener, so hc can dial the cluster
-/// like any machine: `hc machine add --via "herdr-cluster bridge --addr h:9478" --name k3s`.
+/// like any machine. The same code as the portable `herdr-bridge` binary that
+/// teammates install (crates/herdr-bridge).
 async fn bridge(addr: &str) -> anyhow::Result<()> {
-    let mut stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-    #[cfg(unix)]
-    if addr.starts_with('/') {
-        let mut s = tokio::net::UnixStream::connect(addr).await?;
-        let _ = tokio::io::copy_bidirectional(&mut stdio, &mut s).await;
-        return Ok(());
-    }
-    let mut s = tokio::net::TcpStream::connect(addr).await?;
-    s.set_nodelay(true)?;
-    let _ = tokio::io::copy_bidirectional(&mut stdio, &mut s).await;
-    Ok(())
+    herdr_bridge::run(addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("{addr}: {e}"))
 }

@@ -671,6 +671,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "herdr-bridge"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "herdr-cluster"
 version = "0.1.0"
 dependencies = [
@@ -680,6 +687,7 @@ dependencies = [
  "clap",
  "futures",
  "herdr-agent",
+ "herdr-bridge",
  "herdr-proto",
  "k8s-openapi",
  "kube",
