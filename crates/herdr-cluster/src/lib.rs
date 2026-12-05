@@ -110,7 +110,12 @@ fn load_core_id(store: &store::Store) -> String {
     }
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    );
     h.write_u32(std::process::id());
     let a = h.finish();
     let mut h2 = std::collections::hash_map::RandomState::new().build_hasher();
@@ -121,11 +126,15 @@ fn load_core_id(store: &store::Store) -> String {
 }
 
 /// Bind listeners and start every background task.
-pub async fn start(cfg: ClusterConfig, scaler: Option<Arc<dyn k8s::Scaler>>) -> anyhow::Result<Running> {
+pub async fn start(
+    cfg: ClusterConfig,
+    scaler: Option<Arc<dyn k8s::Scaler>>,
+) -> anyhow::Result<Running> {
     let store = store::Store::open(&cfg.db)?;
     let core_id = cfg.core_id.clone().unwrap_or_else(|| load_core_id(&store));
     let registry = registry::Registry::new();
-    let admission = scheduler::Admission::new(registry.clone(), cfg.sched.clone(), cfg.admission_timeout);
+    let admission =
+        scheduler::Admission::new(registry.clone(), cfg.sched.clone(), cfg.admission_timeout);
     let shared = Arc::new(Shared {
         registry,
         store,
@@ -195,8 +204,17 @@ pub async fn start(cfg: ClusterConfig, scaler: Option<Arc<dyn k8s::Scaler>>) -> 
     }
 
     if let (Some(scaler), Some(sc)) = (scaler, shared.cfg.scale.clone()) {
-        tasks.push(tokio::spawn(k8s::run_autoscaler(shared.clone(), scaler, sc)));
+        tasks.push(tokio::spawn(k8s::run_autoscaler(
+            shared.clone(),
+            scaler,
+            sc,
+        )));
     }
 
-    Ok(Running { shared, agent_addr, client_addr, tasks })
+    Ok(Running {
+        shared,
+        agent_addr,
+        client_addr,
+        tasks,
+    })
 }

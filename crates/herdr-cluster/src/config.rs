@@ -45,7 +45,11 @@ pub struct ServeArgs {
     pub client_listen: Option<String>,
 
     /// Unix socket for hc clients (`HC_SOCKET=<this> hc ls`).
-    #[arg(long, env = "HERDR_CLIENT_SOCK", default_value = "/run/herdr/cluster.sock")]
+    #[arg(
+        long,
+        env = "HERDR_CLIENT_SOCK",
+        default_value = "/run/herdr/cluster.sock"
+    )]
     pub client_sock: PathBuf,
 
     /// Disable the unix socket listener.
@@ -53,11 +57,20 @@ pub struct ServeArgs {
     pub no_client_sock: bool,
 
     /// Shared token agents must present.
-    #[arg(long, env = "HERDR_CLUSTER_TOKEN", hide_env_values = true, default_value = "")]
+    #[arg(
+        long,
+        env = "HERDR_CLUSTER_TOKEN",
+        hide_env_values = true,
+        default_value = ""
+    )]
     pub token: String,
 
     /// redb state file (session WAL, docs).
-    #[arg(long, env = "HERDR_CLUSTER_DB", default_value = "/var/lib/herdr-cluster/state.redb")]
+    #[arg(
+        long,
+        env = "HERDR_CLUSTER_DB",
+        default_value = "/var/lib/herdr-cluster/state.redb"
+    )]
     pub db: PathBuf,
 
     /// Name this cluster reports as its core name.
@@ -127,7 +140,11 @@ impl ClusterConfig {
         ClusterConfig {
             agent_listen: a.agent_listen,
             client_listen: a.client_listen,
-            client_sock: if a.no_client_sock { None } else { Some(a.client_sock) },
+            client_sock: if a.no_client_sock {
+                None
+            } else {
+                Some(a.client_sock)
+            },
             token: a.token,
             db: a.db,
             name: a.name,

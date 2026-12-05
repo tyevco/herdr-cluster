@@ -100,8 +100,13 @@ pub struct RemoteSession {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SessionEvent {
     Created(RemoteSession),
-    Finished { address: String, exit_code: Option<i32> },
-    Removed { address: String },
+    Finished {
+        address: String,
+        exit_code: Option<i32>,
+    },
+    Removed {
+        address: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

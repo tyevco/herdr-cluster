@@ -28,16 +28,28 @@ pub struct Frame {
 
 impl Frame {
     pub fn data(channel: u32, payload: impl Into<Bytes>) -> Self {
-        Frame { channel, kind: KIND_DATA, payload: payload.into() }
+        Frame {
+            channel,
+            kind: KIND_DATA,
+            payload: payload.into(),
+        }
     }
     pub fn rpc(msg: &Value) -> Self {
         Frame::data(RPC_CHANNEL, serde_json::to_vec(msg).expect("json"))
     }
     pub fn credit(channel: u32, n: u32) -> Self {
-        Frame { channel, kind: KIND_CREDIT, payload: Bytes::copy_from_slice(&n.to_le_bytes()) }
+        Frame {
+            channel,
+            kind: KIND_CREDIT,
+            payload: Bytes::copy_from_slice(&n.to_le_bytes()),
+        }
     }
     pub fn close(channel: u32) -> Self {
-        Frame { channel, kind: KIND_CLOSE, payload: Bytes::new() }
+        Frame {
+            channel,
+            kind: KIND_CLOSE,
+            payload: Bytes::new(),
+        }
     }
 }
 
@@ -67,7 +79,11 @@ impl Decoder for FrameCodec {
         let kind = src.get_u8();
         let _ = src.get_u32_le();
         let payload = src.split_to(len).freeze();
-        Ok(Some(Frame { channel, kind, payload }))
+        Ok(Some(Frame {
+            channel,
+            kind,
+            payload,
+        }))
     }
 }
 
@@ -107,7 +123,10 @@ impl Decoder for LineCodec {
         }
         self.scanned = src.len();
         if src.len() > MAX_LINE {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "line too long",
+            ));
         }
         Ok(None)
     }
@@ -165,9 +184,19 @@ pub fn notification(method: &str, params: Value) -> Value {
 /// Classification of an incoming JSON-RPC message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rpc {
-    Request { id: Value, method: String, params: Value },
-    Notification { method: String, params: Value },
-    Response { id: Value, body: Value },
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Response {
+        id: Value,
+        body: Value,
+    },
 }
 
 pub fn classify(v: Value) -> Option<Rpc> {
@@ -176,13 +205,18 @@ pub fn classify(v: Value) -> Option<Rpc> {
     let id = m.remove("id");
     let params = m.remove("params").unwrap_or(Value::Object(Map::new()));
     match (method, id) {
-        (Some(Value::String(method)), Some(id)) if !id.is_null() => Some(Rpc::Request { id, method, params }),
+        (Some(Value::String(method)), Some(id)) if !id.is_null() => {
+            Some(Rpc::Request { id, method, params })
+        }
         (Some(Value::String(method)), _) => Some(Rpc::Notification { method, params }),
         (None, Some(id)) => {
             let mut body = m;
             body.insert("id".into(), id.clone());
             body.insert("jsonrpc".into(), "2.0".into());
-            Some(Rpc::Response { id, body: Value::Object(body) })
+            Some(Rpc::Response {
+                id,
+                body: Value::Object(body),
+            })
         }
         _ => None,
     }
@@ -217,7 +251,9 @@ pub fn qualify_addresses(v: &mut Value, pod: &str) {
 /// that core resolves it itself.
 pub fn qualify_for_machine(v: &mut Value, machine: &str) {
     let own = format!("{machine}/");
-    rewrite_addresses(v, &|s| (!s.starts_with(&own) && !is_core_ref(s)).then(|| qualify(machine, s)));
+    rewrite_addresses(v, &|s| {
+        (!s.starts_with(&own) && !is_core_ref(s)).then(|| qualify(machine, s))
+    });
 }
 
 /// `<32 hex chars>/...`: an address on a core named by its id, not a pod.
@@ -275,7 +311,11 @@ mod tests {
     fn frame_roundtrip() {
         let mut codec = FrameCodec;
         let mut buf = BytesMut::new();
-        for f in [Frame::rpc(&json!({"a":1})), Frame::credit(3, 638), Frame::close(2)] {
+        for f in [
+            Frame::rpc(&json!({"a":1})),
+            Frame::credit(3, 638),
+            Frame::close(2),
+        ] {
             codec.encode(f.clone(), &mut buf).unwrap();
             let got = codec.decode(&mut buf).unwrap().unwrap();
             assert_eq!(got, f);
@@ -287,18 +327,26 @@ mod tests {
     fn partial_frame_waits() {
         let mut codec = FrameCodec;
         let mut whole = BytesMut::new();
-        codec.encode(Frame::data(5, &b"hello"[..]), &mut whole).unwrap();
+        codec
+            .encode(Frame::data(5, &b"hello"[..]), &mut whole)
+            .unwrap();
         let mut part = BytesMut::from(&whole[..7]);
         assert!(codec.decode(&mut part).unwrap().is_none());
         part.extend_from_slice(&whole[7..]);
-        assert_eq!(codec.decode(&mut part).unwrap().unwrap().payload, &b"hello"[..]);
+        assert_eq!(
+            codec.decode(&mut part).unwrap().unwrap().payload,
+            &b"hello"[..]
+        );
     }
 
     #[test]
     fn credit_matches_trace() {
         // Bytes observed from a real client: channel 1, CREDIT, len 4, 638.
         let raw = hex(b"0100000001040000007e020000");
-        let f = FrameCodec.decode(&mut BytesMut::from(&raw[..])).unwrap().unwrap();
+        let f = FrameCodec
+            .decode(&mut BytesMut::from(&raw[..]))
+            .unwrap()
+            .unwrap();
         assert_eq!((f.channel, f.kind), (1, KIND_CREDIT));
         assert_eq!(u32::from_le_bytes(f.payload[..].try_into().unwrap()), 638);
     }
@@ -319,7 +367,11 @@ mod tests {
 
     #[tokio::test]
     async fn replay_traced_core_stream() {
-        let frames = replay(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/core_to_client.framed")).await;
+        let frames = replay(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/core_to_client.framed"
+        ))
+        .await;
         assert!(frames.len() > 10);
         let mut saw_attach_channel = None;
         for f in &frames {
@@ -333,20 +385,34 @@ mod tests {
             }
         }
         let ch = saw_attach_channel.expect("attach result in trace");
-        assert!(frames.iter().any(|f| f.channel == ch && f.kind == KIND_DATA && f.payload.starts_with(b"\x18\x1b[")));
-        assert!(frames.iter().any(|f| f.channel == ch && f.kind == KIND_CLOSE));
+        assert!(frames.iter().any(|f| f.channel == ch
+            && f.kind == KIND_DATA
+            && f.payload.starts_with(b"\x18\x1b[")));
+        assert!(frames
+            .iter()
+            .any(|f| f.channel == ch && f.kind == KIND_CLOSE));
     }
 
     #[tokio::test]
     async fn replay_traced_client_stream() {
-        let frames = replay(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/client_to_core.framed")).await;
+        let frames = replay(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/client_to_core.framed"
+        ))
+        .await;
         let methods: Vec<String> = frames
             .iter()
             .filter(|f| f.channel == RPC_CHANNEL && f.kind == KIND_DATA)
             .filter_map(|f| serde_json::from_slice::<Value>(&f.payload).ok())
             .filter_map(|v| v["method"].as_str().map(String::from))
             .collect();
-        for m in ["events.subscribe", "terminal.run", "terminal.list", "terminal.read", "terminal.attach"] {
+        for m in [
+            "events.subscribe",
+            "terminal.run",
+            "terminal.list",
+            "terminal.read",
+            "terminal.attach",
+        ] {
             assert!(methods.iter().any(|x| x == m), "missing {m}");
         }
         assert!(frames.iter().any(|f| f.kind == KIND_CREDIT));
@@ -373,9 +439,18 @@ mod tests {
 
     #[test]
     fn classify_messages() {
-        assert!(matches!(classify(request(1, "x", json!({}))), Some(Rpc::Request { .. })));
-        assert!(matches!(classify(notification("event", json!({}))), Some(Rpc::Notification { .. })));
-        assert!(matches!(classify(response(json!(1), json!({}))), Some(Rpc::Response { .. })));
+        assert!(matches!(
+            classify(request(1, "x", json!({}))),
+            Some(Rpc::Request { .. })
+        ));
+        assert!(matches!(
+            classify(notification("event", json!({}))),
+            Some(Rpc::Notification { .. })
+        ));
+        assert!(matches!(
+            classify(response(json!(1), json!({}))),
+            Some(Rpc::Response { .. })
+        ));
     }
 
     #[test]

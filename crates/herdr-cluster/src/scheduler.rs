@@ -19,7 +19,12 @@ pub struct SchedConfig {
 
 impl Default for SchedConfig {
     fn default() -> Self {
-        SchedConfig { mem_ceiling: 0.80, psi_max: 15.0, max_sessions: 12, heartbeat_stale: Duration::from_secs(5) }
+        SchedConfig {
+            mem_ceiling: 0.80,
+            psi_max: 15.0,
+            max_sessions: 12,
+            heartbeat_stale: Duration::from_secs(5),
+        }
     }
 }
 
@@ -44,7 +49,11 @@ impl PodView {
     /// Sessions that take a slot: busy ones (an agent idle after its turn
     /// takes none) plus runs placed but not counted yet.
     pub fn sessions(&self) -> u32 {
-        self.health.as_ref().map(|h| h.busy_sessions.unwrap_or(h.active_sessions)).unwrap_or(0) + self.pending
+        self.health
+            .as_ref()
+            .map(|h| h.busy_sessions.unwrap_or(h.active_sessions))
+            .unwrap_or(0)
+            + self.pending
     }
 }
 
@@ -58,7 +67,10 @@ pub struct RunRequest {
 
 pub fn eligible(v: &PodView, cfg: &SchedConfig) -> bool {
     let Some(h) = &v.health else { return false };
-    let fresh = v.heartbeat_age.map(|a| a <= cfg.heartbeat_stale).unwrap_or(false);
+    let fresh = v
+        .heartbeat_age
+        .map(|a| a <= cfg.heartbeat_stale)
+        .unwrap_or(false);
     fresh
         && !v.draining
         && !h.draining
@@ -88,7 +100,13 @@ pub fn repo_matches(r: &RepoInfo, req: &RunRequest) -> bool {
         }
     }
     if let Some(want) = req.repo.as_deref() {
-        let want_name = RepoInfo { path: want.into(), remote: Some(want.into()), branch: None, has_warm_cache: false }.name();
+        let want_name = RepoInfo {
+            path: want.into(),
+            remote: Some(want.into()),
+            branch: None,
+            has_warm_cache: false,
+        }
+        .name();
         if r.remote.as_deref() == Some(want) || r.name() == want || r.name() == want_name {
             return true;
         }
@@ -144,7 +162,13 @@ pub struct Admission {
 
 impl Admission {
     pub fn new(registry: Arc<Registry>, cfg: SchedConfig, timeout: Duration) -> Self {
-        Admission { registry, cfg, timeout, queued: AtomicUsize::new(0), pressure: tokio::sync::Notify::new() }
+        Admission {
+            registry,
+            cfg,
+            timeout,
+            queued: AtomicUsize::new(0),
+            pressure: tokio::sync::Notify::new(),
+        }
     }
 
     pub fn queued(&self) -> usize {
@@ -157,7 +181,10 @@ impl Admission {
 
     /// Pick a pod now, or wait (up to the admission timeout) for one.
     /// The returned guard holds a pending slot on that pod until dropped.
-    pub async fn admit(&self, req: &RunRequest) -> Result<crate::registry::Reservation, AdmitError> {
+    pub async fn admit(
+        &self,
+        req: &RunRequest,
+    ) -> Result<crate::registry::Reservation, AdmitError> {
         let deadline = Instant::now() + self.timeout;
         let mut changes = self.registry.subscribe();
         if let Some(r) = self.registry.reserve(req, &self.cfg) {
@@ -224,7 +251,12 @@ mod tests {
     }
 
     fn repo(path: &str, warm: bool) -> RepoInfo {
-        RepoInfo { path: path.into(), remote: Some(format!("git@gh:o/{}.git", path.rsplit('/').next().unwrap())), branch: None, has_warm_cache: warm }
+        RepoInfo {
+            path: path.into(),
+            remote: Some(format!("git@gh:o/{}.git", path.rsplit('/').next().unwrap())),
+            branch: None,
+            has_warm_cache: warm,
+        }
     }
 
     #[test]
@@ -241,7 +273,10 @@ mod tests {
 
     #[test]
     fn idle_agents_do_not_take_slots() {
-        let cfg = SchedConfig { max_sessions: 3, ..SchedConfig::default() };
+        let cfg = SchedConfig {
+            max_sessions: 3,
+            ..SchedConfig::default()
+        };
         let mut h = health(10, 100, 0.0, 6);
         // Six live terminals, all agents done with their turn: room.
         h.busy_sessions = Some(0);
@@ -258,9 +293,15 @@ mod tests {
         let cfg = SchedConfig::default();
         let ok = view("a", health(10, 100, 0.0, 0));
         assert!(eligible(&ok, &cfg));
-        assert!(!eligible(&view("a", health(80, 100, 0.0, 0)), &cfg), "80% ceiling is exclusive");
+        assert!(
+            !eligible(&view("a", health(80, 100, 0.0, 0)), &cfg),
+            "80% ceiling is exclusive"
+        );
         assert!(!eligible(&view("a", health(10, 100, 15.0, 0)), &cfg), "psi");
-        assert!(!eligible(&view("a", health(10, 100, 0.0, 12)), &cfg), "max sessions");
+        assert!(
+            !eligible(&view("a", health(10, 100, 0.0, 12)), &cfg),
+            "max sessions"
+        );
         let mut d = ok.clone();
         d.draining = true;
         assert!(!eligible(&d, &cfg), "cluster drain");
@@ -280,7 +321,10 @@ mod tests {
 
     #[test]
     fn scoring() {
-        let req = RunRequest { cwd: Some("/workspace/app/src".into()), repo: None };
+        let req = RunRequest {
+            cwd: Some("/workspace/app/src".into()),
+            repo: None,
+        };
         let mut a = view("a", health(50, 100, 0.0, 0));
         a.repos = vec![repo("/workspace/app", true)];
         assert_eq!(score(&a, &req), 50 + 25 + 15);
@@ -291,23 +335,62 @@ mod tests {
     #[test]
     fn affinity_beats_headroom() {
         let cfg = SchedConfig::default();
-        let req = RunRequest { cwd: Some("/workspace/app".into()), repo: None };
+        let req = RunRequest {
+            cwd: Some("/workspace/app".into()),
+            repo: None,
+        };
         let mut busy_with_repo = view("w1", health(70, 100, 0.0, 4));
         busy_with_repo.repos = vec![repo("/workspace/app", false)];
         let idle = view("w0", health(0, 100, 0.0, 0));
-        assert_eq!(select_pod(&[idle.clone(), busy_with_repo.clone()], &req, &cfg).as_deref(), Some("w1"));
+        assert_eq!(
+            select_pod(&[idle.clone(), busy_with_repo.clone()], &req, &cfg).as_deref(),
+            Some("w1")
+        );
         // Without affinity the idle pod wins.
-        assert_eq!(select_pod(&[idle, busy_with_repo], &RunRequest::default(), &cfg).as_deref(), Some("w0"));
+        assert_eq!(
+            select_pod(&[idle, busy_with_repo], &RunRequest::default(), &cfg).as_deref(),
+            Some("w0")
+        );
     }
 
     #[test]
     fn repo_label_matching() {
         let r = repo("/workspace/app", false);
-        assert!(repo_matches(&r, &RunRequest { cwd: None, repo: Some("app".into()) }));
-        assert!(repo_matches(&r, &RunRequest { cwd: None, repo: Some("git@gh:o/app.git".into()) }));
-        assert!(repo_matches(&r, &RunRequest { cwd: None, repo: Some("https://github.com/o/app".into()) }));
-        assert!(repo_matches(&r, &RunRequest { cwd: Some("/home/u/app".into()), repo: None }));
-        assert!(!repo_matches(&r, &RunRequest { cwd: Some("/workspace/application".into()), repo: None }));
+        assert!(repo_matches(
+            &r,
+            &RunRequest {
+                cwd: None,
+                repo: Some("app".into())
+            }
+        ));
+        assert!(repo_matches(
+            &r,
+            &RunRequest {
+                cwd: None,
+                repo: Some("git@gh:o/app.git".into())
+            }
+        ));
+        assert!(repo_matches(
+            &r,
+            &RunRequest {
+                cwd: None,
+                repo: Some("https://github.com/o/app".into())
+            }
+        ));
+        assert!(repo_matches(
+            &r,
+            &RunRequest {
+                cwd: Some("/home/u/app".into()),
+                repo: None
+            }
+        ));
+        assert!(!repo_matches(
+            &r,
+            &RunRequest {
+                cwd: Some("/workspace/application".into()),
+                repo: None
+            }
+        ));
     }
 
     #[test]
@@ -315,12 +398,22 @@ mod tests {
         let cfg = SchedConfig::default();
         let a = view("a", health(10, 100, 0.0, 1));
         let b = view("b", health(10, 100, 0.0, 0));
-        assert_eq!(select_pod(&[a, b], &RunRequest::default(), &cfg).as_deref(), Some("b"));
+        assert_eq!(
+            select_pod(&[a, b], &RunRequest::default(), &cfg).as_deref(),
+            Some("b")
+        );
     }
 
     #[test]
     fn nothing_eligible() {
         let cfg = SchedConfig::default();
-        assert_eq!(select_pod(&[view("a", health(99, 100, 0.0, 0))], &RunRequest::default(), &cfg), None);
+        assert_eq!(
+            select_pod(
+                &[view("a", health(99, 100, 0.0, 0))],
+                &RunRequest::default(),
+                &cfg
+            ),
+            None
+        );
     }
 }

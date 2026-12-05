@@ -23,10 +23,21 @@ async fn worker(cluster: &herdr_cluster::Running, pod: &str, mem_ratio: f64) -> 
     let core = MockCore::start().await;
     let ws = tempfile::tempdir().unwrap();
     let sock = ws.path().join("run/hc.sock");
-    let mut cfg = agent_config(&cluster.agent_addr.to_string(), pod, &core, ws.path(), mem_ratio);
+    let mut cfg = agent_config(
+        &cluster.agent_addr.to_string(),
+        pod,
+        &core,
+        ws.path(),
+        mem_ratio,
+    );
     cfg.hc_socket = Some(sock.clone());
     let task = tokio::spawn(herdr_agent::run(cfg));
-    Worker { core, sock, _task: task, _ws: ws }
+    Worker {
+        core,
+        sock,
+        _task: task,
+        _ws: ws,
+    }
 }
 
 async fn until_ready(cluster: &herdr_cluster::Running, pods: &[&str]) {
@@ -37,7 +48,12 @@ async fn until_ready(cluster: &herdr_cluster::Running, pods: &[&str]) {
         let pods = pods.clone();
         async move {
             pods.iter()
-                .all(|p| shared.registry.with_pod(p, |e| e.health.is_some()).unwrap_or(false))
+                .all(|p| {
+                    shared
+                        .registry
+                        .with_pod(p, |e| e.health.is_some())
+                        .unwrap_or(false)
+                })
                 .then_some(())
         }
     })
@@ -46,7 +62,10 @@ async fn until_ready(cluster: &herdr_cluster::Running, pods: &[&str]) {
 
 /// One request the way hc sends it: a line, no hello, one line back.
 async fn hc(sock: &Path, method: &str, params: Value) -> Value {
-    let mut s = eventually(10, "hc socket", || async { tokio::net::UnixStream::connect(sock).await.ok() }).await;
+    let mut s = eventually(10, "hc socket", || async {
+        tokio::net::UnixStream::connect(sock).await.ok()
+    })
+    .await;
     let req = json!({"id": 1, "jsonrpc": "2.0", "method": method, "params": params});
     s.write_all(format!("{req}\n").as_bytes()).await.unwrap();
     let mut line = String::new();
@@ -65,7 +84,12 @@ fn run_params(name: &str) -> Value {
 }
 
 async fn cluster(dir: &tempfile::TempDir) -> herdr_cluster::Running {
-    herdr_cluster::start(ClusterConfig::for_tests(dir.path().join("state.redb")), None).await.unwrap()
+    herdr_cluster::start(
+        ClusterConfig::for_tests(dir.path().join("state.redb")),
+        None,
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -78,7 +102,9 @@ async fn runs_stay_on_their_pod_and_bare_names_mean_this_pod() {
 
     // w1 is emptier, so the scheduler alone would pick it; give it a t1 too.
     let mut client = Client::connect(c.client_addr.unwrap()).await;
-    ok(&client.call("terminal.run", json!({"argv": ["bash"], "on": "w1"})).await);
+    ok(&client
+        .call("terminal.run", json!({"argv": ["bash"], "on": "w1"}))
+        .await);
 
     // The "terminal" this test's hc calls come from: w0's t1 runs as this
     // process, so the agent finds it by walking up from the client's pid.
@@ -100,17 +126,34 @@ async fn runs_stay_on_their_pod_and_bare_names_mean_this_pod() {
     assert_eq!(ok(&r)["address"], "w0/t1");
     assert_eq!(ok(&r)["name"], "orch");
     // So does a name.
-    let r = hc(&w0.sock, "terminal.read", json!({"terminal": "kid", "caller": "ppid:4242"})).await;
+    let r = hc(
+        &w0.sock,
+        "terminal.read",
+        json!({"terminal": "kid", "caller": "ppid:4242"}),
+    )
+    .await;
     assert_eq!(ok(&r)["text"], "screen of t2");
     // A qualified address still reaches the other pod.
     let r = hc(&w0.sock, "terminal.get", json!({"terminal": "w1/t1"})).await;
     assert_eq!(ok(&r)["address"], "w1/t1");
 
     // The listing is cluster-wide.
-    let r = hc(&w0.sock, "terminal.list", json!({"all": false, "labels": {}})).await;
-    let addrs: Vec<&str> =
-        ok(&r)["terminals"].as_array().unwrap().iter().filter_map(|t| t["address"].as_str()).collect();
-    assert!(addrs.contains(&"w0/t1") && addrs.contains(&"w1/t1"), "{addrs:?}");
+    let r = hc(
+        &w0.sock,
+        "terminal.list",
+        json!({"all": false, "labels": {}}),
+    )
+    .await;
+    let addrs: Vec<&str> = ok(&r)["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["address"].as_str())
+        .collect();
+    assert!(
+        addrs.contains(&"w0/t1") && addrs.contains(&"w1/t1"),
+        "{addrs:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -143,7 +186,10 @@ async fn started_by_reaches_the_session_and_its_sub_agents() {
     // From a laptop: the label becomes HERDR_STARTED_BY.
     let mut client = Client::connect(c.client_addr.unwrap()).await;
     let r = client
-        .call("terminal.run", json!({"argv": ["claude"], "labels": {"started-by": who}}))
+        .call(
+            "terminal.run",
+            json!({"argv": ["claude"], "labels": {"started-by": who}}),
+        )
         .await;
     assert_eq!(ok(&r)["address"], "w0/t1");
     let t1 = w0.core.terminals.lock().unwrap()[0].clone();
@@ -159,7 +205,12 @@ async fn started_by_reaches_the_session_and_its_sub_agents() {
     assert_eq!(t2["env"]["HERDR_STARTED_BY"], who);
 
     // Nobody named: no variable, so no co-author.
-    let r = client.call("terminal.run", json!({"argv": ["claude"]})).await;
+    let r = client
+        .call("terminal.run", json!({"argv": ["claude"]}))
+        .await;
     let t3 = w0.core.terminals.lock().unwrap()[2].clone();
-    assert!(ok(&r).is_object() && t3["env"].get("HERDR_STARTED_BY").is_none(), "{t3}");
+    assert!(
+        ok(&r).is_object() && t3["env"].get("HERDR_STARTED_BY").is_none(),
+        "{t3}"
+    );
 }

@@ -86,7 +86,9 @@ impl MockCore {
                 });
                 ts.push(t.clone());
                 drop(ts);
-                let _ = self.events.send(json!({"type": "created", "terminal": t["address"], "data": t}));
+                let _ = self
+                    .events
+                    .send(json!({"type": "created", "terminal": t["address"], "data": t}));
                 Ok(t)
             }
             "terminal.get" => self
@@ -95,16 +97,25 @@ impl MockCore {
             "terminal.kill" => {
                 let addr = p["terminal"].as_str().unwrap_or("").to_string();
                 let mut ts = self.terminals.lock().unwrap();
-                let t = ts.iter_mut().find(|t| t["address"] == addr).ok_or(("not_found", addr.clone()))?;
+                let t = ts
+                    .iter_mut()
+                    .find(|t| t["address"] == addr)
+                    .ok_or(("not_found", addr.clone()))?;
                 t["state"] = json!("finished");
                 t["exit_code"] = json!(0);
                 Ok(json!({"terminal": addr, "exit_code": 0}))
             }
             "terminal.read" => {
-                let t = self.find(p["terminal"].as_str().unwrap_or("")).ok_or(("not_found", "x".into()))?;
-                Ok(json!({"text": format!("screen of {}", t["address"].as_str().unwrap()), "complete": true, "how": "screen"}))
+                let t = self
+                    .find(p["terminal"].as_str().unwrap_or(""))
+                    .ok_or(("not_found", "x".into()))?;
+                Ok(
+                    json!({"text": format!("screen of {}", t["address"].as_str().unwrap()), "complete": true, "how": "screen"}),
+                )
             }
-            "machine.exec" => Ok(json!({"code": 0, "stdout": "", "stderr": "", "truncated": false, "timed_out": false, "ms": 1})),
+            "machine.exec" => Ok(
+                json!({"code": 0, "stdout": "", "stderr": "", "truncated": false, "timed_out": false, "ms": 1}),
+            ),
             "templates.list" => Ok(json!({"templates": [{"name": "reviewer"}]})),
             _ => Err(("unknown_method", method.to_string())),
         }
@@ -172,7 +183,9 @@ impl MockCore {
                 let p = v.get("params").cloned().unwrap_or(json!({}));
                 if method == "terminal.attach" {
                     let Some(t) = self.find(p["terminal"].as_str().unwrap_or("")) else {
-                        f.send(Frame::rpc(&hcwire::error_response(id, "not_found", "x"))).await.unwrap();
+                        f.send(Frame::rpc(&hcwire::error_response(id, "not_found", "x")))
+                            .await
+                            .unwrap();
                         continue;
                     };
                     let r = json!({"channel": CH, "terminal": t, "resize_notifications": false, "automatic_input": true});
@@ -180,7 +193,9 @@ impl MockCore {
                     let hello = format!("welcome {}", t["address"].as_str().unwrap());
                     f.send(Frame::data(CH, hello.into_bytes())).await.unwrap();
                 } else {
-                    f.send(Frame::rpc(&self.reply(id, method, &p))).await.unwrap();
+                    f.send(Frame::rpc(&self.reply(id, method, &p)))
+                        .await
+                        .unwrap();
                 }
             } else if fr.channel == CH && fr.kind == KIND_DATA {
                 let mut echo = b"echo:".to_vec();
@@ -193,7 +208,13 @@ impl MockCore {
     }
 }
 
-pub fn agent_config(cluster: &str, pod: &str, core: &MockCore, workspace: &std::path::Path, mem_ratio: f64) -> AgentConfig {
+pub fn agent_config(
+    cluster: &str,
+    pod: &str,
+    core: &MockCore,
+    workspace: &std::path::Path,
+    mem_ratio: f64,
+) -> AgentConfig {
     AgentConfig {
         cluster_addr: cluster.to_string(),
         token: "test-token".into(),
@@ -218,7 +239,11 @@ pub fn agent_config(cluster: &str, pod: &str, core: &MockCore, workspace: &std::
 pub fn make_repo(dir: &std::path::Path, remote: &str, warm: bool) {
     std::fs::create_dir_all(dir.join(".git")).unwrap();
     std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-    std::fs::write(dir.join(".git/config"), format!("[remote \"origin\"]\n\turl = {remote}\n")).unwrap();
+    std::fs::write(
+        dir.join(".git/config"),
+        format!("[remote \"origin\"]\n\turl = {remote}\n"),
+    )
+    .unwrap();
     if warm {
         std::fs::create_dir_all(dir.join("target")).unwrap();
     }
@@ -241,7 +266,13 @@ impl Client {
 
     pub async fn connect_with(addr: std::net::SocketAddr, hello: Value) -> Client {
         let s = TcpStream::connect(addr).await.unwrap();
-        let mut c = Client { line: Some(Framed::new(s, LineCodec::default())), framed: None, next: 1, backlog: vec![], frames: vec![] };
+        let mut c = Client {
+            line: Some(Framed::new(s, LineCodec::default())),
+            framed: None,
+            next: 1,
+            backlog: vec![],
+            frames: vec![],
+        };
         let h = c.call("hello", hello).await;
         assert!(h.get("result").is_some(), "{h}");
         c
@@ -250,14 +281,22 @@ impl Client {
     pub async fn connect_framed(addr: std::net::SocketAddr) -> Client {
         let s = TcpStream::connect(addr).await.unwrap();
         let mut line = Framed::new(s, LineCodec::default());
-        line.send(hcwire::request(0, "hello", json!({"framed": true}))).await.unwrap();
+        line.send(hcwire::request(0, "hello", json!({"framed": true})))
+            .await
+            .unwrap();
         let r = line.next().await.unwrap().unwrap();
         let v: Value = serde_json::from_slice(&r).unwrap();
         assert_eq!(v["result"]["framed"], true);
         let parts = line.into_parts();
         let mut fp = FramedParts::new::<Frame>(parts.io, FrameCodec);
         fp.read_buf = parts.read_buf;
-        Client { line: None, framed: Some(Framed::from_parts(fp)), next: 1, backlog: vec![], frames: vec![] }
+        Client {
+            line: None,
+            framed: Some(Framed::from_parts(fp)),
+            next: 1,
+            backlog: vec![],
+            frames: vec![],
+        }
     }
 
     /// Call and return the full response object.
@@ -268,7 +307,12 @@ impl Client {
         if let Some(l) = self.line.as_mut() {
             l.send(req).await.unwrap();
         } else {
-            self.framed.as_mut().unwrap().send(Frame::rpc(&req)).await.unwrap();
+            self.framed
+                .as_mut()
+                .unwrap()
+                .send(Frame::rpc(&req))
+                .await
+                .unwrap();
         }
         let fut = async {
             loop {
@@ -279,7 +323,9 @@ impl Client {
                 self.backlog.push(v);
             }
         };
-        tokio::time::timeout(Duration::from_secs(20), fut).await.expect("response timed out")
+        tokio::time::timeout(Duration::from_secs(20), fut)
+            .await
+            .expect("response timed out")
     }
 
     /// Next JSON-RPC message (line mode or channel 0); stream frames go to `frames`.
@@ -307,10 +353,13 @@ impl Client {
                 if f.channel != 0 {
                     return f;
                 }
-                self.backlog.push(serde_json::from_slice(&f.payload).unwrap());
+                self.backlog
+                    .push(serde_json::from_slice(&f.payload).unwrap());
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), fut).await.expect("frame timed out")
+        tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .expect("frame timed out")
     }
 
     pub async fn send_frame(&mut self, f: Frame) {
@@ -330,7 +379,9 @@ impl Client {
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), fut).await.expect("notification timed out")
+        tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .expect("notification timed out")
     }
 }
 

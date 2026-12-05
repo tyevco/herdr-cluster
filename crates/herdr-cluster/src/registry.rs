@@ -158,12 +158,20 @@ impl Registry {
     /// Pods cluster-swap reports as waiting for an account.
     pub fn waiting_for_account(&self) -> Vec<String> {
         let accounts = self.accounts.read().expect("accounts lock");
-        accounts.iter().filter(|(_, a)| !a.healthy).map(|(p, _)| p.clone()).collect()
+        accounts
+            .iter()
+            .filter(|(_, a)| !a.healthy)
+            .map(|(p, _)| p.clone())
+            .collect()
     }
 
     /// Register a connection, replacing (and aborting) an older one for the same pod.
     pub fn insert(&self, entry: PodEntry) {
-        let old = self.pods.write().expect("registry lock").insert(entry.pod.clone(), entry);
+        let old = self
+            .pods
+            .write()
+            .expect("registry lock")
+            .insert(entry.pod.clone(), entry);
         if let Some(old) = old {
             if let Some(a) = old.abort {
                 a.abort();
@@ -181,6 +189,15 @@ impl Registry {
     }
 
     /// Remove `pod` if `conn_id` is still its current connection. Returns true if removed.
+    /// Whether `conn_id` is still `pod`'s connection.
+    pub fn is_current(&self, pod: &str, conn_id: u64) -> bool {
+        self.pods
+            .read()
+            .expect("registry lock")
+            .get(pod)
+            .is_some_and(|p| p.conn_id == conn_id)
+    }
+
     pub fn remove(&self, pod: &str, conn_id: u64) -> bool {
         let mut pods = self.pods.write().expect("registry lock");
         let current = pods.get(pod).map(|p| p.conn_id == conn_id).unwrap_or(false);
@@ -193,7 +210,12 @@ impl Registry {
     }
 
     /// Mutate a pod entry if `conn_id` is current.
-    pub fn update<R>(&self, pod: &str, conn_id: u64, f: impl FnOnce(&mut PodEntry) -> R) -> Option<R> {
+    pub fn update<R>(
+        &self,
+        pod: &str,
+        conn_id: u64,
+        f: impl FnOnce(&mut PodEntry) -> R,
+    ) -> Option<R> {
         let r = {
             let mut pods = self.pods.write().expect("registry lock");
             let p = pods.get_mut(pod).filter(|p| p.conn_id == conn_id)?;
@@ -212,7 +234,12 @@ impl Registry {
     }
 
     pub fn pod_names(&self) -> Vec<String> {
-        self.pods.read().expect("registry lock").keys().cloned().collect()
+        self.pods
+            .read()
+            .expect("registry lock")
+            .keys()
+            .cloned()
+            .collect()
     }
 
     pub fn contains(&self, pod: &str) -> bool {
@@ -242,7 +269,11 @@ impl Registry {
             pods.get_mut(&pod)?.pending.push(slot);
             pod
         };
-        Some(Reservation { pod, registry: self.me.upgrade()?, slot })
+        Some(Reservation {
+            pod,
+            registry: self.me.upgrade()?,
+            slot,
+        })
     }
 
     /// Hold a slot on a specific pod (for `on:` placement).
@@ -260,13 +291,26 @@ impl Registry {
             }
             p.pending.push(slot);
         }
-        Some(Reservation { pod: pod.to_string(), registry: self.me.upgrade()?, slot })
+        Some(Reservation {
+            pod: pod.to_string(),
+            registry: self.me.upgrade()?,
+            slot,
+        })
     }
 
     pub fn reserve_on(&self, pod: &str) -> Option<Reservation> {
         let slot = Instant::now() + Duration::from_secs(3600);
-        self.pods.write().expect("registry lock").get_mut(pod)?.pending.push(slot);
-        Some(Reservation { pod: pod.to_string(), registry: self.me.upgrade()?, slot })
+        self.pods
+            .write()
+            .expect("registry lock")
+            .get_mut(pod)?
+            .pending
+            .push(slot);
+        Some(Reservation {
+            pod: pod.to_string(),
+            registry: self.me.upgrade()?,
+            slot,
+        })
     }
 
     /// Pods silent for longer than `after` (connected but no heartbeat counts from connect time).
@@ -291,7 +335,8 @@ impl Registry {
 
     /// Send a control message to a pod.
     pub fn send(&self, pod: &str, msg: ClusterToAgent) -> bool {
-        self.with_pod(pod, |p| p.control.try_send(msg).is_ok()).unwrap_or(false)
+        self.with_pod(pod, |p| p.control.try_send(msg).is_ok())
+            .unwrap_or(false)
     }
 
     pub fn summary(&self) -> serde_json::Value {

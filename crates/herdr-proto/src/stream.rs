@@ -40,7 +40,11 @@ pub enum StreamHeader {
     /// Raw byte splice to the worker's local herdr-core socket.
     ProxyUds,
     /// Splice to herdr-core with a framed `terminal.attach` for `session_id` already issued.
-    PtyAttach { session_id: String, cols: u16, rows: u16 },
+    PtyAttach {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
     /// Opened by the agent: an `hc` client inside this pod, served by the
     /// cluster's frontend as if it had dialed the client listener. The cluster
     /// knows the pod from the connection, so bare `tN` references resolve
@@ -125,12 +129,13 @@ pub struct MuxOpener {
 impl MuxOpener {
     pub async fn open(&self) -> std::io::Result<MuxStream> {
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(tx)
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::NotConnected, "yamux connection closed"))?;
+        self.tx.send(tx).await.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "yamux connection closed")
+        })?;
         rx.await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::NotConnected, "yamux connection closed"))?
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::NotConnected, "yamux connection closed")
+            })?
             .map_err(|e| std::io::Error::other(e.to_string()))
     }
 
@@ -154,7 +159,11 @@ impl MuxOpener {
 pub fn spawn_mux<T>(
     io: T,
     mode: yamux::Mode,
-) -> (MuxOpener, mpsc::Receiver<MuxStream>, tokio::task::JoinHandle<()>)
+) -> (
+    MuxOpener,
+    mpsc::Receiver<MuxStream>,
+    tokio::task::JoinHandle<()>,
+)
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -252,7 +261,11 @@ mod tests {
     #[tokio::test]
     async fn header_roundtrip_and_no_overread() {
         let (mut a, mut b) = tokio::io::duplex(1024);
-        let h = StreamHeader::PtyAttach { session_id: "t7".into(), cols: 80, rows: 24 };
+        let h = StreamHeader::PtyAttach {
+            session_id: "t7".into(),
+            cols: 80,
+            rows: 24,
+        };
         write_msg(&mut a, &h).await.unwrap();
         a.write_all(b"RAW-BYTES").await.unwrap();
         drop(a);
@@ -293,7 +306,10 @@ mod tests {
                 exit_code: None,
                 created_ms: 1,
             }]),
-            AgentToCluster::SessionEvent(SessionEvent::Finished { address: "t1".into(), exit_code: Some(0) }),
+            AgentToCluster::SessionEvent(SessionEvent::Finished {
+                address: "t1".into(),
+                exit_code: Some(0),
+            }),
             AgentToCluster::DrainAck(true),
         ];
         let (mut a, mut b) = tokio::io::duplex(1 << 16);
@@ -304,19 +320,28 @@ mod tests {
             let got: AgentToCluster = read_msg(&mut b).await.unwrap().unwrap();
             assert_eq!(&got, m);
         }
-        for m in [ClusterToAgent::Ack, ClusterToAgent::SetDrain(true), ClusterToAgent::RequestSync] {
+        for m in [
+            ClusterToAgent::Ack,
+            ClusterToAgent::SetDrain(true),
+            ClusterToAgent::RequestSync,
+        ] {
             write_msg(&mut a, &m).await.unwrap();
             let got: ClusterToAgent = read_msg(&mut b).await.unwrap().unwrap();
             assert_eq!(got, m);
         }
         drop(a);
-        assert!(read_msg::<_, ClusterToAgent>(&mut b).await.unwrap().is_none());
+        assert!(read_msg::<_, ClusterToAgent>(&mut b)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
     async fn rejects_oversized_frame() {
         let (mut a, mut b) = tokio::io::duplex(64);
-        a.write_all(&((MAX_FRAME as u32) + 1).to_be_bytes()).await.unwrap();
+        a.write_all(&((MAX_FRAME as u32) + 1).to_be_bytes())
+            .await
+            .unwrap();
         let err = read_msg::<_, ClusterToAgent>(&mut b).await.unwrap_err();
         assert!(matches!(err, FrameError::TooLarge(_)));
     }
