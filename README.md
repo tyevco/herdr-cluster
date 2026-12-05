@@ -43,6 +43,9 @@ it, and only people with the tailnet grant get in (see [Client identity](#client
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.status"}' | herdr-cluster bridge --addr herdr-cluster:9478
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.resume","params":{"terminal":"herdr-worker-1/t3","allow_relocate":true}}' \
   | herdr-cluster bridge --addr herdr-cluster:9478
+# admins: stop (or allow again) new runs from users
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"open":false}}' \
+  | herdr-cluster bridge --addr herdr-cluster:9478
 ```
 
 ## How requests are routed
@@ -89,6 +92,48 @@ sends `SetDrain(true)`, waits for the agent's `DrainAck` plus 3 s, re-checks tha
 pod is still idle (by its telemetry and by its core's `terminal.list`), and only
 then lowers `replicas`.
 
+## Sessions belong to people
+
+Every session has an **owner**: the tailnet login that started it
+(`PersistedSession.owner` in the WAL). A run from `hc` inside a worker pod
+belongs to whoever owns the run tree it starts from, so an orchestrator's
+sub-agents are its user's. Operators (the unix socket, `--client-auth none`)
+start sessions that belong to nobody.
+
+A tailnet **user** (grant role `user`):
+
+* sees only their own sessions: `terminal.list`, `events.subscribe`,
+  `server.status` counts and `cluster.status` (a short view of their own
+  sessions, queue and quota) leave everyone else's out;
+* reaches only their own: `get/read/send/keys/wait/kill/rm/keep/label/
+  interrupt/put/attach/resume` on another owner's terminal is refused with
+  `data.kind: "forbidden"`; a bare name or `tN` means one of their own
+  sessions, never someone else's (`not_found` otherwise);
+* cannot use `machine.exec`, `file.*`, `doc.*`, `cluster.admission` or
+  `cluster.resume` with `allow_relocate` (admin only);
+* starts runs whose `started-by` (and `HERDR_STARTED_BY`) is always
+  `Display Name <login>` from WhoIs; a label or variable they send is dropped.
+  The workers' git hook adds `Co-authored-by` only when the login is an email.
+
+A tailnet **admin** (grant role `admin`) and an operator reach everything.
+
+**Quota:** a user may have `HERDR_MAX_SESSIONS_PER_USER` (default 3) sessions
+live, starting or queued at once, sub-agents included; past that `terminal.run`
+answers `data.kind: "quota"`. Admins have no quota.
+
+**Fair queue:** runs waiting for room are admitted round-robin across owners:
+when a slot frees, the owner admitted longest ago goes first.
+
+**Admission switch:** an admin's `cluster.admission {"open": false}` refuses
+new runs from users and their sub-agents (`data.kind: "closed"`) until
+`{"open": true}`; admins' runs go on. It is kept in the store across restarts.
+
+**Audit:** every client call writes one JSON line to stdout:
+`{"ts": <ms>, "login", "role", "method", "target", "outcome"}`. `target` is
+the terminal, pod or document named; `outcome` is `ok` or the error's kind.
+Arguments and payloads (argv, text, keys, files) are never logged. In-pod
+calls log `role: "pod"` and the tree's owner.
+
 ## `hc` inside a worker pod
 
 A session on a pod that runs `hc` (an orchestrator starting sub-agents, say)
@@ -125,8 +170,9 @@ hc (in a terminal) ─► hc shim ─► herdr-agent /run/herdr/hc.sock
 * **Caller and started-by:** the caller is always the terminal the agent found
   for the client, whatever the client sends. `started-by` (and
   `HERDR_STARTED_BY`) is inherited from the caller as the cluster recorded it
-  at run time; a label or variable the pod sends is dropped. Outside a pod the
-  label must be one line, `Name <email>`.
+  at run time; a label or variable the pod sends is dropped. A tailnet
+  person's runs always carry their own identity; an operator's label must be
+  one line, `Name <email>`.
 * **Parent links:** hc names its caller `ppid:N` on a foreign socket, and a core
   only honours that from inside the caller's process tree. The agent maps the
   client's pid (from the socket) up its parents to the terminal that runs it
@@ -259,6 +305,7 @@ and only the features every one of them announces.
 | WAL rows per pod | `--wal-sessions-per-pod` (env `HERDR_WAL_SESSIONS_PER_POD`, 512); a new one displaces the pod's oldest finished row |
 | WAL retention | exited rows 24 h, orphaned rows 7 days (children move up to the removed row's parent) |
 | cluster documents | 1024, 64 MiB together |
+| sessions per tailnet user | `HERDR_MAX_SESSIONS_PER_USER` (3), live + starting + queued |
 
 A pod's session sync is written in one redb transaction, off the async
 runtime. Before scaling a pod away, the cluster also asks the pod's core for

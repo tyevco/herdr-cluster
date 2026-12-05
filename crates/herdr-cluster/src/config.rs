@@ -131,6 +131,10 @@ pub struct ServeArgs {
     #[arg(long, env = "HERDR_CLUSTER_CORE_ID")]
     pub core_id: Option<String>,
 
+    /// Live and queued sessions one tailnet user may have at once.
+    #[arg(long, env = "HERDR_MAX_SESSIONS_PER_USER", default_value_t = 3)]
+    pub max_sessions_per_user: usize,
+
     #[arg(long, env = "HERDR_MAX_SESSIONS_PER_POD", default_value_t = 12)]
     pub max_sessions_per_pod: u32,
 
@@ -182,6 +186,10 @@ pub struct ClusterConfig {
     pub ts_listen: Option<String>,
     pub ts_socket: PathBuf,
     pub ts_capability: String,
+    /// Live + queued sessions per non-admin owner.
+    pub max_sessions_per_user: usize,
+    /// Audit lines to stdout; otherwise kept in memory (tests).
+    pub audit_stdout: bool,
     pub token: String,
     pub auth: crate::auth::AuthMode,
     /// Full username of the workers' ServiceAccount.
@@ -234,6 +242,8 @@ impl ClusterConfig {
             ts_listen: (client_auth == ClientAuthMode::Tailscale).then(|| a.ts_listen.clone()),
             ts_socket: a.ts_socket.clone(),
             ts_capability: a.ts_capability.trim().to_string(),
+            max_sessions_per_user: a.max_sessions_per_user,
+            audit_stdout: true,
             auth: a.auth.unwrap_or(if a.no_k8s {
                 AuthMode::Shared
             } else {
@@ -296,6 +306,8 @@ impl ClusterConfig {
             ts_listen: None,
             ts_socket: PathBuf::from("/nonexistent/tailscaled.sock"),
             ts_capability: String::new(),
+            max_sessions_per_user: 3,
+            audit_stdout: false,
             token: "test-token".into(),
             auth: crate::auth::AuthMode::Shared,
             worker_service_account: "system:serviceaccount:herdr:herdr-worker".into(),

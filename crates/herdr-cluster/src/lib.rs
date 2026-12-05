@@ -1,6 +1,7 @@
 //! herdr-cluster: one herdr-core endpoint in front of many worker pods.
 
 pub mod agents;
+pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod frontend;
@@ -42,6 +43,12 @@ pub struct Shared {
     pub auth: Option<auth::Authenticator>,
     /// Identifies tailnet clients (`--client-auth tailscale`).
     pub clients: Option<identity::ClientAuth>,
+    /// Admission for users' runs (`cluster.admission`); kept in the store.
+    pub admission_open: std::sync::atomic::AtomicBool,
+    /// Runs being placed (queued or starting), per owner: they count toward
+    /// the owner's quota until the WAL has them.
+    pub placing: Mutex<std::collections::HashMap<String, usize>>,
+    pub audit: audit::Audit,
     scaler_status: Mutex<Value>,
 }
 
@@ -139,6 +146,17 @@ fn load_core_id(store: &store::Store) -> String {
     id
 }
 
+/// Where `cluster.admission` keeps its state.
+pub const ADMISSION_DOC: &str = "__herdr_cluster/admission";
+
+fn load_admission(store: &store::Store) -> bool {
+    match store.doc_get(ADMISSION_DOC) {
+        Ok((v, _)) => v.get("open").and_then(Value::as_bool).unwrap_or(true),
+        // Unreadable state: closed, so an operator looks.
+        Err(_) => false,
+    }
+}
+
 /// Bind listeners and start every background task (shared-token agents).
 pub async fn start(
     cfg: ClusterConfig,
@@ -170,6 +188,7 @@ pub async fn start_with(
         }
         auth::AuthMode::Shared => None,
     };
+    let admission_open = load_admission(&store);
     let clients = match cfg.client_auth {
         identity::ClientAuthMode::Tailscale => {
             anyhow::ensure!(
@@ -193,6 +212,13 @@ pub async fn start_with(
         core_id,
         auth,
         clients,
+        admission_open: std::sync::atomic::AtomicBool::new(admission_open),
+        placing: Mutex::new(Default::default()),
+        audit: if cfg.audit_stdout {
+            audit::Audit::Stdout
+        } else {
+            audit::Audit::Memory(Mutex::new(Vec::new()))
+        },
         scaler_status: Mutex::new(json!({"enabled": scaler.is_some()})),
         cfg,
     });

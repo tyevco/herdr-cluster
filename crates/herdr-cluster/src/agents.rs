@@ -381,6 +381,8 @@ pub fn record_in(
         } else {
             existing.as_ref().map(|e| e.core_created_ms).unwrap_or(0)
         },
+        owner: existing.as_ref().and_then(|e| e.owner.clone()),
+        owner_admin: existing.as_ref().is_some_and(|e| e.owner_admin),
     };
     if existing.as_ref() != Some(&p) {
         b.put(&p)?;
