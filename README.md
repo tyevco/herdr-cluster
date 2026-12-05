@@ -15,15 +15,49 @@ hc / apps ──► herdr-cluster ──yamux over TCP/Tailscale──► herdr-
 | `herdr-proto` | control messages (MessagePack, u32 BE length), yamux stream headers and driver, herdr-core line and framed codecs, line-mode JSON-RPC client |
 | `herdr-agent` | per-pod sidecar: cgroup v2 telemetry, workspace and git scanner, `terminal.list` session sync, splicing data streams into the local core |
 | `herdr-cluster` | agent listener, registry, scheduler and admission queue, redb store, client frontend, StatefulSet autoscaler, `bridge` subcommand |
+| `herdr-bridge` | the small, portable stdin/stdout ↔ client-listener pipe teammates install (macOS, Linux, Windows); `herdr-cluster bridge` is the same code |
 
 The wire protocol was traced from a live hc 0.1.23. See [docs/protocol.md](docs/protocol.md).
+
+## Connect as a teammate
+
+You need: the tailnet grant from the cluster's admin, and **hc 0.1.23**. No Rust,
+no repo access. The install scripts download `herdr-bridge` from this repo's
+[releases](../../releases), check its SHA-256, install it, and add the cluster to
+your hc as the machine `k3s`. Run them again any time; they change nothing that
+is already right.
+
+macOS, Linux, WSL (hc inside WSL):
+
+```sh
+curl -fsSL https://github.com/tyevco/herdr-cluster/releases/latest/download/install-bridge.sh \
+  | sh -s -- <tailnet-host>
+```
+
+Windows (PowerShell, hc for Windows):
+
+```powershell
+irm https://github.com/tyevco/herdr-cluster/releases/latest/download/install-bridge.ps1 -OutFile $env:TEMP\install-bridge.ps1
+powershell -ExecutionPolicy Bypass -File $env:TEMP\install-bridge.ps1 <tailnet-host>
+```
+
+`<tailnet-host>` is the name your admin gives you (default `herdr`). No hc yet? The
+script prints the pinned installer command and checksum, e.g.
+`curl -fsSL https://releases.herdr.dev/core/install.sh | HC_VERSION=0.1.23 sh`.
+Options: `--port`, `--name`, `--version vX.Y.Z`, `--sha256 <archive sum>` (to pin
+a sum handed to you out-of-band), `--no-machine`, `--force` (replace an existing
+machine of that name); PowerShell takes the same as `-Port`, `-Name`, ….
+Then `hc ls`, `hc run --bg --on k3s claude`. You see and touch only your own
+sessions.
+
+Releases are cut by pushing a `v*` tag (`.github/workflows/release.yml`).
 
 ## Using it
 
 **As a machine of your local hc** (recommended; works from any OS):
 
 ```sh
-hc machine add --via "herdr-cluster bridge --addr <tailnet-host>:9478" --name k3s
+hc machine add --via "herdr-bridge --addr <tailnet-host>:9478" --name k3s
 hc ls                                    # ... k3s/herdr-worker-0/t1 ...
 hc run --bg --on k3s claude              # the cluster's scheduler picks the pod
 hc run --bg --on k3s --label repo=app claude                    # prefer pods holding `app`
@@ -41,12 +75,12 @@ with the tailnet grant get in (see [Client identity](#client-identity)).
 **Extension methods** (no hc subcommand; send them with the bridge):
 
 ```sh
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.status"}' | herdr-cluster bridge --addr <tailnet-host>:9478
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.status"}' | herdr-bridge --addr <tailnet-host>:9478
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.resume","params":{"terminal":"herdr-worker-1/t3","allow_relocate":true}}' \
-  | herdr-cluster bridge --addr <tailnet-host>:9478
+  | herdr-bridge --addr <tailnet-host>:9478
 # admins: stop (or allow again) new runs from users
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"open":false}}' \
-  | herdr-cluster bridge --addr <tailnet-host>:9478
+  | herdr-bridge --addr <tailnet-host>:9478
 ```
 
 ## How requests are routed

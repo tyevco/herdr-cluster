@@ -15,3 +15,69 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  # The teammate install path: herdr-bridge builds on every OS teammates use,
+  # and install-bridge.sh / .ps1 install it from a release laid out like the
+  # real one (served from a local folder). hc is not on the runners, so the
+  # scripts must stop at "hc is not installed".
+  install-bridge:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked -p herdr-bridge
+      - if: runner.os == 'Linux'
+        run: shellcheck scripts/install-bridge.sh
+      - name: install-bridge.sh
+        if: runner.os != 'Windows'
+        run: |
+          set -eu
+          case "$(uname -s)-$(uname -m)" in
+            Darwin-arm64) t=aarch64-apple-darwin ;;
+            Darwin-x86_64) t=x86_64-apple-darwin ;;
+            Linux-x86_64) t=x86_64-unknown-linux-musl ;;
+            Linux-aarch64) t=aarch64-unknown-linux-musl ;;
+          esac
+          rel=$RUNNER_TEMP/rel; mkdir -p "$rel"
+          tar -C target/release -czf "$rel/herdr-bridge-$t.tar.gz" herdr-bridge
+          (cd "$rel" && shasum -a 256 herdr-bridge-* > SHA256SUMS)
+          export HERDR_BRIDGE_BASE_URL="file://$rel" HOME="$RUNNER_TEMP/home"
+          sh scripts/install-bridge.sh --no-machine | tee out1
+          grep -q '^installed herdr-bridge' out1
+          sh scripts/install-bridge.sh --no-machine | tee out2
+          grep -q 'up to date' out2
+          "$HOME/.local/bin/herdr-bridge" --version
+          if sh scripts/install-bridge.sh some-host 2> err; then exit 1; fi
+          cat err; grep -q 'not installed' err
+          if sh scripts/install-bridge.sh --no-machine --sha256 0000 2> err; then exit 1; fi
+          cat err; grep -q 'not the --sha256' err
+      - name: install-bridge.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rel = Join-Path $env:RUNNER_TEMP rel
+          New-Item -ItemType Directory -Force $rel | Out-Null
+          $zip = Join-Path $rel herdr-bridge-x86_64-pc-windows-msvc.zip
+          Compress-Archive -Path target/release/herdr-bridge.exe -DestinationPath $zip
+          $sum = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          Set-Content -Path (Join-Path $rel SHA256SUMS) -Value "$sum  herdr-bridge-x86_64-pc-windows-msvc.zip"
+          $env:HERDR_BRIDGE_BASE_URL = $rel
+          $dir = Join-Path $env:RUNNER_TEMP "bridge dir"
+          foreach ($ps in "powershell", "pwsh") {
+            Write-Host "== $ps"
+            & $ps -NoProfile -ExecutionPolicy Bypass -File scripts/install-bridge.ps1 -NoMachine -Dir $dir
+            if ($LASTEXITCODE) { throw "install failed under $ps" }
+            $out = & $ps -NoProfile -ExecutionPolicy Bypass -File scripts/install-bridge.ps1 -NoMachine -Dir $dir | Out-String
+            if ($out -notmatch "up to date") { throw "not idempotent: $out" }
+            $out = & $ps -NoProfile -ExecutionPolicy Bypass -File scripts/install-bridge.ps1 some-host -Dir $dir 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or $out -notmatch "not installed") { throw "expected hc missing: $out" }
+            Remove-Item -Recurse -Force $dir
+          }
