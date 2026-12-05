@@ -41,8 +41,10 @@ pub struct PodView {
 }
 
 impl PodView {
+    /// Sessions that take a slot: busy ones (an agent idle after its turn
+    /// takes none) plus runs placed but not counted yet.
     pub fn sessions(&self) -> u32 {
-        self.health.as_ref().map(|h| h.active_sessions).unwrap_or(0) + self.pending
+        self.health.as_ref().map(|h| h.busy_sessions.unwrap_or(h.active_sessions)).unwrap_or(0) + self.pending
     }
 }
 
@@ -204,6 +206,7 @@ mod tests {
             mem_psi_avg10: psi,
             cpu_usage_ratio: 0.0,
             active_sessions: sessions,
+            busy_sessions: None,
             draining: false,
         }
     }
@@ -234,6 +237,20 @@ mod tests {
         assert_eq!(select_pod(&views[..1], &RunRequest::default(), &cfg), None);
         // Over the memory ceiling, b is out too: nothing is placed.
         assert_eq!(select_pod(&views, &RunRequest::default(), &cfg), None);
+    }
+
+    #[test]
+    fn idle_agents_do_not_take_slots() {
+        let cfg = SchedConfig { max_sessions: 3, ..SchedConfig::default() };
+        let mut h = health(10, 100, 0.0, 6);
+        // Six live terminals, all agents done with their turn: room.
+        h.busy_sessions = Some(0);
+        assert!(eligible(&view("a", h.clone()), &cfg));
+        h.busy_sessions = Some(3);
+        assert!(!eligible(&view("a", h.clone()), &cfg));
+        // An older agent without the count: live terminals count, as before.
+        h.busy_sessions = None;
+        assert!(!eligible(&view("a", h), &cfg));
     }
 
     #[test]

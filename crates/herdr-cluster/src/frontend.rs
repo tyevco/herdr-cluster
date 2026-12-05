@@ -887,6 +887,7 @@ fn remote_session(t: &Value) -> Option<RemoteSession> {
             .unwrap_or_default(),
         cwd: t.get("cwd").and_then(Value::as_str).unwrap_or("").to_string(),
         state: t.get("state").and_then(Value::as_str).unwrap_or("live").to_string(),
+        status: None,
         exit_code: t.get("exit_code").and_then(Value::as_i64).map(|c| c as i32),
         created_ms: t.get("created_ms").and_then(Value::as_u64).unwrap_or(0),
     })
