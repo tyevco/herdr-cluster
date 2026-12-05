@@ -737,13 +737,22 @@ async fn resolve(shared: &Shared, addr: &str) -> Result<(String, String), Reply>
         }
         return Err(err("machine_unknown", format!("no worker named {pod}")));
     }
-    // A name the cluster has on record, on a pod that is up.
-    let mut known: Vec<(String, String)> = shared
+    // A name the cluster has on record, on a pod that is up. A running
+    // terminal wins over finished ones of the same name: a name reused after
+    // its first holder ended is not ambiguous.
+    let on_record: Vec<_> = shared
         .store
         .find_all_by_name(addr)
         .unwrap_or_default()
         .into_iter()
         .filter(|s| shared.registry.contains(&s.pod_name))
+        .collect();
+    let running = on_record
+        .iter()
+        .any(|s| s.state == crate::store::SessionState::Running);
+    let mut known: Vec<(String, String)> = on_record
+        .into_iter()
+        .filter(|s| !running || s.state == crate::store::SessionState::Running)
         .map(|s| {
             let local = s
                 .session_id
