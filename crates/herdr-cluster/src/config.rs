@@ -55,21 +55,41 @@ pub struct ServeArgs {
     pub insecure_clients: bool,
 
     /// The listener `tailscale serve --proxy-protocol=2 --tcp=<port>` forwards
-    /// to (each connection starts with a PROXY header).
+    /// to (each connection starts with a PROXY header). Whoever reaches it
+    /// picks the identity, so it must be a loopback address other than
+    /// 127.0.0.1: userspace tailscaled forwards tailnet connections `serve`
+    /// does not handle to 127.0.0.1 and ::1. Default `127.0.0.2:9479`.
     #[arg(
-        long = "client-proxy-listen",
-        env = "HERDR_CLIENT_PROXY_LISTEN",
-        default_value = "127.0.0.1:9479"
+        long = "ts-listen",
+        env = "HERDR_TS_LISTEN",
+        alias = "client-proxy-listen"
     )]
-    pub ts_listen: String,
+    pub ts_listen: Option<String>,
+
+    /// The older name of `HERDR_TS_LISTEN`.
+    #[arg(
+        long = "client-proxy-listen-env",
+        env = "HERDR_CLIENT_PROXY_LISTEN",
+        hide = true
+    )]
+    pub ts_listen_old: Option<String>,
 
     /// tailscaled's LocalAPI socket (the sidecar's, on a shared volume).
+    /// Default `/run/tailscale/tailscaled.sock`.
     #[arg(
-        long = "ts-localapi-sock",
-        env = "HERDR_TS_LOCALAPI_SOCK",
-        default_value = "/run/tailscale/tailscaled.sock"
+        long = "ts-socket",
+        env = "HERDR_TS_SOCKET",
+        alias = "ts-localapi-sock"
     )]
-    pub ts_socket: PathBuf,
+    pub ts_socket: Option<PathBuf>,
+
+    /// The older name of `HERDR_TS_SOCKET`.
+    #[arg(
+        long = "ts-localapi-sock-env",
+        env = "HERDR_TS_LOCALAPI_SOCK",
+        hide = true
+    )]
+    pub ts_socket_old: Option<PathBuf>,
 
     /// The tailnet grant capability that lets a person in, valued
     /// `[{"role": "user"|"admin"}]` (e.g. `example.com/cap/herdr`).
@@ -216,7 +236,50 @@ pub struct ClusterConfig {
     /// No heartbeat for this long marks a pod lost and its sessions orphaned.
     pub orphan_after: Duration,
     pub ls_timeout: Duration,
+    /// A StatefulSet watch will report the worker sets: until it has, no run
+    /// is placed (whose pod is whose is not known yet).
+    pub follow_worker_sets: bool,
     pub scale: Option<crate::k8s::ScaleConfig>,
+}
+
+pub const DEFAULT_TS_LISTEN: &str = "127.0.0.2:9479";
+pub const DEFAULT_TS_SOCKET: &str = "/run/tailscale/tailscaled.sock";
+
+/// A setting with a current and an older env name: either, or both when
+/// they agree.
+fn either_name<T: PartialEq + std::fmt::Debug>(
+    name: &str,
+    v: Option<T>,
+    old_name: &str,
+    old: Option<T>,
+) -> anyhow::Result<Option<T>> {
+    match (v, old) {
+        (Some(a), Some(b)) if a != b => {
+            anyhow::bail!("{name}={a:?} and {old_name}={b:?} disagree: set one ({name})")
+        }
+        (a, b) => Ok(a.or(b)),
+    }
+}
+
+/// The PROXY listener must be reachable only by the tailscale sidecar: a
+/// loopback IPv4 address other than 127.0.0.1. Userspace tailscaled hands
+/// tailnet connections that `serve` does not take to 127.0.0.1 and ::1, and
+/// any other address is reachable from outside the pod; whoever reaches
+/// the listener writes the PROXY header and so picks who they are.
+pub fn check_ts_listen(addr: &str) -> anyhow::Result<()> {
+    let sa: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|e| anyhow::anyhow!("HERDR_TS_LISTEN {addr:?}: not ip:port ({e})"))?;
+    match sa.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_loopback() && ip != std::net::Ipv4Addr::LOCALHOST => {
+            Ok(())
+        }
+        ip => anyhow::bail!(
+            "HERDR_TS_LISTEN {addr}: {ip} can be reached by more than the tailscale sidecar \
+             (tailscaled forwards unserved tailnet ports to 127.0.0.1 and ::1); use another \
+             127.x address, e.g. {DEFAULT_TS_LISTEN}"
+        ),
+    }
 }
 
 impl ClusterConfig {
@@ -235,17 +298,34 @@ impl ClusterConfig {
             ),
             ClientAuthMode::Tailscale if a.client_listen.is_some() => anyhow::bail!(
                 "HERDR_CLIENT_LISTEN is an unauthenticated listener, only for --client-auth none; \
-                 tailnet clients come through HERDR_CLIENT_PROXY_LISTEN"
+                 tailnet clients come through HERDR_TS_LISTEN"
             ),
             ClientAuthMode::Tailscale if a.ts_capability.trim().is_empty() => anyhow::bail!(
                 "--client-auth tailscale needs HERDR_TS_CAPABILITY (the tailnet grant capability)"
             ),
             _ => {}
         }
+        let ts_listen = either_name(
+            "HERDR_TS_LISTEN",
+            a.ts_listen.clone(),
+            "HERDR_CLIENT_PROXY_LISTEN",
+            a.ts_listen_old.clone(),
+        )?
+        .unwrap_or_else(|| DEFAULT_TS_LISTEN.to_string());
+        let ts_socket = either_name(
+            "HERDR_TS_SOCKET",
+            a.ts_socket.clone(),
+            "HERDR_TS_LOCALAPI_SOCK",
+            a.ts_socket_old.clone(),
+        )?
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_TS_SOCKET));
+        if client_auth == ClientAuthMode::Tailscale {
+            check_ts_listen(&ts_listen)?;
+        }
         Ok(ClusterConfig {
             client_auth,
-            ts_listen: (client_auth == ClientAuthMode::Tailscale).then(|| a.ts_listen.clone()),
-            ts_socket: a.ts_socket.clone(),
+            ts_listen: (client_auth == ClientAuthMode::Tailscale).then_some(ts_listen),
+            ts_socket,
             ts_capability: a.ts_capability.trim().to_string(),
             max_sessions_per_user: a.max_sessions_per_user,
             audit_stdout: true,
@@ -284,6 +364,7 @@ impl ClusterConfig {
             admission_timeout: Duration::from_secs(a.admission_timeout_secs),
             orphan_after: Duration::from_secs(6),
             ls_timeout: Duration::from_secs(2),
+            follow_worker_sets: !a.no_k8s && cfg!(feature = "k8s"),
             scale: if a.no_k8s {
                 None
             } else {
@@ -330,7 +411,72 @@ impl ClusterConfig {
             admission_timeout: Duration::from_secs(5),
             orphan_after: Duration::from_secs(6),
             ls_timeout: Duration::from_secs(2),
+            follow_worker_sets: false,
             scale: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serve(args: &[&str]) -> ServeArgs {
+        let mut argv = vec!["herdr-cluster", "--ts-capability", "example.com/cap/herdr"];
+        argv.extend_from_slice(args);
+        Cli::try_parse_from(argv).unwrap().serve
+    }
+
+    #[test]
+    fn the_proxy_listener_is_never_one_tailscaled_forwards_to() {
+        for bad in [
+            "127.0.0.1:9479",
+            "0.0.0.0:9479",
+            "[::1]:9479",
+            "[::]:9479",
+            "10.42.0.7:9479",
+            "localhost:9479",
+        ] {
+            let e = ClusterConfig::from_args(serve(&["--ts-listen", bad]));
+            assert!(e.is_err(), "{bad} accepted");
+        }
+        let c = ClusterConfig::from_args(serve(&["--ts-listen", "127.0.0.3:9000"])).unwrap();
+        assert_eq!(c.ts_listen.as_deref(), Some("127.0.0.3:9000"));
+        // The default is safe.
+        let c = ClusterConfig::from_args(serve(&[])).unwrap();
+        assert_eq!(c.ts_listen.as_deref(), Some(DEFAULT_TS_LISTEN));
+        assert_eq!(c.ts_socket, PathBuf::from(DEFAULT_TS_SOCKET));
+        // `none` (dev) has no PROXY listener to check.
+        let c = ClusterConfig::from_args(serve(&[
+            "--no-k8s",
+            "--client-auth",
+            "none",
+            "--ts-listen",
+            "127.0.0.1:9479",
+        ]))
+        .unwrap();
+        assert_eq!(c.ts_listen, None);
+    }
+
+    #[test]
+    fn both_env_names_are_read_and_must_agree() {
+        assert_eq!(
+            either_name("A", None, "B", Some(1)).unwrap(),
+            Some(1),
+            "the older name alone"
+        );
+        assert_eq!(either_name("A", Some(2), "B", None).unwrap(), Some(2));
+        assert_eq!(either_name("A", Some(3), "B", Some(3)).unwrap(), Some(3));
+        assert!(either_name("A", Some(3), "B", Some(4)).is_err());
+        assert_eq!(either_name::<u8>("A", None, "B", None).unwrap(), None);
+        let c = ClusterConfig::from_args(serve(&[
+            "--client-proxy-listen-env",
+            "127.0.0.2:1",
+            "--ts-localapi-sock-env",
+            "/x.sock",
+        ]))
+        .unwrap();
+        assert_eq!(c.ts_listen.as_deref(), Some("127.0.0.2:1"));
+        assert_eq!(c.ts_socket, PathBuf::from("/x.sock"));
     }
 }
