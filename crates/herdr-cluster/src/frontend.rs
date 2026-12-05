@@ -162,6 +162,15 @@ pub struct Origin {
     pub caller_terminal: Option<String>,
 }
 
+impl Origin {
+    /// The caller's own terminal, `pod/tN`: the root of what it may reach.
+    pub fn root(&self) -> Option<String> {
+        self.caller_terminal
+            .as_deref()
+            .map(|t| hcwire::qualify(&self.pod, t))
+    }
+}
+
 impl Conn {
     fn alloc_channel(&self) -> u32 {
         self.next_channel.fetch_add(1, Ordering::SeqCst)
@@ -200,6 +209,11 @@ enum Reply {
 
 fn err(kind: &str, msg: impl Into<String>) -> Reply {
     Reply::Err(json!({"code": -32000, "message": msg.into(), "data": {"kind": kind}}))
+}
+
+/// An in-pod client asked for something outside its run tree.
+fn forbidden(msg: impl Into<String>) -> Reply {
+    err("forbidden", msg)
 }
 
 fn rpc_err(e: RpcError) -> Reply {
@@ -370,10 +384,16 @@ fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value
                 }
             }
         }
-        if let Some(origin) = &conn.origin {
-            from_pod(&conn.shared, origin, &mut params).await;
-        }
-        let reply = dispatch(&conn, &id, &method, params).await;
+        let reply = match &conn.origin {
+            Some(origin) => {
+                from_pod(&conn.shared, origin, &mut params).await;
+                match gate(&conn.shared, origin, &method, &mut params).await {
+                    Ok(()) => dispatch(&conn, &id, &method, params).await,
+                    Err(r) => r,
+                }
+            }
+            None => dispatch(&conn, &id, &method, params).await,
+        };
         let msg = match reply {
             Reply::Ok(mut r) => {
                 conn.outward(&mut r);
@@ -417,10 +437,8 @@ async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> 
         ),
         "machine.list" => Reply::Ok(machine_list(shared)),
         "templates.list" | "rpc.discover" => any_pod(shared, method, params).await,
-        "terminal.list" => terminal_list(shared, params).await,
-        "terminal.run" => {
-            terminal_run(shared, params, conn.origin.as_ref().map(|o| o.pod.as_str())).await
-        }
+        "terminal.list" => terminal_list(shared, params, conn.origin.as_ref()).await,
+        "terminal.run" => terminal_run(shared, params, conn.origin.as_ref()).await,
         "terminal.attach" => attach(conn, id, params).await,
         "events.subscribe" => subscribe(conn, id, params).await,
         "terminal.put_begin" => put_begin(conn, params).await,
@@ -462,7 +480,7 @@ async fn forward(shared: &Shared, pod: &str, method: &str, mut params: Value) ->
 ///
 /// hc names its caller by process id (`caller: "ppid:N"`), which the origin
 /// core would not honour on a forwarded connection; it becomes the terminal
-/// the agent found for the client. Callers, parents and `children_of` are
+/// the agent found for the client, whatever the client sent. Callers, parents and `children_of` are
 /// qualified with the origin pod, so they reach its core and
 /// [`drop_foreign_caller`] leaves them out anywhere else. A bare terminal
 /// reference (`t3`, or a name) means the origin pod's terminal when that pod
@@ -471,14 +489,14 @@ async fn from_pod(shared: &Shared, origin: &Origin, params: &mut Value) {
     let Some(obj) = params.as_object_mut() else {
         return;
     };
-    if let Some(Value::String(c)) = obj.get_mut("caller") {
-        if c.starts_with("ppid:") {
-            match &origin.caller_terminal {
-                Some(t) => *c = t.clone(),
-                None => {
-                    obj.remove("caller");
-                }
-            }
+    // The caller is whoever the agent found the client running in, never
+    // what the client says: it decides what the client may reach.
+    match &origin.caller_terminal {
+        Some(t) => {
+            obj.insert("caller".into(), Value::String(t.clone()));
+        }
+        None => {
+            obj.remove("caller");
         }
     }
     let origin = origin.pod.as_str();
@@ -504,6 +522,175 @@ async fn from_pod(shared: &Shared, origin: &Origin, params: &mut Value) {
             Value::String(hcwire::qualify(origin, &bare)),
         );
     }
+}
+
+/// What an in-pod `hc` may do: a session reaches its own terminal and the
+/// terminals descended from it (runs it, or they, started through the
+/// cluster), on any pod. It may start runs (they become its children), list
+/// (it sees its tree), and use `machine.exec`/`file.*`/`doc.*` on its own pod
+/// only (it has a shell there anyway). Everything else is refused.
+///
+/// On success, a terminal the call targets is rewritten to its `pod/tN`, so
+/// the handler routes exactly what was checked.
+async fn gate(
+    shared: &Shared,
+    origin: &Origin,
+    method: &str,
+    params: &mut Value,
+) -> Result<(), Reply> {
+    if !params.is_object() {
+        *params = json!({});
+    }
+    let root = origin.root();
+    let in_tree = |addr: &str| -> bool {
+        root.as_deref()
+            .is_some_and(|r| shared.store.in_tree(r, addr).unwrap_or(false))
+    };
+    // Resolve a reference and check it is in the tree; its `pod/tN` on success.
+    let check = |addr: String| async move {
+        let a = canonical(shared, &addr).await?;
+        if in_tree(&a) {
+            Ok(a)
+        } else {
+            Err(forbidden(format!(
+                "{addr} is outside this session's run tree: hc in a worker pod reaches only \
+                 its own terminal and the ones it started"
+            )))
+        }
+    };
+    match method {
+        "hello" | "server.status" | "machine.list" | "templates.list" | "rpc.discover"
+        | "terminal.list" => Ok(()),
+        // Bound to a transfer this connection began (checked at put_begin).
+        "terminal.put_chunk" | "terminal.put_finish" | "terminal.put_abort" => Ok(()),
+        "terminal.run" => {
+            if root.is_none() {
+                return Err(forbidden(
+                    "terminal.run from a worker pod needs a caller terminal; none was found \
+                     for this client",
+                ));
+            }
+            if let Some(p) = params.get("parent").and_then(Value::as_str) {
+                if !p.is_empty() {
+                    let p = check(p.to_string()).await?;
+                    params["parent"] = Value::String(p);
+                }
+            }
+            Ok(())
+        }
+        "events.subscribe" => {
+            for key in ["terminal", "children_of"] {
+                if let Some(t) = params.get(key).and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        let t = check(t.to_string()).await?;
+                        params[key] = Value::String(t);
+                    }
+                }
+            }
+            Ok(())
+        }
+        "machine.exec" | "file.read" | "file.write" | "file.edit" | "doc.get" | "doc.set" => {
+            match params.get("on").and_then(Value::as_str) {
+                Some(on) if on == origin.pod => Ok(()),
+                // Docs without `on` live in the cluster's own store.
+                None if method.starts_with("doc.") => Err(forbidden(format!(
+                    "{method} from a worker pod reaches only its own pod's documents: pass \
+                     on: {}",
+                    origin.pod
+                ))),
+                None => {
+                    params["on"] = Value::String(origin.pod.clone());
+                    Ok(())
+                }
+                Some(on) => Err(forbidden(format!(
+                    "{method} from a worker pod runs only on that pod ({}), not {on}",
+                    origin.pod
+                ))),
+            }
+        }
+        // Resume works from the records: the session's pod may be gone.
+        "cluster.resume" => {
+            let t = params
+                .get("terminal")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let mut found: Vec<String> = match shared.store.get(&t).ok().flatten() {
+                Some(s) => vec![s.session_id],
+                None => shared
+                    .store
+                    .find_all_by_name(&t)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| s.session_id)
+                    .collect(),
+            };
+            found.retain(|id| in_tree(id));
+            match found.as_slice() {
+                [id] => {
+                    params["terminal"] = Value::String(id.clone());
+                    Ok(())
+                }
+                [] => Err(forbidden(format!(
+                    "no session {t} in this session's run tree"
+                ))),
+                _ => Err(err("ambiguous", format!("{t} is ambiguous: use pod/tN"))),
+            }
+        }
+        m if m == "terminal.attach"
+            || m == "terminal.put_begin"
+            || ADDRESS_METHODS.contains(&m) =>
+        {
+            // `terminal.wait` without a terminal waits on the caller's children.
+            let target = params
+                .get("terminal")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .map(String::from);
+            match target {
+                Some(t) => {
+                    let t = check(t).await?;
+                    params["terminal"] = Value::String(t);
+                    Ok(())
+                }
+                None if root.is_some() => Ok(()),
+                None => Err(forbidden(
+                    "name a terminal: no caller terminal was found for this client",
+                )),
+            }
+        }
+        _ => Err(forbidden(format!(
+            "{method} is not available to hc in a worker pod"
+        ))),
+    }
+}
+
+/// A terminal reference as `pod/tN`, the key the cluster's records use.
+async fn canonical(shared: &Shared, addr: &str) -> Result<String, Reply> {
+    let (pod, local) = resolve(shared, addr).await?;
+    if is_local_address(&local) {
+        return Ok(hcwire::qualify(&pod, &local));
+    }
+    // `pod/name`: ask that pod which terminal the name is.
+    let t = tokio::time::timeout(
+        shared.cfg.ls_timeout,
+        upstream::call(shared, &pod, "terminal.get", json!({"terminal": local})),
+    )
+    .await;
+    match t {
+        Ok(Ok(t)) => match t.get("address").and_then(Value::as_str) {
+            Some(a) if is_local_address(a) => Ok(hcwire::qualify(&pod, a)),
+            _ => Err(err("not_found", format!("no terminal {addr}"))),
+        },
+        Ok(Err(e)) => Err(rpc_err(e)),
+        Err(_) => Err(err("unavailable", format!("{pod} did not answer in time"))),
+    }
+}
+
+/// `t7`: a core's own address for a terminal (anything else is a name).
+fn is_local_address(a: &str) -> bool {
+    a.strip_prefix('t')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A caller (or named parent) in another pod cannot be a parent here; leave
@@ -537,15 +724,29 @@ async fn resolve(shared: &Shared, addr: &str) -> Result<(String, String), Reply>
         }
         return Err(err("machine_unknown", format!("no worker named {pod}")));
     }
-    if let Ok(Some(s)) = shared.store.find_by_name(addr) {
-        if shared.registry.contains(&s.pod_name) {
+    // A name the cluster has on record, on a pod that is up.
+    let mut known: Vec<(String, String)> = shared
+        .store
+        .find_all_by_name(addr)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| shared.registry.contains(&s.pod_name))
+        .map(|s| {
             let local = s
                 .session_id
                 .split_once('/')
                 .map(|x| x.1.to_string())
                 .unwrap_or(s.session_id.clone());
-            return Ok((s.pod_name, local));
-        }
+            (s.pod_name, local)
+        })
+        .collect();
+    known.sort();
+    known.dedup();
+    if known.len() == 1 {
+        return Ok(known.remove(0));
+    }
+    if known.len() > 1 {
+        return Err(ambiguous(addr, &known));
     }
     // Ask every pod.
     let pods = shared.registry.pod_names();
@@ -563,18 +764,30 @@ async fn resolve(shared: &Shared, addr: &str) -> Result<(String, String), Reply>
             _ => None,
         }
     });
-    match futures::future::join_all(lookups)
+    let mut found: Vec<(String, String)> = futures::future::join_all(lookups)
         .await
         .into_iter()
         .flatten()
-        .next()
-    {
-        Some(found) => Ok(found),
-        None => Err(err(
+        .collect();
+    match found.len() {
+        0 => Err(err(
             "not_found",
             format!("no terminal {addr} on any worker"),
         )),
+        1 => Ok(found.remove(0)),
+        // Two pods answer to the same name: picking one would let a pod
+        // capture calls meant for another by taking a name first.
+        _ => Err(ambiguous(addr, &found)),
     }
+}
+
+fn ambiguous(addr: &str, found: &[(String, String)]) -> Reply {
+    let options: Vec<String> = found.iter().map(|(p, l)| hcwire::qualify(p, l)).collect();
+    Reply::Err(json!({
+        "code": -32000,
+        "message": format!("{addr} is ambiguous: use pod/tN ({})", options.join(", ")),
+        "data": {"kind": "ambiguous", "candidates": options},
+    }))
 }
 
 async fn address_call(shared: &Shared, method: &str, mut params: Value) -> Reply {
@@ -667,6 +880,10 @@ async fn on_pod(shared: &Shared, method: &str, mut params: Value, local_docs: bo
     }
 }
 
+/// Documents the cluster keeps for itself (its core id); clients may read
+/// them but not write them.
+pub const RESERVED_DOC_PREFIX: &str = "__herdr_cluster/";
+
 fn local_doc(shared: &Shared, method: &str, params: &Value) -> Reply {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return err("usage", "name is required");
@@ -676,6 +893,12 @@ fn local_doc(shared: &Shared, method: &str, params: &Value) -> Reply {
             Ok((value, version)) => Reply::Ok(json!({"value": value, "version": version})),
             Err(e) => err("internal", e.to_string()),
         };
+    }
+    if name.starts_with(RESERVED_DOC_PREFIX) {
+        return err(
+            "refused",
+            format!("documents under {RESERVED_DOC_PREFIX} belong to herdr-cluster"),
+        );
     }
     let value = params.get("value").cloned().unwrap_or(Value::Null);
     if value.to_string().len() > 1024 * 1024 {
@@ -774,7 +997,7 @@ fn cluster_status(shared: &Shared) -> Value {
 // ---------------------------------------------------------------------------
 // terminal.list
 
-async fn terminal_list(shared: &Shared, params: Value) -> Reply {
+async fn terminal_list(shared: &Shared, params: Value, origin: Option<&Origin>) -> Reply {
     let pods = shared.registry.pod_names();
     let calls = pods.iter().map(|pod| {
         let params = params.clone();
@@ -829,6 +1052,15 @@ async fn terminal_list(shared: &Shared, params: Value) -> Reply {
             }
         }
     }
+    if let Some(o) = origin {
+        // An in-pod client sees its own run tree.
+        let root = o.root();
+        terminals.retain(|t| {
+            let a = t.get("address").and_then(Value::as_str).unwrap_or("");
+            root.as_deref()
+                .is_some_and(|r| shared.store.in_tree(r, a).unwrap_or(false))
+        });
+    }
     Reply::Ok(json!({"terminals": terminals, "hidden_finished": hidden, "machines": machines}))
 }
 
@@ -875,54 +1107,99 @@ fn run_request(params: &Value) -> RunRequest {
 /// `Co-authored-by` trailer.
 pub const STARTED_BY_LABEL: &str = "started-by";
 
-/// A run without `started-by` inherits its caller's, so sub-agents an agent
-/// starts credit the same person. Then the label, if any, goes into the
-/// session's environment.
-async fn started_by(shared: &Shared, params: &mut Value) {
-    let obj = params.as_object_mut().expect("object");
-    let own = obj
-        .get("labels")
-        .and_then(|l| l.get(STARTED_BY_LABEL))
-        .and_then(Value::as_str)
-        .map(String::from);
-    let who = match own {
-        Some(w) => Some(w),
-        None => match obj
-            .get("caller")
-            .and_then(Value::as_str)
-            .and_then(split_address)
-        {
-            // Only a caller on a worker (pod/tN) can be looked up.
-            Some((pod, local)) if shared.registry.contains(pod) && !local.starts_with("ppid:") => {
-                let t =
-                    upstream::call(shared, pod, "terminal.get", json!({"terminal": local})).await;
-                let w = t
-                    .ok()
-                    .and_then(|t| t["labels"][STARTED_BY_LABEL].as_str().map(String::from));
-                if let Some(w) = &w {
-                    let labels = obj.entry("labels").or_insert_with(|| json!({}));
-                    if let Some(l) = labels.as_object_mut() {
-                        l.insert(STARTED_BY_LABEL.into(), Value::String(w.clone()));
-                    }
-                }
-                w
-            }
-            _ => None,
-        },
+/// Whether `who` reads `Name <email>` on one line.
+pub fn valid_started_by(who: &str) -> bool {
+    let Some(rest) = who.strip_suffix('>') else {
+        return false;
     };
-    if let Some(w) = who.filter(|w| !w.trim().is_empty()) {
-        let env = obj.entry("env").or_insert_with(|| json!({}));
-        if let Some(e) = env.as_object_mut() {
-            e.insert("HERDR_STARTED_BY".into(), Value::String(w));
-        }
-    }
+    let Some((name, email)) = rest.split_once(" <") else {
+        return false;
+    };
+    let bad = |c: char| c.is_control() || c == '<' || c == '>';
+    who.len() <= 256
+        && !name.trim().is_empty()
+        && !name.chars().any(bad)
+        && !email.chars().any(|c| bad(c) || c.is_whitespace())
+        && email
+            .split_once('@')
+            .is_some_and(|(u, d)| !u.is_empty() && !d.is_empty() && !d.contains('@'))
 }
 
-async fn terminal_run(shared: &Shared, mut params: Value, origin: Option<&str>) -> Reply {
+/// Who a run is for. A client on the client listener may name someone
+/// (`labels.started-by`, checked for `Name <email>`). A run without one, and
+/// every run from an in-pod `hc`, inherits its caller's, as the cluster
+/// recorded it when that caller was started: a pod cannot make it up. The
+/// result is set as the label and as `HERDR_STARTED_BY`.
+fn started_by(
+    shared: &Shared,
+    params: &mut Value,
+    from_pod: bool,
+) -> Result<Option<String>, Reply> {
+    let obj = params.as_object_mut().expect("object");
+    let own = if from_pod {
+        None
+    } else {
+        obj.get("labels")
+            .and_then(|l| l.get(STARTED_BY_LABEL))
+            .and_then(Value::as_str)
+            .filter(|w| !w.trim().is_empty())
+            .map(String::from)
+    };
+    if let Some(w) = &own {
+        if !valid_started_by(w) {
+            return Err(err(
+                "usage",
+                format!("{STARTED_BY_LABEL} must be one line: Name <email>, not {w:?}"),
+            ));
+        }
+    }
+    let who = own.or_else(|| {
+        let caller = obj.get("caller").and_then(Value::as_str)?;
+        split_address(caller)?;
+        shared
+            .store
+            .get(caller)
+            .ok()
+            .flatten()
+            .and_then(|s| s.started_by)
+            .filter(|w| valid_started_by(w))
+    });
+    // Nothing the client sent stands in for the cluster's answer.
+    if let Some(l) = obj.get_mut("labels").and_then(Value::as_object_mut) {
+        l.remove(STARTED_BY_LABEL);
+    }
+    if let Some(e) = obj.get_mut("env").and_then(Value::as_object_mut) {
+        if from_pod {
+            e.remove("HERDR_STARTED_BY");
+        }
+    }
+    if let Some(w) = &who {
+        let labels = obj.entry("labels").or_insert_with(|| json!({}));
+        if let Some(l) = labels.as_object_mut() {
+            l.insert(STARTED_BY_LABEL.into(), Value::String(w.clone()));
+        }
+        let env = obj.entry("env").or_insert_with(|| json!({}));
+        if let Some(e) = env.as_object_mut() {
+            e.insert("HERDR_STARTED_BY".into(), Value::String(w.clone()));
+        }
+    }
+    Ok(who)
+}
+
+async fn terminal_run(shared: &Shared, mut params: Value, from: Option<&Origin>) -> Reply {
     if !params.is_object() {
         params = json!({});
     }
-    started_by(shared, &mut params).await;
+    let who = match started_by(shared, &mut params, from.is_some()) {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    // A run from inside a pod becomes a child of the terminal it came from.
+    let lineage = Lineage {
+        parent: from.and_then(Origin::root),
+        started_by: who,
+    };
+    let origin = from.map(|o| o.pod.as_str());
     // `on` pins a pod. hc's CLI cannot pass a nested `--on k3s/herdr-worker-1`
     // through a front core, so `--label herdr-cluster/on=herdr-worker-1` does the same.
     let on = params
@@ -969,12 +1246,22 @@ async fn terminal_run(shared: &Shared, mut params: Value, origin: Option<&str>) 
         }
     };
     let pod = reservation.pod.clone();
-    tracing::info!(%pod, argv = ?params.get("argv"), "placing terminal.run");
-    run_on(shared, &pod, params).await
+    // The program, not its arguments: those can hold prompts and secrets.
+    tracing::info!(%pod, program = ?params.pointer("/argv/0"), "placing terminal.run");
+    tracing::debug!(%pod, argv = ?params.get("argv"), "terminal.run argv");
+    run_on(shared, &pod, params, lineage).await
+}
+
+/// What the cluster records about a new terminal's origin.
+#[derive(Debug, Default, Clone)]
+struct Lineage {
+    /// The terminal that started it (`pod/tN`).
+    parent: Option<String>,
+    started_by: Option<String>,
 }
 
 /// `terminal.run` on a chosen pod; records the session in the WAL.
-async fn run_on(shared: &Shared, pod: &str, mut params: Value) -> Reply {
+async fn run_on(shared: &Shared, pod: &str, mut params: Value, lineage: Lineage) -> Reply {
     localize_params(&mut params, pod);
     drop_foreign_caller(shared, &mut params, pod);
     let raw = match upstream::call_raw(shared, pod, "terminal.run", params).await {
@@ -987,7 +1274,13 @@ async fn run_on(shared: &Shared, pod: &str, mut params: Value) -> Reply {
                 .registry
                 .with_pod(pod, |p| p.repos.clone())
                 .unwrap_or_default();
-            if let Err(e) = agents::record(shared, pod, &rs, &repos) {
+            let id = hcwire::qualify(pod, &rs.address);
+            let res = agents::record(shared, pod, &rs, &repos).and_then(|_| {
+                shared
+                    .store
+                    .set_lineage(&id, lineage.parent, lineage.started_by)
+            });
+            if let Err(e) = res {
                 tracing::error!("store: {e}");
             }
         }
@@ -1127,6 +1420,9 @@ async fn attach(conn: &Arc<Conn>, id: &Value, mut params: Value) -> Reply {
 // ---------------------------------------------------------------------------
 // events.subscribe
 
+/// Whether an event about this terminal address may reach the client.
+type Visible = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+
 async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
     let shared = conn.shared.clone();
     let framed = conn.framed.load(Ordering::SeqCst);
@@ -1144,12 +1440,25 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
         None => shared.registry.pod_names(),
     };
 
+    // An in-pod client hears only about its own run tree.
+    let visible: Option<Visible> = conn.origin.as_ref().map(|o| {
+        let root = o.root();
+        let shared = shared.clone();
+        Arc::new(move |t: &Value| {
+            let addr = t.as_str().unwrap_or("");
+            root.as_deref()
+                .is_some_and(|r| shared.store.in_tree(r, addr).unwrap_or(false))
+        }) as Visible
+    });
     let seq = Arc::new(AtomicU64::new(0));
     let mut terminals = Vec::new();
     let mut clients = Vec::new();
     for pod in &pods {
         match open_subscription(&shared, pod, &params).await {
-            Ok((snapshot, client)) => {
+            Ok((mut snapshot, client)) => {
+                if let Some(v) = &visible {
+                    snapshot.retain(|t| v(&t["address"]));
+                }
                 terminals.extend(snapshot);
                 clients.push((pod.clone(), client));
             }
@@ -1234,6 +1543,7 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
         loop {
             let msg = tokio::select! {
                 ev = ev_rx.recv() => match ev {
+                    Some((_, msg)) if visible.as_ref().is_some_and(|v| !v(&msg["params"]["terminal"])) => continue,
                     Some((_, mut msg)) => {
                         let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
                         if let Some(p) = msg.get_mut("params") {
@@ -1396,6 +1706,31 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// A remote `git clone` may be given: https or ssh (`ssh://`, `user@host:path`),
+/// and nothing git would read as an option or a transport helper.
+pub fn safe_clone_remote(r: &str) -> bool {
+    if r.starts_with('-') || r.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if let Some(rest) = r
+        .strip_prefix("https://")
+        .or_else(|| r.strip_prefix("ssh://"))
+    {
+        return !rest.is_empty() && !rest.starts_with('-');
+    }
+    // scp-like `git@github.com:o/app.git`: user@host before the first ':'.
+    match r.split_once(':') {
+        Some((userhost, path)) => {
+            !path.is_empty()
+                && !userhost.contains('/')
+                && userhost
+                    .split_once('@')
+                    .is_some_and(|(u, h)| !u.is_empty() && !h.is_empty() && !h.starts_with('-'))
+        }
+        None => false,
+    }
+}
+
 async fn resume(shared: &Shared, params: Value) -> Reply {
     let Some(target) = params.get("terminal").and_then(Value::as_str) else {
         return err("usage", "terminal is required");
@@ -1463,8 +1798,16 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
     let relocated = pod != s.pod_name;
     if relocated {
         if let Some(remote) = &s.repo_remote {
+            // The remote comes from a pod's workspace scan and runs on another
+            // pod: only plain https/ssh remotes, and never as an option.
+            if !safe_clone_remote(remote) {
+                return err(
+                    "refused",
+                    format!("not cloning {remote:?}: only https:// and ssh remotes are relocated"),
+                );
+            }
             let line = format!(
-                "test -d {cwd} || {{ mkdir -p \"$(dirname {cwd})\" && git clone {remote} {cwd}; }}",
+                "test -d {cwd} || {{ mkdir -p -- \"$(dirname -- {cwd})\" && git clone -- {remote} {cwd}; }}",
                 cwd = shell_quote(&s.cwd),
                 remote = shell_quote(remote)
             );
@@ -1487,15 +1830,27 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
     if let Some(n) = &s.name {
         run["name"] = json!(n);
     }
-    let mut reply = run_on(shared, &pod, run.clone()).await;
+    if let Some(w) = &s.started_by {
+        run["labels"] = json!({STARTED_BY_LABEL: w});
+        run["env"] = json!({"HERDR_STARTED_BY": w});
+    }
+    // The new session takes the old one's place in its run tree.
+    let lineage = Lineage {
+        parent: s.parent.clone(),
+        started_by: s.started_by.clone(),
+    };
+    let mut reply = run_on(shared, &pod, run.clone(), lineage.clone()).await;
     if let Reply::Raw(raw) = &reply {
         if raw.pointer("/error/data/kind").and_then(Value::as_str) == Some("name_taken") {
             run.as_object_mut().expect("object").remove("name");
-            reply = run_on(shared, &pod, run).await;
+            reply = run_on(shared, &pod, run, lineage).await;
         }
     }
     match reply {
         Reply::Raw(raw) if raw.get("error").is_none() => {
+            if let Some(new) = raw.pointer("/result/address").and_then(Value::as_str) {
+                let _ = shared.store.adopt_children(&s.session_id, new);
+            }
             let _ = shared.store.remove(&s.session_id);
             let t = raw.get("result").cloned().unwrap_or(Value::Null);
             Reply::Ok(json!({
@@ -1512,6 +1867,46 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn started_by_format() {
+        assert!(valid_started_by("Ty Coles <ty@example.com>"));
+        for bad in [
+            "ty@example.com",
+            "Ty <ty@example.com",
+            "Ty <ty example@x.com>",
+            "Ty\nCo-authored-by: X <x@y.z> <ty@example.com>",
+            " <ty@example.com>",
+            "Ty <ty@>",
+            "Ty <a@b@c>",
+        ] {
+            assert!(!valid_started_by(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn clone_remotes() {
+        for ok in [
+            "https://github.com/o/app.git",
+            "ssh://git@github.com/o/app.git",
+            "git@github.com:o/app.git",
+        ] {
+            assert!(safe_clone_remote(ok), "{ok}");
+        }
+        for bad in [
+            "--upload-pack=touch /tmp/x",
+            "-u",
+            "ext::sh -c touch% /tmp/x",
+            "file:///etc",
+            "/srv/repo",
+            "git://host/repo",
+            "http://host/repo",
+            "host:path",
+            "https://-oProxyCommand=x",
+        ] {
+            assert!(!safe_clone_remote(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn quoting() {
@@ -1531,6 +1926,9 @@ mod tests {
             state: SessionState::Orphaned,
             created_at: 1,
             updated_at: 2,
+            parent: None,
+            started_by: None,
+            core_created_ms: 0,
         };
         let t = orphan_terminal(&s);
         for k in [

@@ -133,27 +133,139 @@ async fn runs_stay_on_their_pod_and_bare_names_mean_this_pod() {
     )
     .await;
     assert_eq!(ok(&r)["text"], "screen of t2");
-    // A qualified address still reaches the other pod.
+    // w1's t1 is not this session's: a qualified address does not reach it.
     let r = hc(&w0.sock, "terminal.get", json!({"terminal": "w1/t1"})).await;
-    assert_eq!(ok(&r)["address"], "w1/t1");
+    assert_eq!(r["error"]["data"]["kind"], "forbidden", "{r}");
 
-    // The listing is cluster-wide.
+    // The listing shows this session's own run tree.
     let r = hc(
         &w0.sock,
         "terminal.list",
         json!({"all": false, "labels": {}}),
     )
     .await;
-    let addrs: Vec<&str> = ok(&r)["terminals"]
+    assert_eq!(addresses(&r), ["w0/t1", "w0/t2"]);
+}
+
+fn addresses(r: &Value) -> Vec<String> {
+    let mut a: Vec<String> = ok(r)["terminals"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|t| t["address"].as_str())
+        .filter_map(|t| t["address"].as_str().map(String::from))
         .collect();
-    assert!(
-        addrs.contains(&"w0/t1") && addrs.contains(&"w1/t1"),
-        "{addrs:?}"
+    a.sort();
+    a
+}
+
+/// The terminal this test's hc calls come from: `pod`'s `addr` runs as
+/// this process, so the agent finds it by walking up from the client's pid.
+fn caller_here(core: &MockCore, addr: &str, name: &str) {
+    core.terminals.lock().unwrap().push(json!({
+        "address": addr, "name": name, "argv": ["claude"], "cwd": "/workspace/app",
+        "state": "live", "pid": std::process::id(), "parent": null, "created_ms": 1,
+    }));
+}
+
+/// In-pod `hc` reaches its own run tree and nothing else: not another
+/// session's terminals (on this pod or another), not other pods' machines,
+/// not the cluster's documents. The children it starts, wherever they land,
+/// stay reachable, also after the cluster restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_pod_hc_reaches_only_its_own_run_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cluster(&dir).await;
+    let w0 = worker(&c, "w0", 0.2).await;
+    let _w1 = worker(&c, "w1", 0.1).await;
+    until_ready(&c, &["w0", "w1"]).await;
+
+    // Someone else's work: a laptop runs w1/t1 and w0/t1.
+    let mut laptop = Client::connect(c.client_addr.unwrap()).await;
+    ok(&laptop
+        .call(
+            "terminal.run",
+            json!({"argv": ["bash"], "on": "w1", "name": "secret"}),
+        )
+        .await);
+    ok(&laptop
+        .call(
+            "terminal.run",
+            json!({"argv": ["bash"], "on": "w0", "name": "neighbour"}),
+        )
+        .await);
+    // This session is w0/t2.
+    caller_here(&w0.core, "t2", "orch");
+
+    // Its child spills to w1 (pinned), and that child's child is in the tree too.
+    let r = hc(
+        &w0.sock,
+        "terminal.run",
+        json!({"argv": ["claude"], "caller": "ppid:1", "on": "w1", "name": "kid"}),
+    )
+    .await;
+    assert_eq!(ok(&r)["address"], "w1/t2");
+
+    // Reaches itself and its child, by address or name.
+    for t in ["t2", "orch", "w1/t2", "kid"] {
+        let r = hc(&w0.sock, "terminal.read", json!({"terminal": t})).await;
+        assert!(r.get("result").is_some(), "{t}: {r}");
+    }
+    // Not the neighbours, however named; caller cannot be forged either.
+    for (method, params) in [
+        ("terminal.read", json!({"terminal": "w1/t1"})),
+        ("terminal.read", json!({"terminal": "secret"})),
+        (
+            "terminal.send",
+            json!({"terminal": "neighbour", "text": "rm -rf /"}),
+        ),
+        (
+            "terminal.keys",
+            json!({"terminal": "w0/t1", "keys": ["C-c"]}),
+        ),
+        ("terminal.kill", json!({"terminal": "t1"})),
+        (
+            "terminal.read",
+            json!({"terminal": "w1/t1", "caller": "w1/t1"}),
+        ),
+        ("terminal.run", json!({"argv": ["x"], "parent": "w1/t1"})),
+        ("events.subscribe", json!({"terminal": "w1/t1"})),
+        ("cluster.resume", json!({"terminal": "w1/t1"})),
+        ("cluster.status", json!({})),
+        ("machine.exec", json!({"argv": ["id"], "on": "w1"})),
+        ("file.read", json!({"path": "/etc/passwd", "on": "w1"})),
+        ("doc.set", json!({"name": "ui", "value": 1})),
+        ("doc.get", json!({"name": "ui"})),
+    ] {
+        let r = hc(&w0.sock, method, params.clone()).await;
+        assert_eq!(
+            r["error"]["data"]["kind"], "forbidden",
+            "{method} {params}: {r}"
+        );
+    }
+    // Its own pod's machine is fine (it has a shell there), `on` or not.
+    let r = hc(&w0.sock, "machine.exec", json!({"argv": ["id"]})).await;
+    assert_eq!(ok(&r)["code"], 0);
+    let r = hc(
+        &w0.sock,
+        "machine.exec",
+        json!({"argv": ["id"], "on": "w0"}),
+    )
+    .await;
+    assert_eq!(ok(&r)["code"], 0);
+
+    // The listing is its tree; the laptop still sees everything.
+    let r = hc(&w0.sock, "terminal.list", json!({})).await;
+    assert_eq!(addresses(&r), ["w0/t2", "w1/t2"]);
+    let r = laptop.call("terminal.list", json!({})).await;
+    assert_eq!(addresses(&r), ["w0/t1", "w0/t2", "w1/t1", "w1/t2"]);
+
+    // The lineage is in the WAL (redb), so it outlives a cluster restart.
+    let s = &c.shared.store;
+    assert_eq!(
+        s.get("w1/t2").unwrap().unwrap().parent.as_deref(),
+        Some("w0/t2")
     );
+    assert!(!s.in_tree("w0/t2", "w1/t1").unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -164,10 +276,11 @@ async fn a_full_pod_spills_to_the_scheduler_without_its_caller() {
     let w0 = worker(&c, "w0", 0.95).await;
     let w1 = worker(&c, "w1", 0.1).await;
     until_ready(&c, &["w0", "w1"]).await;
+    caller_here(&w0.core, "t1", "orch");
 
     let r = hc(&w0.sock, "terminal.run", run_params("kid")).await;
     assert_eq!(ok(&r)["address"], "w1/t1");
-    assert!(w0.core.terminals.lock().unwrap().is_empty());
+    assert_eq!(w0.core.terminals.lock().unwrap().len(), 1);
     // w0's caller means nothing on w1: the child starts without a parent.
     let t = w1.core.terminals.lock().unwrap()[0].clone();
     assert_eq!(t["parent"], Value::Null);
@@ -204,11 +317,31 @@ async fn started_by_reaches_the_session_and_its_sub_agents() {
     assert_eq!(t2["labels"]["started-by"], who);
     assert_eq!(t2["env"]["HERDR_STARTED_BY"], who);
 
+    // A sub-agent cannot name someone else: the label and variable it sends
+    // are replaced by its caller's.
+    let mut forged = run_params("forged");
+    forged["labels"] = json!({"started-by": "Mallory <m@evil.example>"});
+    forged["env"] = json!({"HERDR_STARTED_BY": "Mallory <m@evil.example>"});
+    let r = hc(&w0.sock, "terminal.run", forged).await;
+    assert_eq!(ok(&r)["address"], "w0/t3");
+    let t = w0.core.terminals.lock().unwrap()[2].clone();
+    assert_eq!(t["labels"]["started-by"], who);
+    assert_eq!(t["env"]["HERDR_STARTED_BY"], who);
+
+    // A label that is not `Name <email>` on one line is refused.
+    let r = client
+        .call(
+            "terminal.run",
+            json!({"argv": ["claude"], "labels": {"started-by": "Ty\nCo-authored-by: X <x@y.z>"}}),
+        )
+        .await;
+    assert_eq!(r["error"]["data"]["kind"], "usage", "{r}");
+
     // Nobody named: no variable, so no co-author.
     let r = client
         .call("terminal.run", json!({"argv": ["claude"]}))
         .await;
-    let t3 = w0.core.terminals.lock().unwrap()[2].clone();
+    let t3 = w0.core.terminals.lock().unwrap()[3].clone();
     assert!(
         ok(&r).is_object() && t3["env"].get("HERDR_STARTED_BY").is_none(),
         "{t3}"
