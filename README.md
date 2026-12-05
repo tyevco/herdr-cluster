@@ -61,13 +61,15 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.resume","params":{"term
   so a new pod would wait too. Pods without the annotation are unaffected.
   `cluster.status` shows each pod's `account`.
 * `get/read/send/wait/keys/kill/rm/keep/label/interrupt/put`: `pod/tN` is routed to
-  that pod. A bare name is looked up in the WAL, then on every pod.
+  that pod. A bare name is looked up in the WAL, then on every pod. A name (or
+  `tN`) that more than one pod answers to is refused as `ambiguous`; use `pod/tN`.
 * `terminal.attach` (framed): one private upstream per attach. Channel ids are
   rewritten both ways, and payloads (PTY bytes, RESIZE, CREDIT) are never parsed.
 * `events.subscribe`: per-pod subscriptions merged under one `seq`. Pods that
   connect later join the stream.
 * `machine.exec`, `file.*`: need `on: <pod>`. `doc.*` without `on` is stored in
-  the cluster's redb.
+  the cluster's redb; names under `__herdr_cluster/` are the cluster's own and
+  refused to `doc.set`.
 * A core dialing in (`hello.calls_you = "k3s"`) gets `k3s/pod/tN` addresses. hc
   does not re-prefix addresses that already contain a `/`.
 
@@ -75,7 +77,8 @@ Sessions on a lost pod (connection drop or 6 s without a heartbeat) are marked
 `Orphaned`. When the pod's agent returns, the next sync marks the sessions still
 alive as `Running`. `cluster.resume` reattaches if the session is still live,
 re-runs the command on the original pod (same PVC), or with `allow_relocate`
-clones `repo_remote` on another pod and runs it there.
+clones `repo_remote` on another pod and runs it there. Only `https://` and ssh
+remotes (`ssh://`, `user@host:path`) are cloned, always after `--`.
 
 Scale-down considers only the highest ordinal (`herdr-worker-N`). That pod must be
 idle with no pending placements, and cluster memory must be under 35%. The cluster
@@ -85,7 +88,8 @@ pod is still idle, and only then lowers `replicas`.
 ## `hc` inside a worker pod
 
 A session on a pod that runs `hc` (an orchestrator starting sub-agents, say)
-reaches the whole cluster, not only its own pod's core:
+reaches its own **run tree** across the cluster: its terminal and the
+terminals it, or they, started through the cluster, on any pod.
 
 ```
 hc (in a terminal) ─► hc shim ─► herdr-agent /run/herdr/hc.sock
@@ -101,6 +105,24 @@ hc (in a terminal) ─► hc shim ─► herdr-agent /run/herdr/hc.sock
   filters, and is scheduled like any other run when it doesn't.
 * **Bare references:** `t3` or a name means this pod's terminal when it has
   one; otherwise the usual cluster-wide lookup. Answers use `pod/tN`.
+* **Run tree:** every `terminal.run` from a pod records its caller as the new
+  terminal's parent in the WAL (so it survives a cluster restart). A session
+  may then `get/read/send/wait/keys/kill/rm/attach/put/resume` only terminals
+  in its tree, and its `terminal.list` and `events.subscribe` show only its
+  tree. It may run new terminals anywhere (they become its children) and use
+  `machine.exec`/`file.*`/`doc.*` on its own pod (`on` defaults to it). The
+  cluster's documents, other pods' machines, `cluster.status` and anything
+  else are refused with `data.kind: "forbidden"`. When a terminal in the
+  middle of a tree is removed, its children move up to its parent; a resumed
+  session takes its predecessor's place. A terminal started on the pod's core
+  directly (`HC_LOCAL=1`) is not in anyone's tree. The trust unit is the pod:
+  a session can already drive any terminal on its own pod through the local
+  core, so this boundary is about other pods.
+* **Caller and started-by:** the caller is always the terminal the agent found
+  for the client, whatever the client sends. `started-by` (and
+  `HERDR_STARTED_BY`) is inherited from the caller as the cluster recorded it
+  at run time; a label or variable the pod sends is dropped. Outside a pod the
+  label must be one line, `Name <email>`.
 * **Parent links:** hc names its caller `ppid:N` on a foreign socket, and a core
   only honours that from inside the caller's process tree. The agent maps the
   client's pid (from the socket) up its parents to the terminal that runs it
