@@ -189,6 +189,15 @@ impl Registry {
     }
 
     /// Remove `pod` if `conn_id` is still its current connection. Returns true if removed.
+    /// Whether `conn_id` is still `pod`'s connection.
+    pub fn is_current(&self, pod: &str, conn_id: u64) -> bool {
+        self.pods
+            .read()
+            .expect("registry lock")
+            .get(pod)
+            .is_some_and(|p| p.conn_id == conn_id)
+    }
+
     pub fn remove(&self, pod: &str, conn_id: u64) -> bool {
         let mut pods = self.pods.write().expect("registry lock");
         let current = pods.get(pod).map(|p| p.conn_id == conn_id).unwrap_or(false);
