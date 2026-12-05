@@ -94,7 +94,21 @@ async fn setup_with(
         owner_set("alice", "alice@example.com", 1),
         owner_set("bob", "bob@example.com", 1),
     ]);
+    // cluster-swap has leased each of them an account of their own.
+    for p in [A_POD, B_POD] {
+        leased(&c, p);
+    }
     (c, ts)
+}
+
+fn leased(c: &herdr_cluster::Running, pod: &str) {
+    c.shared.registry.set_account(
+        pod,
+        Some(herdr_cluster::registry::AccountState {
+            healthy: true,
+            account: Some(format!("{pod}-seat")),
+        }),
+    );
 }
 
 async fn person(c: &herdr_cluster::Running, src: &str) -> Client {
@@ -807,4 +821,152 @@ async fn the_admission_switch_survives_a_restart() {
     assert_eq!(ok(&r)["open"], false, "{r}");
     let r = bob.call("terminal.run", json!({"argv": ["bash"]})).await;
     assert_eq!(kind(&r), "closed", "{r}");
+}
+
+fn scale_cfg() -> herdr_cluster::k8s::ScaleConfig {
+    use std::time::Duration;
+    herdr_cluster::k8s::ScaleConfig {
+        namespace: "herdr".into(),
+        statefulset: "herdr-worker".into(),
+        min_replicas: 1,
+        max_replicas: 4,
+        cooldown: Duration::from_secs(30),
+        scale_down_every: Duration::from_secs(3600),
+        scale_down_mem: 0.35,
+        drain_grace: Duration::from_millis(1500),
+        owner_idle: Duration::ZERO,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owned_legacy_set_still_scales_up_for_its_owner() {
+    use herdr_cluster::k8s::{MemScaler, Scaler};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let scaler = Arc::new(MemScaler::new(1));
+    let sc = scale_cfg();
+    let (c, _ts) = setup_with(
+        &dir,
+        3,
+        move |cfg| {
+            cfg.scale = Some(sc);
+            cfg.sched.max_sessions = 1;
+            cfg.admission_timeout = std::time::Duration::from_secs(20);
+        },
+        Some(scaler.clone() as Arc<dyn Scaler>),
+    )
+    .await;
+    // The legacy set has become Alice's own (label and annotation added).
+    c.shared.registry.set_worker_sets(vec![WorkerSet {
+        name: "herdr-worker".into(),
+        owner: Some("alice@example.com".into()),
+        slug: Some("alice".into()),
+        replicas: Some(1),
+    }]);
+    let _l = worker(&c, L_POD).await;
+    until_ready(&c, L_POD).await;
+    let mut alice = person(&c, ALICE).await;
+    let first = ok(&alice.call("terminal.run", json!({"argv": ["bash"]})).await)["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(first.starts_with(L_POD), "{first}");
+    // Her pod is full: the next run waits, and the legacy set grows for it.
+    let ts_addr = c.ts_addr.unwrap();
+    let _pending = tokio::spawn(async move {
+        let (mut alice, _) = Client::connect_tailnet(ts_addr, ALICE.parse().unwrap()).await;
+        alice.call("terminal.run", json!({"argv": ["bash"]})).await
+    });
+    let s2 = scaler.clone();
+    eventually(10, "the legacy set scaled to 2", || {
+        let s = s2.clone();
+        async move { (s.get("herdr-worker") == 2).then_some(()) }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_started_during_the_drain_keeps_the_owners_pod() {
+    use herdr_cluster::k8s::{self, MemScaler, Scaler};
+    use herdr_cluster::registry::DrainState;
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let scaler = Arc::new(MemScaler::new(1));
+    scaler.put("herdr-worker-alice", 1);
+    scaler.put("herdr-worker-bob", 0);
+    let (c, _ts) = setup_with(
+        &dir,
+        3,
+        |cfg| cfg.admission_timeout = std::time::Duration::from_secs(20),
+        None,
+    )
+    .await;
+    let _a = worker(&c, A_POD).await;
+    until_ready(&c, A_POD).await;
+    let sc = scale_cfg();
+    let (shared, sc2, s2) = (c.shared.clone(), sc.clone(), scaler.clone());
+    let down = tokio::spawn(async move {
+        let mut idle = std::collections::HashMap::new();
+        k8s::scale_down_owners(&shared, s2.as_ref() as &dyn Scaler, &sc2, &mut idle).await
+    });
+    eventually(10, "the drain to be acknowledged", || {
+        let s = c.shared.clone();
+        async move {
+            s.registry
+                .with_pod(A_POD, |p| matches!(p.drain, DrainState::Acked(_)))
+                .unwrap_or(false)
+                .then_some(())
+        }
+    })
+    .await;
+    // Alice starts a run now: it cannot go to the draining pod, so it waits.
+    let ts_addr = c.ts_addr.unwrap();
+    let pending = tokio::spawn(async move {
+        let (mut alice, _) = Client::connect_tailnet(ts_addr, ALICE.parse().unwrap()).await;
+        alice.call("terminal.run", json!({"argv": ["bash"]})).await
+    });
+    let down = down.await.unwrap().unwrap();
+    assert!(down.is_empty(), "{down:?}");
+    assert_eq!(scaler.get("herdr-worker-alice"), 1);
+    // Undrained: the waiting run lands on her pod.
+    let r = pending.await.unwrap();
+    assert!(
+        ok(&r)["address"].as_str().unwrap().starts_with(A_POD),
+        "{r}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owners_pod_waits_for_its_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup_with(
+        &dir,
+        3,
+        |cfg| cfg.admission_timeout = std::time::Duration::from_secs(20),
+        None,
+    )
+    .await;
+    // Not annotated by cluster-swap yet: no account of Alice's leased.
+    c.shared.registry.set_account(A_POD, None);
+    let _a = worker(&c, A_POD).await;
+    until_ready(&c, A_POD).await;
+    let ts_addr = c.ts_addr.unwrap();
+    let pending = tokio::spawn(async move {
+        let (mut alice, _) = Client::connect_tailnet(ts_addr, ALICE.parse().unwrap()).await;
+        alice.call("terminal.run", json!({"argv": ["bash"]})).await
+    });
+    let s = c.shared.clone();
+    eventually(10, "the run to queue", || {
+        let s = s.clone();
+        async move { (s.admission.queued() == 1).then_some(()) }
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!pending.is_finished());
+    leased(&c, A_POD);
+    let r = pending.await.unwrap();
+    assert!(
+        ok(&r)["address"].as_str().unwrap().starts_with(A_POD),
+        "{r}"
+    );
 }

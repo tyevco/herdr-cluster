@@ -162,19 +162,23 @@ set).
   like nobody's.
 * **On demand:** if X's set is at 0 replicas, the run waits in the admission
   queue and the autoscaler scales the set to 1; the run goes once the pod's
-  agent connects and its Claude account is healthy. If the pod cannot start
+  agent connects and cluster-swap has annotated it with a healthy account
+  (an owner's pod without `cluster-swap.dev/account-healthy` takes no runs;
+  other pods count as healthy until it says `"false"`). If the pod cannot start
   (Pending, no room), the run fails after the admission timeout
   (`HERDR_ADMISSION_TIMEOUT`) with "cluster at capacity". Raise the timeout to
   cover a pod's start.
 * **Idle:** an owner's pod with no live sessions (and no run waiting for it)
   for `HERDR_OWNER_IDLE_SECS` (default 900) is drained with the usual
-  handshake and its set scaled to 0. One replica per owner.
+  handshake and its set scaled to 0; a run that queues for it during the
+  drain undrains it instead. One replica per owner.
 * **The legacy set** (`HERDR_WORKER_STATEFULSET`, default `herdr-worker`) is
   the admin's own pool: operators' runs (the unix socket, `--client-auth
   none`) and admins without a set of their own go there (and to pods of no
   known set), and it keeps the min/max autoscaling above, never scaled to 0
   by the idle rule. Giving it the owner label and annotation makes it that
-  admin's owner set without renaming it (its PVCs stay).
+  admin's owner set without renaming it (its PVCs stay); their queued runs
+  then drive its min/max autoscaling.
 * A user's `terminal.list`, `events.subscribe` and `machine.list` ask only
   their own pods. A terminal the WAL has not recorded yet belongs to its pod's
   owner.
