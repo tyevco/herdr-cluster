@@ -44,7 +44,21 @@ pub const METHODS: &[&str] = &[
     "machine.rename", "machine.rm", "rpc.discover", "cluster.status", "cluster.resume",
 ];
 
-const FEATURES: &[&str] = &["framed", "attach", "events", "status", "resize_notifications", "automatic_input", "put_chunks"];
+/// What hc 0.1.23 announces. Used until a worker's own `hello` has been seen
+/// (then its list is passed through, see `Shared::core_features`): a client
+/// treats a missing feature as an older core. Without `shell` it refuses to
+/// start a terminal with the machine's own shell ("k3s's hc is older").
+pub const FEATURES: &[&str] = &[
+    "framed",
+    "attach",
+    "events",
+    "status",
+    "shell",
+    "resize_notifications",
+    "automatic_input",
+    "restart_environment",
+    "put_chunks",
+];
 
 /// Methods whose `terminal` param names the target.
 const ADDRESS_METHODS: &[&str] = &[
@@ -338,7 +352,7 @@ fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value
 pub fn hello_result(shared: &Shared, framed: bool) -> Value {
     json!({
         "core": {"id": shared.core_id, "name": shared.cfg.name},
-        "features": FEATURES,
+        "features": shared.core_features(),
         "framed": framed,
         "generation": 1,
         "keeps_running_after_logout": null,

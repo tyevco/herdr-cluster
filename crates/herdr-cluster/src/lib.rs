@@ -30,6 +30,7 @@ pub struct Shared {
     pub started: Instant,
     pub core_id: String,
     core_version: RwLock<Option<String>>,
+    core_features: RwLock<Option<Vec<String>>>,
     scaler_status: Mutex<Value>,
 }
 
@@ -41,6 +42,23 @@ impl Shared {
             .expect("lock")
             .clone()
             .unwrap_or_else(|| HC_COMPAT_VERSION.to_string())
+    }
+
+    /// The features the workers' cores announce, or hc 0.1.23's until one
+    /// has been heard from.
+    pub fn core_features(&self) -> Vec<String> {
+        self.core_features
+            .read()
+            .expect("lock")
+            .clone()
+            .unwrap_or_else(|| frontend::FEATURES.iter().map(|f| f.to_string()).collect())
+    }
+
+    pub fn note_core_features(&self, f: Vec<String>) {
+        let mut cur = self.core_features.write().expect("lock");
+        if cur.as_ref() != Some(&f) {
+            *cur = Some(f);
+        }
     }
 
     pub fn note_core_version(&self, v: &str) {
@@ -115,6 +133,7 @@ pub async fn start(cfg: ClusterConfig, scaler: Option<Arc<dyn k8s::Scaler>>) -> 
         started: Instant::now(),
         core_id,
         core_version: RwLock::new(None),
+        core_features: RwLock::new(None),
         scaler_status: Mutex::new(json!({"enabled": scaler.is_some()})),
         cfg,
     });
