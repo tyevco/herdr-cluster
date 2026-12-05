@@ -7,11 +7,17 @@
 # https://github.com/<owner>/<repo>/releases/latest/download/<asset> always
 # serves the newest; scripts/install-bridge.sh and .ps1 (attached as well)
 # rely on that.
-# Run it by hand (workflow_dispatch) to build everything without releasing.
+# Pull requests touching the bridge (and manual runs) build everything without
+# releasing.
 name: release
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - "crates/herdr-bridge/**"
+      - ".github/workflows/release.yml"
+      - "Cargo.lock"
   workflow_dispatch:
 
 permissions: {}
