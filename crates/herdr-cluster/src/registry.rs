@@ -311,6 +311,7 @@ impl Registry {
                         "heartbeat_age_ms": v.heartbeat_age.map(|a| a.as_millis() as u64),
                         "drain": match p.drain { DrainState::Active => "active", DrainState::Requested(_) => "requested", DrainState::Acked(_) => "acked" },
                         "pending": v.pending,
+                        "slots_used": v.sessions(),
                         "account": account.map(|a| serde_json::json!({"healthy": a.healthy, "slot": a.account})),
                         "health": p.health.as_ref().map(|h| serde_json::json!({
                             "mem_used_bytes": h.mem_used_bytes,
@@ -319,6 +320,7 @@ impl Registry {
                             "mem_psi_avg10": h.mem_psi_avg10,
                             "cpu_usage_ratio": h.cpu_usage_ratio,
                             "active_sessions": h.active_sessions,
+                            "busy_sessions": h.busy_sessions,
                             "draining": h.draining,
                         })),
                         "repos": p.repos.iter().map(|r| serde_json::json!({
