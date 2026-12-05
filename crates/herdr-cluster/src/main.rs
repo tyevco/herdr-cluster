@@ -40,6 +40,10 @@ async fn main() -> anyhow::Result<()> {
     let mut running = herdr_cluster::start_with(cfg, scaler, reviewer).await?;
     #[cfg(feature = "k8s")]
     if let Some((namespace, statefulset)) = watch {
+        tokio::spawn(herdr_cluster::k8s::watch_worker_sets(
+            running.shared.clone(),
+            namespace.clone(),
+        ));
         tokio::spawn(herdr_cluster::k8s::watch_pods(
             running.shared.clone(),
             namespace,

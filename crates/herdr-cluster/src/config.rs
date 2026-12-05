@@ -171,6 +171,11 @@ pub struct ServeArgs {
     #[arg(long, env = "HERDR_MAX_REPLICAS", default_value_t = 8)]
     pub max_replicas: i32,
 
+    /// Seconds an owner's pod may sit with no live sessions before it is
+    /// drained and its StatefulSet scaled to 0.
+    #[arg(long, env = "HERDR_OWNER_IDLE_SECS", default_value_t = 900)]
+    pub owner_idle_secs: u64,
+
     /// Cluster-wide memory ratio under which idle pods are scaled away.
     #[arg(long, default_value_t = 0.35)]
     pub scale_down_mem: f64,
@@ -291,6 +296,7 @@ impl ClusterConfig {
                     scale_down_every: Duration::from_secs(60),
                     scale_down_mem: a.scale_down_mem,
                     drain_grace: Duration::from_secs(3),
+                    owner_idle: Duration::from_secs(a.owner_idle_secs),
                 })
             },
         })

@@ -25,20 +25,22 @@ pub struct ScaleConfig {
     pub scale_down_mem: f64,
     /// Wait after the drain is acknowledged before removing the pod.
     pub drain_grace: Duration,
+    /// An owner's pod with no live sessions this long is drained and its
+    /// StatefulSet scaled to 0.
+    pub owner_idle: Duration,
 }
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 
-/// Reads and sets the worker StatefulSet's replica count.
+/// Reads and sets a worker StatefulSet's replica count.
 pub trait Scaler: Send + Sync {
-    fn replicas(&self) -> BoxFut<'_, i32>;
-    fn set_replicas(&self, n: i32) -> BoxFut<'_, ()>;
+    fn replicas<'a>(&'a self, set: &'a str) -> BoxFut<'a, i32>;
+    fn set_replicas<'a>(&'a self, set: &'a str, n: i32) -> BoxFut<'a, ()>;
 }
 
 #[cfg(feature = "k8s")]
 pub struct KubeScaler {
     api: kube::Api<k8s_openapi::api::apps::v1::StatefulSet>,
-    name: String,
 }
 
 #[cfg(feature = "k8s")]
@@ -47,43 +49,155 @@ impl KubeScaler {
         let client = kube::Client::try_default().await?;
         Ok(KubeScaler {
             api: kube::Api::namespaced(client, &cfg.namespace),
-            name: cfg.statefulset.clone(),
         })
     }
 }
 
 #[cfg(feature = "k8s")]
 impl Scaler for KubeScaler {
-    fn replicas(&self) -> BoxFut<'_, i32> {
+    fn replicas<'a>(&'a self, set: &'a str) -> BoxFut<'a, i32> {
         Box::pin(async move {
-            let scale = self.api.get_scale(&self.name).await?;
+            let scale = self.api.get_scale(set).await?;
             Ok(scale.spec.and_then(|s| s.replicas).unwrap_or(0))
         })
     }
 
-    fn set_replicas(&self, n: i32) -> BoxFut<'_, ()> {
+    fn set_replicas<'a>(&'a self, set: &'a str, n: i32) -> BoxFut<'a, ()> {
         Box::pin(async move {
             let patch = kube::api::Patch::Merge(json!({"spec": {"replicas": n}}));
             self.api
-                .patch_scale(&self.name, &kube::api::PatchParams::default(), &patch)
+                .patch_scale(set, &kube::api::PatchParams::default(), &patch)
                 .await?;
             Ok(())
         })
     }
 }
 
-/// In-memory scaler for tests.
+/// In-memory scaler for tests: replicas per StatefulSet.
 #[derive(Default)]
-pub struct MemScaler(pub std::sync::Mutex<i32>);
+pub struct MemScaler(pub std::sync::Mutex<std::collections::BTreeMap<String, i32>>);
+
+impl MemScaler {
+    /// `herdr-worker` at `n` replicas.
+    pub fn new(n: i32) -> Self {
+        MemScaler(std::sync::Mutex::new(
+            [("herdr-worker".to_string(), n)].into(),
+        ))
+    }
+
+    pub fn get(&self, set: &str) -> i32 {
+        *self.0.lock().expect("lock").get(set).unwrap_or(&0)
+    }
+
+    pub fn put(&self, set: &str, n: i32) {
+        self.0.lock().expect("lock").insert(set.to_string(), n);
+    }
+}
 
 impl Scaler for MemScaler {
-    fn replicas(&self) -> BoxFut<'_, i32> {
-        let n = *self.0.lock().expect("lock");
-        Box::pin(async move { Ok(n) })
+    fn replicas<'a>(&'a self, set: &'a str) -> BoxFut<'a, i32> {
+        let n = self.0.lock().expect("lock").get(set).copied();
+        Box::pin(async move { n.ok_or_else(|| anyhow::anyhow!("no StatefulSet {set}")) })
     }
-    fn set_replicas(&self, n: i32) -> BoxFut<'_, ()> {
-        *self.0.lock().expect("lock") = n;
+    fn set_replicas<'a>(&'a self, set: &'a str, n: i32) -> BoxFut<'a, ()> {
+        self.put(set, n);
         Box::pin(async { Ok(()) })
+    }
+}
+
+/// Labels and annotation of worker StatefulSets (and their pods).
+pub const WORKER_APP: &str = "herdr-worker";
+pub const OWNER_SLUG_LABEL: &str = "herdr.dev/owner-slug";
+pub const OWNER_ANNOTATION: &str = "herdr.dev/owner";
+
+/// A StatefulSet as the cluster sees it; `None` unless it is a worker set
+/// (label `app=herdr-worker`).
+#[cfg(feature = "k8s")]
+pub fn worker_set(
+    sts: &k8s_openapi::api::apps::v1::StatefulSet,
+) -> Option<crate::registry::WorkerSet> {
+    let m = &sts.metadata;
+    let labels = m.labels.as_ref()?;
+    if labels.get("app").map(String::as_str) != Some(WORKER_APP) {
+        return None;
+    }
+    Some(crate::registry::WorkerSet {
+        name: m.name.clone()?,
+        owner: m
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(OWNER_ANNOTATION))
+            .map(|o| o.trim().to_string())
+            .filter(|o| !o.is_empty()),
+        slug: labels.get(OWNER_SLUG_LABEL).cloned(),
+        replicas: sts.spec.as_ref().and_then(|s| s.replicas),
+    })
+}
+
+/// Follows every worker StatefulSet (`app=herdr-worker`) into the registry:
+/// which exist and whose they are. Runs until the task is dropped.
+#[cfg(feature = "k8s")]
+pub async fn watch_worker_sets(shared: Arc<Shared>, namespace: String) {
+    use futures::StreamExt;
+    use k8s_openapi::api::apps::v1::StatefulSet;
+    use kube::runtime::watcher::{self, Event};
+
+    let client = match kube::Client::try_default().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("no Kubernetes client ({e:#}); owner StatefulSets are not followed");
+            return;
+        }
+    };
+    let api: kube::Api<StatefulSet> = kube::Api::namespaced(client, &namespace);
+    let cfg = watcher::Config::default().labels(&format!("app={WORKER_APP}"));
+    let mut events = watcher::watcher(api, cfg).boxed();
+    let mut sets: std::collections::BTreeMap<String, crate::registry::WorkerSet> =
+        Default::default();
+    let mut relist: Option<std::collections::BTreeMap<String, crate::registry::WorkerSet>> = None;
+    tracing::info!(%namespace, "following worker StatefulSets (app={WORKER_APP})");
+    while let Some(ev) = events.next().await {
+        match ev {
+            Ok(Event::Init) => relist = Some(Default::default()),
+            Ok(Event::InitApply(s)) => {
+                if let (Some(r), Some(w)) = (relist.as_mut(), worker_set(&s)) {
+                    r.insert(w.name.clone(), w);
+                }
+            }
+            Ok(Event::InitDone) => {
+                sets = relist.take().unwrap_or_default();
+                shared
+                    .registry
+                    .set_worker_sets(sets.values().cloned().collect());
+            }
+            Ok(Event::Apply(s)) => {
+                if let Some(name) = s.metadata.name.clone() {
+                    match worker_set(&s) {
+                        Some(w) => {
+                            if sets.get(&name) != Some(&w) {
+                                tracing::info!(set = %name, owner = ?w.owner, replicas = ?w.replicas, "worker StatefulSet");
+                            }
+                            sets.insert(name, w);
+                        }
+                        None => {
+                            sets.remove(&name);
+                        }
+                    }
+                    shared
+                        .registry
+                        .set_worker_sets(sets.values().cloned().collect());
+                }
+            }
+            Ok(Event::Delete(s)) => {
+                if let Some(name) = s.metadata.name {
+                    sets.remove(&name);
+                    shared
+                        .registry
+                        .set_worker_sets(sets.values().cloned().collect());
+                }
+            }
+            Err(e) => tracing::warn!("StatefulSet watch: {e}"),
+        }
     }
 }
 
@@ -162,7 +276,17 @@ impl AccountTracker {
         relisting: bool,
     ) -> Option<(String, Option<crate::registry::AccountState>)> {
         let name = pod.metadata.name.clone()?;
-        ordinal(&self.statefulset, &name)?;
+        // A worker: labelled `app=herdr-worker` (any worker StatefulSet's
+        // pod), or a pod of the legacy set.
+        let labelled = pod
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("app"))
+            .is_some_and(|a| a == WORKER_APP);
+        if !labelled {
+            ordinal(&self.statefulset, &name)?;
+        }
         let state = pod.metadata.annotations.as_ref().and_then(account_state);
         if relisting {
             self.relist.insert(name.clone());
@@ -218,13 +342,34 @@ pub fn ordinal(statefulset: &str, pod: &str) -> Option<i32> {
         .ok()
 }
 
+/// Whether `pool` is served by the legacy StatefulSet's autoscaling.
+fn legacy_pool(pool: &crate::scheduler::Pool) -> bool {
+    !matches!(pool, crate::scheduler::Pool::Sets(_))
+}
+
+/// Pods the legacy autoscaler manages: the legacy set's, and pods of no
+/// known set.
+fn legacy_pod(shared: &Shared, pod: &str) -> bool {
+    match shared.registry.set_of(pod) {
+        Some(s) => s.name == shared.registry.legacy_set(),
+        None => true,
+    }
+}
+
 pub async fn run_autoscaler(shared: Arc<Shared>, scaler: Arc<dyn Scaler>, cfg: ScaleConfig) {
     let mut last_up: Option<Instant> = None;
+    let mut idle_since = std::collections::HashMap::new();
     let mut tick = tokio::time::interval(cfg.scale_down_every);
     tick.tick().await;
     loop {
         tokio::select! {
             _ = shared.admission.pressure.notified() => {
+                if let Err(e) = scale_up_owners(&shared, scaler.as_ref()).await {
+                    tracing::warn!("owner scale up: {e:#}");
+                }
+                if shared.admission.queued_where(|r| legacy_pool(&r.pool)) == 0 {
+                    continue;
+                }
                 if let Err(e) = scale_up(&shared, scaler.as_ref(), &cfg, &mut last_up).await {
                     tracing::warn!("scale up: {e:#}");
                     shared.set_scaler_status(json!({"enabled": true, "error": format!("{e:#}")}));
@@ -235,9 +380,96 @@ pub async fn run_autoscaler(shared: Arc<Shared>, scaler: Arc<dyn Scaler>, cfg: S
                     tracing::warn!("scale down: {e:#}");
                     shared.set_scaler_status(json!({"enabled": true, "error": format!("{e:#}")}));
                 }
+                if let Err(e) = scale_down_owners(&shared, scaler.as_ref(), &cfg, &mut idle_since).await {
+                    tracing::warn!("owner scale down: {e:#}");
+                }
             }
         }
     }
+}
+
+/// An owner's StatefulSet at 0 with runs waiting for it goes to 1 (runs
+/// wait in the admission queue until its pod connects with an account).
+/// Returns the sets scaled up.
+pub async fn scale_up_owners(shared: &Shared, scaler: &dyn Scaler) -> anyhow::Result<Vec<String>> {
+    let legacy = shared.registry.legacy_set();
+    let mut wanted: Vec<String> = Vec::new();
+    for pool in shared.admission.waiting_pools() {
+        if let crate::scheduler::Pool::Sets(sets) = pool {
+            wanted.extend(sets.into_iter().filter(|s| *s != legacy));
+        }
+    }
+    wanted.sort();
+    wanted.dedup();
+    let mut up = Vec::new();
+    for set in wanted {
+        if scaler.replicas(&set).await? > 0 {
+            continue;
+        }
+        scaler.set_replicas(&set, 1).await?;
+        tracing::info!(%set, "a run is waiting: scaled owner StatefulSet 0 -> 1");
+        up.push(set);
+    }
+    Ok(up)
+}
+
+/// One pass over owners' StatefulSets: a pod with no live sessions (and no
+/// run waiting for it) for `owner_idle` is drained and its set scaled to 0.
+/// `idle_since` carries the clock between passes. Returns the sets scaled
+/// down.
+pub async fn scale_down_owners(
+    shared: &Shared,
+    scaler: &dyn Scaler,
+    cfg: &ScaleConfig,
+    idle_since: &mut std::collections::HashMap<String, Instant>,
+) -> anyhow::Result<Vec<String>> {
+    let legacy = shared.registry.legacy_set();
+    let views = shared.registry.views();
+    let waiting = shared.admission.waiting_pools();
+    let mut down = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for set in shared.registry.worker_sets() {
+        if set.name == legacy || set.owner.is_none() {
+            continue;
+        }
+        let r = scaler.replicas(&set.name).await?;
+        if r <= 0 {
+            continue;
+        }
+        let victim = format!("{}-{}", set.name, r - 1);
+        seen.insert(victim.clone());
+        let wanted = waiting
+            .iter()
+            .any(|p| matches!(p, crate::scheduler::Pool::Sets(s) if s.contains(&set.name)));
+        let idle = match views.iter().find(|v| v.pod == victim) {
+            Some(v) => v.health.as_ref().is_some_and(|h| h.active_sessions == 0) && v.pending == 0,
+            // Not connected (starting, or no room to start): nothing runs there.
+            None => true,
+        };
+        if wanted || !idle {
+            idle_since.remove(&victim);
+            continue;
+        }
+        let since = *idle_since
+            .entry(victim.clone())
+            .or_insert_with(Instant::now);
+        if since.elapsed() < cfg.owner_idle {
+            continue;
+        }
+        if shared.registry.contains(&victim) {
+            tracing::info!(pod = %victim, "owner's pod idle; draining before scaling to 0");
+            if !drain_for_removal(shared, &victim, cfg.drain_grace).await {
+                idle_since.remove(&victim);
+                continue;
+            }
+        }
+        scaler.set_replicas(&set.name, r - 1).await?;
+        idle_since.remove(&victim);
+        tracing::info!(set = %set.name, pod = %victim, from = r, to = r - 1, "owner's pod idle: scaled down");
+        down.push(set.name.clone());
+    }
+    idle_since.retain(|p, _| seen.contains(p));
+    Ok(down)
 }
 
 pub async fn scale_up(
@@ -251,7 +483,13 @@ pub async fn scale_up(
     }
     // A pod already waiting for a Claude account means cluster-swap's pool is
     // spent: a new pod would wait too, and that one gets the next free account.
-    let waiting = shared.registry.waiting_for_account();
+    // Owners' pods have their own accounts and do not count.
+    let waiting: Vec<String> = shared
+        .registry
+        .waiting_for_account()
+        .into_iter()
+        .filter(|p| legacy_pod(shared, p))
+        .collect();
     if !waiting.is_empty() {
         let status =
             json!({"enabled": true, "last": "held: pods waiting for accounts", "waiting": waiting});
@@ -266,7 +504,7 @@ pub async fn scale_up(
         }
         return Ok(false);
     }
-    let r = scaler.replicas().await?;
+    let r = scaler.replicas(&cfg.statefulset).await?;
     if r >= cfg.max_replicas {
         tracing::warn!(
             replicas = r,
@@ -277,7 +515,7 @@ pub async fn scale_up(
             .set_scaler_status(json!({"enabled": true, "replicas": r, "last": "at max replicas"}));
         return Ok(false);
     }
-    scaler.set_replicas(r + 1).await?;
+    scaler.set_replicas(&cfg.statefulset, r + 1).await?;
     *last_up = Some(Instant::now());
     tracing::info!(from = r, to = r + 1, "scaled worker StatefulSet up");
     shared.set_scaler_status(
@@ -286,17 +524,32 @@ pub async fn scale_up(
     Ok(true)
 }
 
-/// One scale-down check. Returns true if a pod was removed.
+/// No sessions and nothing being placed, by the agent's telemetry.
+fn idle(v: &crate::scheduler::PodView) -> bool {
+    v.health
+        .as_ref()
+        .map(|h| h.active_sessions == 0)
+        .unwrap_or(false)
+        && v.pending == 0
+}
+
+/// One scale-down check of the legacy StatefulSet. Returns true if a pod was
+/// removed.
 pub async fn scale_down(
     shared: &Shared,
     scaler: &dyn Scaler,
     cfg: &ScaleConfig,
 ) -> anyhow::Result<bool> {
-    let r = scaler.replicas().await?;
-    if r <= cfg.min_replicas || shared.admission.queued() > 0 {
+    let r = scaler.replicas(&cfg.statefulset).await?;
+    if r <= cfg.min_replicas || shared.admission.queued_where(|q| legacy_pool(&q.pool)) > 0 {
         return Ok(false);
     }
-    let views = shared.registry.views();
+    let views: Vec<_> = shared
+        .registry
+        .views()
+        .into_iter()
+        .filter(|v| legacy_pod(shared, &v.pod))
+        .collect();
     let (used, limit) = views
         .iter()
         .filter_map(|v| v.health.as_ref())
@@ -311,42 +564,46 @@ pub async fn scale_down(
     let Some(v) = views.iter().find(|v| v.pod == victim) else {
         return Ok(false);
     };
-    let idle = |v: &crate::scheduler::PodView| {
-        v.health
-            .as_ref()
-            .map(|h| h.active_sessions == 0)
-            .unwrap_or(false)
-            && v.pending == 0
-    };
     if !idle(v) {
         return Ok(false);
     }
-    // The agent's telemetry says idle; ask the pod's core itself too.
-    if let Some(n) = live_terminals(shared, &victim).await {
-        tracing::info!(pod = %victim, live = n, "agent reported idle, but its core has live terminals; keeping it");
+    // The agent's telemetry says idle; the drain asks the pod's core too.
+    tracing::info!(pod = %victim, "draining idle worker before scale-down");
+    if !drain_for_removal(shared, &victim, cfg.drain_grace).await {
         return Ok(false);
     }
+    scaler.set_replicas(&cfg.statefulset, r - 1).await?;
+    tracing::info!(pod = %victim, from = r, to = r - 1, "scaled worker StatefulSet down");
+    shared.set_scaler_status(json!({"enabled": true, "replicas": r - 1, "last": format!("down {r} -> {} ({victim})", r - 1)}));
+    Ok(true)
+}
 
-    tracing::info!(pod = %victim, "draining idle worker before scale-down");
+/// The drain handshake before a pod is scaled away: `SetDrain(true)`, wait
+/// for the agent's ack, a grace period, then check it is still idle (by its
+/// telemetry and its core). True: drained and idle, remove it now. False:
+/// it was undrained and keeps running.
+async fn drain_for_removal(shared: &Shared, victim: &str, grace: Duration) -> bool {
+    if let Some(n) = live_terminals(shared, victim).await {
+        tracing::info!(pod = %victim, live = n, "agent reported idle, but its core has live terminals; keeping it");
+        return false;
+    }
     shared
         .registry
-        .set_drain(&victim, DrainState::Requested(Instant::now()));
-    shared
-        .registry
-        .send(&victim, ClusterToAgent::SetDrain(true));
+        .set_drain(victim, DrainState::Requested(Instant::now()));
+    shared.registry.send(victim, ClusterToAgent::SetDrain(true));
     let acked = wait_for(Duration::from_secs(10), || {
         shared
             .registry
-            .with_pod(&victim, |p| matches!(p.drain, DrainState::Acked(_)))
+            .with_pod(victim, |p| matches!(p.drain, DrainState::Acked(_)))
             .unwrap_or(false)
     })
     .await;
     if !acked {
         tracing::warn!(pod = %victim, "drain not acknowledged; keeping the pod");
-        undrain(shared, &victim);
-        return Ok(false);
+        undrain(shared, victim);
+        return false;
     }
-    tokio::time::sleep(cfg.drain_grace).await;
+    tokio::time::sleep(grace).await;
     // Re-check after the grace period: nothing may have landed meanwhile.
     let still_idle = shared
         .registry
@@ -355,15 +612,12 @@ pub async fn scale_down(
         .find(|v| v.pod == victim)
         .map(idle)
         .unwrap_or(true);
-    if !still_idle || live_terminals(shared, &victim).await.is_some() {
+    if !still_idle || live_terminals(shared, victim).await.is_some() {
         tracing::info!(pod = %victim, "worker picked up work during drain; keeping it");
-        undrain(shared, &victim);
-        return Ok(false);
+        undrain(shared, victim);
+        return false;
     }
-    scaler.set_replicas(r - 1).await?;
-    tracing::info!(pod = %victim, from = r, to = r - 1, "scaled worker StatefulSet down");
-    shared.set_scaler_status(json!({"enabled": true, "replicas": r - 1, "last": format!("down {r} -> {} ({victim})", r - 1)}));
-    Ok(true)
+    true
 }
 
 /// `Some(n)` unless `pod`'s core answers `terminal.list` with no live
@@ -483,6 +737,49 @@ mod account_tests {
         assert!(t
             .handle(Event::Delete(pod("herdr-worker-0", None)))
             .is_empty());
+    }
+
+    #[test]
+    fn worker_sets_and_their_owners() {
+        use k8s_openapi::api::apps::v1::{StatefulSet, StatefulSetSpec};
+        let mut sts = StatefulSet::default();
+        sts.metadata.name = Some("herdr-worker-alice".into());
+        sts.metadata.labels = Some(
+            [
+                ("app".to_string(), WORKER_APP.to_string()),
+                (OWNER_SLUG_LABEL.to_string(), "alice".to_string()),
+            ]
+            .into(),
+        );
+        sts.metadata.annotations = Some(
+            [(
+                OWNER_ANNOTATION.to_string(),
+                "alice@example.com".to_string(),
+            )]
+            .into(),
+        );
+        sts.spec = Some(StatefulSetSpec {
+            replicas: Some(0),
+            ..Default::default()
+        });
+        let w = worker_set(&sts).unwrap();
+        assert_eq!(w.name, "herdr-worker-alice");
+        assert_eq!(w.owner.as_deref(), Some("alice@example.com"));
+        assert_eq!(w.slug.as_deref(), Some("alice"));
+        assert_eq!(w.replicas, Some(0));
+        // Not a worker set without the label.
+        sts.metadata.labels = None;
+        assert!(worker_set(&sts).is_none());
+
+        // An owner set's pods are followed by their label.
+        let mut t = AccountTracker::new("herdr-worker");
+        let mut p = pod("herdr-worker-alice-0", Some("true"));
+        p.metadata.labels = Some([("app".to_string(), WORKER_APP.to_string())].into());
+        assert_eq!(
+            t.handle(Event::Apply(p)),
+            [("herdr-worker-alice-0".into(), state(true))]
+        );
+        assert!(t.members().contains("herdr-worker-alice-0"));
     }
 
     #[test]

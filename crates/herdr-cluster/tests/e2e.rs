@@ -516,6 +516,7 @@ fn scale_cfg() -> ScaleConfig {
         scale_down_every: Duration::from_secs(3600),
         scale_down_mem: 0.35,
         drain_grace: Duration::from_millis(200),
+        owner_idle: Duration::from_secs(900),
     }
 }
 
@@ -525,7 +526,7 @@ async fn queued_run_scales_up_and_lands_on_new_pod() {
     let mut cfg = ClusterConfig::for_tests(dir.path().join("state.redb"));
     cfg.admission_timeout = Duration::from_secs(15);
     cfg.scale = Some(scale_cfg());
-    let scaler = Arc::new(MemScaler(std::sync::Mutex::new(1)));
+    let scaler = Arc::new(MemScaler::new(1));
     let c = herdr_cluster::start(cfg, Some(scaler.clone() as Arc<dyn Scaler>))
         .await
         .unwrap();
@@ -542,7 +543,7 @@ async fn queued_run_scales_up_and_lands_on_new_pod() {
     let s2 = scaler.clone();
     eventually(10, "scale-up to 2", || {
         let s = s2.clone();
-        async move { (*s.0.lock().unwrap() == 2).then_some(()) }
+        async move { (s.get("herdr-worker") == 2).then_some(()) }
     })
     .await;
     let st = {
@@ -555,7 +556,7 @@ async fn queued_run_scales_up_and_lands_on_new_pod() {
     let fresh = worker(&c, "herdr-worker-1", None, 0.05).await;
     let r = pending.await.unwrap();
     assert_eq!(result(&r)["address"], "herdr-worker-1/t1", "{r}");
-    assert_eq!(*scaler.0.lock().unwrap(), 2, "no over-scaling");
+    assert_eq!(scaler.get("herdr-worker"), 2, "no over-scaling");
     full.task.abort();
     fresh.task.abort();
 }
@@ -568,7 +569,7 @@ async fn idle_highest_ordinal_is_drained_then_removed() {
     let w1 = worker(&c, "herdr-worker-1", None, 0.10).await;
     until_ready(&c, "herdr-worker-0", 0).await;
     until_ready(&c, "herdr-worker-1", 0).await;
-    let scaler = MemScaler(std::sync::Mutex::new(2));
+    let scaler = MemScaler::new(2);
     let cfg = scale_cfg();
 
     // A session on worker-1 blocks its removal.
@@ -594,7 +595,7 @@ async fn idle_highest_ordinal_is_drained_then_removed() {
     .await;
     tokio::time::sleep(Duration::from_millis(3200)).await; // pending slot grace
     assert!(!k8s::scale_down(&c.shared, &scaler, &cfg).await.unwrap());
-    assert_eq!(*scaler.0.lock().unwrap(), 2);
+    assert_eq!(scaler.get("herdr-worker"), 2);
 
     // Once idle, it is drained (acknowledged by the agent) and removed.
     w1.core.terminals.lock().unwrap().clear();
@@ -610,7 +611,7 @@ async fn idle_highest_ordinal_is_drained_then_removed() {
     })
     .await;
     assert!(k8s::scale_down(&c.shared, &scaler, &cfg).await.unwrap());
-    assert_eq!(*scaler.0.lock().unwrap(), 1);
+    assert_eq!(scaler.get("herdr-worker"), 1);
     let drained = c
         .shared
         .registry
@@ -706,15 +707,15 @@ async fn scale_down_checks_the_core_not_just_the_agent() {
     lying_agent(&c, "herdr-worker-1", &core1).await;
     until_ready(&c, "herdr-worker-0", 0).await;
     until_ready(&c, "herdr-worker-1", 0).await;
-    let scaler = MemScaler(std::sync::Mutex::new(2));
+    let scaler = MemScaler::new(2);
     let cfg = scale_cfg();
 
     assert!(!k8s::scale_down(&c.shared, &scaler, &cfg).await.unwrap());
-    assert_eq!(*scaler.0.lock().unwrap(), 2);
+    assert_eq!(scaler.get("herdr-worker"), 2);
     // Really idle now: it goes.
     core1.terminals.lock().unwrap().clear();
     assert!(k8s::scale_down(&c.shared, &scaler, &cfg).await.unwrap());
-    assert_eq!(*scaler.0.lock().unwrap(), 1);
+    assert_eq!(scaler.get("herdr-worker"), 1);
     w0.task.abort();
 }
 

@@ -86,7 +86,7 @@ re-runs the command on the original pod (same PVC), or with `allow_relocate`
 clones `repo_remote` on another pod and runs it there. Only `https://` and ssh
 remotes (`ssh://`, `user@host:path`) are cloned, always after `--`.
 
-Scale-down considers only the highest ordinal (`herdr-worker-N`). That pod must be
+Scale-down of the legacy set considers only the highest ordinal (`herdr-worker-N`). That pod must be
 idle with no pending placements, and cluster memory must be under 35%. The cluster
 sends `SetDrain(true)`, waits for the agent's `DrainAck` plus 3 s, re-checks that the
 pod is still idle (by its telemetry and by its core's `terminal.list`), and only
@@ -134,6 +134,43 @@ the terminal, pod or document named; `outcome` is `ok` or the error's kind.
 Arguments and payloads (argv, text, keys, files) are never logged. In-pod
 calls log `role: "pod"` and the tree's owner.
 
+## One owner per pod
+
+Each person has their **own worker StatefulSet** `herdr-worker-<slug>`
+(created by an admin; herdr-deploy's `scripts/add-teammate.sh`), labelled
+`app: herdr-worker` and `herdr.dev/owner-slug: <slug>`, annotated
+`herdr.dev/owner: <login>` (the tailnet login), at 0 or 1 replicas. The
+cluster watches every StatefulSet labelled `app=herdr-worker` in its namespace
+and knows each pod's owner from the set it belongs to (`<set>-<ordinal>`).
+Worker pods are followed by the same label (or by being a pod of the legacy
+set).
+
+* **Placement:** a run of owner X (a person, or a sub-agent of X's tree) goes
+  only to X's pods; a pin (`on`, `herdr-cluster/on`) to any other pod is
+  `forbidden` unless the caller is an admin. A user with no StatefulSet is
+  refused: `forbidden`, "not onboarded".
+* **On demand:** if X's set is at 0 replicas, the run waits in the admission
+  queue and the autoscaler scales the set to 1; the run goes once the pod's
+  agent connects and its Claude account is healthy. If the pod cannot start
+  (Pending, no room), the run fails after the admission timeout
+  (`HERDR_ADMISSION_TIMEOUT`) with "cluster at capacity". Raise the timeout to
+  cover a pod's start.
+* **Idle:** an owner's pod with no live sessions (and no run waiting for it)
+  for `HERDR_OWNER_IDLE_SECS` (default 900) is drained with the usual
+  handshake and its set scaled to 0. One replica per owner.
+* **The legacy set** (`HERDR_WORKER_STATEFULSET`, default `herdr-worker`) is
+  the admin's own pool: operators' runs (the unix socket, `--client-auth
+  none`) and admins without a set of their own go there (and to pods of no
+  known set), and it keeps the min/max autoscaling above, never scaled to 0
+  by the idle rule. Giving it the owner label and annotation makes it that
+  admin's owner set without renaming it (its PVCs stay).
+* A user's `terminal.list`, `events.subscribe` and `machine.list` ask only
+  their own pods. A terminal the WAL has not recorded yet belongs to its pod's
+  owner.
+
+RBAC: `get/list/watch` on `statefulsets` and `get/patch` on
+`statefulsets/scale` in the namespace (no create or delete).
+
 ## `hc` inside a worker pod
 
 A session on a pod that runs `hc` (an orchestrator starting sub-agents, say)
@@ -151,14 +188,15 @@ hc (in a terminal) ─► hc shim ─► herdr-agent /run/herdr/hc.sock
   the local core. `HC_LOCAL=1` forces the local core for one call.
 * **Placement:** `hc run` without `--on` stays on the caller's pod (same
   volume, same uncommitted work) while that pod passes the scheduler's
-  filters, and is scheduled like any other run when it doesn't.
+  filters, and is scheduled like any other run when it doesn't, within the
+  tree owner's own pods.
 * **Bare references:** `t3` or a name means this pod's terminal when it has
   one; otherwise the usual cluster-wide lookup. Answers use `pod/tN`.
 * **Run tree:** every `terminal.run` from a pod records its caller as the new
   terminal's parent in the WAL (so it survives a cluster restart). A session
   may then `get/read/send/wait/keys/kill/rm/attach/put/resume` only terminals
   in its tree, and its `terminal.list` and `events.subscribe` show only its
-  tree. It may run new terminals anywhere (they become its children) and use
+  tree. It may run new terminals on its owner's pods (they become its children) and use
   `machine.exec`/`file.*`/`doc.*` on its own pod (`on` defaults to it). The
   cluster's documents, other pods' machines, `cluster.status` and anything
   else are refused with `data.kind: "forbidden"`. When a terminal in the
@@ -217,7 +255,7 @@ What a deployment must provide for herdr-cluster:
 
 * the cluster: `--auth k8s` (the default), a ServiceAccount allowed to
   `create` `authentication.k8s.io/tokenreviews`, `get/list/watch` pods and
-  `get/patch` `statefulsets/scale` in the namespace; `HERDR_CLUSTER_TOKEN`
+  `statefulsets`, and `get/patch` `statefulsets/scale` in the namespace; `HERDR_CLUSTER_TOKEN`
   only for `--auth shared`.
 * tailnet clients (`--client-auth tailscale`, the default with Kubernetes): a
   userspace `tailscaled` sidecar whose LocalAPI socket is shared with the

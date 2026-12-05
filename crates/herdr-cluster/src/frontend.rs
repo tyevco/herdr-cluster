@@ -31,7 +31,7 @@ use tokio::sync::mpsc;
 use tokio_util::codec::{Framed, FramedParts};
 
 use crate::identity::{ClientIdentity, Role};
-use crate::scheduler::RunRequest;
+use crate::scheduler::{Pool, RunRequest};
 use crate::store::{Owner, PersistedSession, SessionState};
 use crate::{agents, upstream, Shared};
 
@@ -615,9 +615,15 @@ async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> 
             "refused",
             format!("{method} is managed by herdr-cluster, not through the API"),
         ),
-        "machine.list" => Reply::Ok(machine_list(shared)),
+        "machine.list" => Reply::Ok(machine_list(shared, conn.caller().user())),
         "templates.list" | "rpc.discover" => any_pod(shared, method, params).await,
-        "terminal.list" => terminal_list(shared, params, visible_to(shared, conn.caller())).await,
+        "terminal.list" => {
+            let pods = conn
+                .caller()
+                .user()
+                .map(|u| shared.registry.pods_of_owner(&u.login));
+            terminal_list(shared, params, visible_to(shared, conn.caller()), pods).await
+        }
         "terminal.run" => terminal_run(shared, params, conn.caller()).await,
         "terminal.attach" => attach(conn, id, params).await,
         "events.subscribe" => subscribe(conn, id, params).await,
@@ -849,9 +855,13 @@ async fn gate(
     }
 }
 
-/// Whose terminal `addr` (`pod/tN`) is: the owner its WAL row records.
+/// Whose terminal `addr` (`pod/tN`) is: the owner its WAL row records, or
+/// for a terminal the WAL has not seen yet, its pod's owner.
 pub fn terminal_owner(shared: &Shared, addr: &str) -> Option<String> {
-    shared.store.get(addr).ok().flatten().and_then(|s| s.owner)
+    match shared.store.get(addr).ok().flatten() {
+        Some(s) => s.owner,
+        None => split_address(addr).and_then(|(pod, _)| shared.registry.owner_of_pod(pod)),
+    }
 }
 
 fn owned_by(shared: &Shared, addr: &str, login: &str) -> bool {
@@ -1319,10 +1329,12 @@ fn server_status(shared: &Shared, user: Option<&ClientIdentity>) -> Value {
     })
 }
 
-fn machine_list(shared: &Shared) -> Value {
-    let machines: Vec<Value> = shared
-        .registry
-        .pod_names()
+fn machine_list(shared: &Shared, user: Option<&ClientIdentity>) -> Value {
+    let pods = match user {
+        Some(u) => shared.registry.pods_of_owner(&u.login),
+        None => shared.registry.pod_names(),
+    };
+    let machines: Vec<Value> = pods
         .into_iter()
         .filter_map(|pod| {
             shared.registry.with_pod(&pod, |p| {
@@ -1387,6 +1399,11 @@ fn user_status(shared: &Shared, user: &ClientIdentity) -> Value {
             "exited": count(|s| matches!(s, SessionState::Exited(_))),
         },
         "queued": shared.admission.queued_for(Some(&user.login)),
+        "workers": shared.registry.sets_of_owner(&user.login).into_iter().map(|s| json!({
+            "set": s.name,
+            "replicas": s.replicas,
+        })).collect::<Vec<_>>(),
+        "connected": shared.registry.pods_of_owner(&user.login),
         "max_sessions": shared.cfg.max_sessions_per_user,
         "admission": {"open": shared.admission_open.load(Ordering::SeqCst)},
     })
@@ -1414,8 +1431,14 @@ fn cluster_admission(shared: &Shared, caller: Caller<'_>, params: &Value) -> Rep
 // ---------------------------------------------------------------------------
 // terminal.list
 
-async fn terminal_list(shared: &Shared, params: Value, visible: Option<Visible>) -> Reply {
-    let pods = shared.registry.pod_names();
+/// `only`: ask just these pods (a user's own).
+async fn terminal_list(
+    shared: &Shared,
+    params: Value,
+    visible: Option<Visible>,
+    only: Option<Vec<String>>,
+) -> Reply {
+    let pods = only.unwrap_or_else(|| shared.registry.pod_names());
     let calls = pods.iter().map(|pod| {
         let params = params.clone();
         async move {
@@ -1512,7 +1535,51 @@ fn run_request(params: &Value) -> RunRequest {
             .and_then(Value::as_str)
             .map(String::from),
         owner: None,
+        pool: Pool::Any,
     }
+}
+
+/// Which pods a run of `owner` may use. A person with their own worker
+/// StatefulSet: only its pods. An admin without one, and operators: the
+/// legacy pool. A user without one is not onboarded.
+fn pool_for(shared: &Shared, owner: Option<&Owner>) -> Result<Pool, Reply> {
+    let legacy = shared.registry.legacy_set();
+    let Some(o) = owner else {
+        return Ok(Pool::Admin { legacy });
+    };
+    let sets: Vec<String> = shared
+        .registry
+        .sets_of_owner(&o.login)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    if !sets.is_empty() {
+        Ok(Pool::Sets(sets))
+    } else if o.admin {
+        Ok(Pool::Admin { legacy })
+    } else {
+        Err(forbidden(format!(
+            "not onboarded: {} has no worker StatefulSet yet (an admin adds one)",
+            o.login
+        )))
+    }
+}
+
+/// Whether `pool` may use `pod`.
+fn pool_has(shared: &Shared, pool: &Pool, pod: &str) -> bool {
+    let set = shared.registry.set_of(pod);
+    let view = crate::scheduler::PodView {
+        pod: pod.to_string(),
+        health: None,
+        heartbeat_age: None,
+        repos: Vec::new(),
+        draining: false,
+        pending: 0,
+        account_healthy: true,
+        owner: set.as_ref().and_then(|s| s.owner.clone()),
+        set: set.map(|s| s.name),
+    };
+    pool.admits(&view)
 }
 
 /// Whether a recorded `started-by` is fit to hand on: one line, `Name <id>`.
@@ -1701,6 +1768,10 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
         Ok(w) => w,
         Err(r) => return r,
     };
+    let pool = match pool_for(shared, owner.as_ref()) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let _placing = match user_run {
         Some(o) => match Placing::claim(shared, &o.login) {
             Ok(p) => Some(p),
@@ -1733,6 +1804,10 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
                 Some((p, r)) => (p.to_string(), Some(r.to_string())),
                 None => (on.clone(), None),
             };
+            // Admins pin anywhere; others only within their own pool.
+            if !caller.admin() && !pool_has(shared, &pool, &pod) {
+                return forbidden(format!("{pod} is not one of your workers"));
+            }
             let Some(r) = shared.registry.reserve_on(&pod) else {
                 return err("machine_unknown", format!("no worker named {pod}"));
             };
@@ -1746,7 +1821,7 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
         None => {
             // An in-pod run stays on its pod (same volume, same uncommitted
             // work) while that pod has room; otherwise it is scheduled.
-            let local = origin.and_then(|o| {
+            let local = origin.filter(|o| pool_has(shared, &pool, o)).and_then(|o| {
                 shared
                     .registry
                     .reserve_if_eligible(o, shared.admission.sched())
@@ -1757,6 +1832,7 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
                     .admission
                     .admit(&RunRequest {
                         owner: owner.as_ref().map(|o| o.login.clone()),
+                        pool: pool.clone(),
                         ..run_request(&params)
                     })
                     .await
@@ -1960,7 +2036,10 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
             Ok((pod, _)) => vec![pod],
             Err(r) => return r,
         },
-        None => shared.registry.pod_names(),
+        None => match conn.caller().user() {
+            Some(u) => shared.registry.pods_of_owner(&u.login),
+            None => shared.registry.pod_names(),
+        },
     };
 
     // An in-pod client hears only about its own run tree, a user about
@@ -2349,10 +2428,19 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
         // Same pod, same volume: the working tree is intact; run the command again.
         s.pod_name.clone()
     } else if allow_relocate {
+        let owner = s.owner.clone().map(|login| Owner {
+            login,
+            admin: s.owner_admin,
+        });
+        let pool = match pool_for(shared, owner.as_ref()) {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
         let req = RunRequest {
             cwd: Some(s.cwd.clone()),
             repo: s.repo_remote.clone(),
             owner: s.owner.clone(),
+            pool,
         };
         match shared.admission.admit(&req).await {
             Ok(r) => r.pod.clone(),
