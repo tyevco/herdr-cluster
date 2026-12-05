@@ -1,0 +1,352 @@
+//! Test support: a mock herdr-core, agents, and a protocol client.
+#![allow(dead_code)]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use herdr_agent::cgroup::MockHealth;
+use herdr_agent::proxy::CoreTarget;
+use herdr_agent::AgentConfig;
+use herdr_proto::hcwire::{self, Frame, FrameCodec, LineCodec, KIND_CLOSE, KIND_DATA};
+use serde_json::{json, Value};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+use tokio_util::codec::{Framed, FramedParts};
+
+/// A tiny herdr-core: line + framed modes, run/list/get/kill/attach/subscribe/exec.
+#[derive(Clone)]
+pub struct MockCore {
+    pub addr: String,
+    pub terminals: Arc<Mutex<Vec<Value>>>,
+    events: broadcast::Sender<Value>,
+}
+
+impl MockCore {
+    pub async fn start() -> MockCore {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let core = MockCore {
+            addr: l.local_addr().unwrap().to_string(),
+            terminals: Arc::new(Mutex::new(Vec::new())),
+            events: broadcast::channel(64).0,
+        };
+        let c = core.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                let c = c.clone();
+                tokio::spawn(async move { c.serve(s).await });
+            }
+        });
+        core
+    }
+
+    fn find(&self, t: &str) -> Option<Value> {
+        self.terminals
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|x| x["address"] == t || x["name"] == t)
+            .cloned()
+    }
+
+    fn handle(&self, method: &str, p: &Value) -> Result<Value, (&'static str, String)> {
+        match method {
+            "terminal.list" => {
+                let all = p["all"].as_bool().unwrap_or(false);
+                let ts: Vec<Value> = self
+                    .terminals
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|t| all || t["state"] == "live")
+                    .cloned()
+                    .collect();
+                Ok(json!({"terminals": ts, "hidden_finished": 0, "machines": []}))
+            }
+            "terminal.run" => {
+                if let Some(on) = p.get("on") {
+                    return Err(("machine_unknown", format!("mock has no machine {on}")));
+                }
+                let mut ts = self.terminals.lock().unwrap();
+                if let Some(n) = p["name"].as_str() {
+                    if ts.iter().any(|t| t["name"] == n) {
+                        return Err(("name_taken", n.to_string()));
+                    }
+                }
+                let t = json!({
+                    "address": format!("t{}", ts.len() + 1),
+                    "argv": p["argv"].clone(),
+                    "cwd": p["cwd"].as_str().unwrap_or("/home/mock"),
+                    "name": p["name"].clone(),
+                    "labels": p.get("labels").cloned().unwrap_or(json!({})),
+                    "state": "live", "created_ms": 1, "screen": "exact", "cols": 80, "rows": 24,
+                    "parent": p.get("caller").cloned().unwrap_or(Value::Null),
+                    "exit_code": null,
+                });
+                ts.push(t.clone());
+                drop(ts);
+                let _ = self.events.send(json!({"type": "created", "terminal": t["address"], "data": t}));
+                Ok(t)
+            }
+            "terminal.get" => self
+                .find(p["terminal"].as_str().unwrap_or(""))
+                .ok_or(("not_found", "no such terminal".into())),
+            "terminal.kill" => {
+                let addr = p["terminal"].as_str().unwrap_or("").to_string();
+                let mut ts = self.terminals.lock().unwrap();
+                let t = ts.iter_mut().find(|t| t["address"] == addr).ok_or(("not_found", addr.clone()))?;
+                t["state"] = json!("finished");
+                t["exit_code"] = json!(0);
+                Ok(json!({"terminal": addr, "exit_code": 0}))
+            }
+            "terminal.read" => {
+                let t = self.find(p["terminal"].as_str().unwrap_or("")).ok_or(("not_found", "x".into()))?;
+                Ok(json!({"text": format!("screen of {}", t["address"].as_str().unwrap()), "complete": true, "how": "screen"}))
+            }
+            "machine.exec" => Ok(json!({"code": 0, "stdout": "", "stderr": "", "truncated": false, "timed_out": false, "ms": 1})),
+            "templates.list" => Ok(json!({"templates": [{"name": "reviewer"}]})),
+            _ => Err(("unknown_method", method.to_string())),
+        }
+    }
+
+    fn reply(&self, id: Value, method: &str, p: &Value) -> Value {
+        match self.handle(method, p) {
+            Ok(r) => hcwire::response(id, r),
+            Err((kind, msg)) => hcwire::error_response(id, kind, msg),
+        }
+    }
+
+    async fn serve(self, s: TcpStream) {
+        let mut line = Framed::new(s, LineCodec::default());
+        let mut events = self.events.subscribe();
+        let mut subscribed = false;
+        loop {
+            tokio::select! {
+                l = line.next() => {
+                    let Some(Ok(l)) = l else { return };
+                    let v: Value = serde_json::from_slice(&l).unwrap();
+                    let id = v["id"].clone();
+                    let method = v["method"].as_str().unwrap_or("").to_string();
+                    let p = v.get("params").cloned().unwrap_or(json!({}));
+                    match method.as_str() {
+                        "hello" => {
+                            let framed = p["framed"].as_bool().unwrap_or(false);
+                            let r = json!({"core": {"id": "mock", "name": "mock"}, "features": ["framed"], "framed": framed,
+                                           "generation": 1, "methods": [], "version": "0.1.23"});
+                            line.send(hcwire::response(id, r)).await.unwrap();
+                            if framed {
+                                let parts = line.into_parts();
+                                let mut fp = FramedParts::new::<Frame>(parts.io, FrameCodec);
+                                fp.read_buf = parts.read_buf;
+                                return self.serve_framed(Framed::from_parts(fp)).await;
+                            }
+                        }
+                        "events.subscribe" => {
+                            subscribed = true;
+                            let ts = self.terminals.lock().unwrap().clone();
+                            line.send(hcwire::response(id, json!({"channel": null, "seq": 0, "terminals": ts}))).await.unwrap();
+                        }
+                        m => {
+                            let r = self.reply(id, m, &p);
+                            if line.send(r).await.is_err() { return }
+                        }
+                    }
+                }
+                ev = events.recv(), if subscribed => {
+                    if let Ok(ev) = ev {
+                        if line.send(hcwire::notification("event", ev)).await.is_err() { return }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn serve_framed(self, mut f: Framed<TcpStream, FrameCodec>) {
+        const CH: u32 = 7;
+        while let Some(Ok(fr)) = f.next().await {
+            if fr.channel == 0 {
+                let v: Value = serde_json::from_slice(&fr.payload).unwrap();
+                let id = v["id"].clone();
+                let method = v["method"].as_str().unwrap_or("");
+                let p = v.get("params").cloned().unwrap_or(json!({}));
+                if method == "terminal.attach" {
+                    let Some(t) = self.find(p["terminal"].as_str().unwrap_or("")) else {
+                        f.send(Frame::rpc(&hcwire::error_response(id, "not_found", "x"))).await.unwrap();
+                        continue;
+                    };
+                    let r = json!({"channel": CH, "terminal": t, "resize_notifications": false, "automatic_input": true});
+                    f.send(Frame::rpc(&hcwire::response(id, r))).await.unwrap();
+                    let hello = format!("welcome {}", t["address"].as_str().unwrap());
+                    f.send(Frame::data(CH, hello.into_bytes())).await.unwrap();
+                } else {
+                    f.send(Frame::rpc(&self.reply(id, method, &p))).await.unwrap();
+                }
+            } else if fr.channel == CH && fr.kind == KIND_DATA {
+                let mut echo = b"echo:".to_vec();
+                echo.extend_from_slice(&fr.payload);
+                f.send(Frame::data(CH, echo)).await.unwrap();
+            } else if fr.channel == CH && fr.kind == KIND_CLOSE {
+                f.send(Frame::close(CH)).await.unwrap();
+            }
+        }
+    }
+}
+
+pub fn agent_config(cluster: &str, pod: &str, core: &MockCore, workspace: &std::path::Path, mem_ratio: f64) -> AgentConfig {
+    AgentConfig {
+        cluster_addr: cluster.to_string(),
+        token: "test-token".into(),
+        pod_name: pod.into(),
+        node_name: "node-a".into(),
+        core: CoreTarget::Tcp(core.addr.clone()),
+        workspace: workspace.to_path_buf(),
+        cgroup_root: workspace.join("no-cgroup"),
+        heartbeat: Duration::from_millis(150),
+        hc_socket: None,
+        mock_health: Some(MockHealth {
+            mem_used_bytes: ((8u64 << 30) as f64 * mem_ratio) as u64,
+            mem_limit_bytes: 8 << 30,
+            mem_psi_avg10: 0.0,
+            cpu_usage_ratio: 0.1,
+        }),
+        backoff_min: Duration::from_millis(50),
+        backoff_max: Duration::from_millis(200),
+    }
+}
+
+pub fn make_repo(dir: &std::path::Path, remote: &str, warm: bool) {
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(dir.join(".git/config"), format!("[remote \"origin\"]\n\turl = {remote}\n")).unwrap();
+    if warm {
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+    }
+}
+
+/// A client of the cluster's frontend.
+pub struct Client {
+    line: Option<Framed<TcpStream, LineCodec>>,
+    framed: Option<Framed<TcpStream, FrameCodec>>,
+    next: u64,
+    /// Notifications and frames seen while waiting for responses.
+    pub backlog: Vec<Value>,
+    pub frames: Vec<Frame>,
+}
+
+impl Client {
+    pub async fn connect(addr: std::net::SocketAddr) -> Client {
+        Self::connect_with(addr, json!({"generation": 1})).await
+    }
+
+    pub async fn connect_with(addr: std::net::SocketAddr, hello: Value) -> Client {
+        let s = TcpStream::connect(addr).await.unwrap();
+        let mut c = Client { line: Some(Framed::new(s, LineCodec::default())), framed: None, next: 1, backlog: vec![], frames: vec![] };
+        let h = c.call("hello", hello).await;
+        assert!(h.get("result").is_some(), "{h}");
+        c
+    }
+
+    pub async fn connect_framed(addr: std::net::SocketAddr) -> Client {
+        let s = TcpStream::connect(addr).await.unwrap();
+        let mut line = Framed::new(s, LineCodec::default());
+        line.send(hcwire::request(0, "hello", json!({"framed": true}))).await.unwrap();
+        let r = line.next().await.unwrap().unwrap();
+        let v: Value = serde_json::from_slice(&r).unwrap();
+        assert_eq!(v["result"]["framed"], true);
+        let parts = line.into_parts();
+        let mut fp = FramedParts::new::<Frame>(parts.io, FrameCodec);
+        fp.read_buf = parts.read_buf;
+        Client { line: None, framed: Some(Framed::from_parts(fp)), next: 1, backlog: vec![], frames: vec![] }
+    }
+
+    /// Call and return the full response object.
+    pub async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        let req = hcwire::request(id, method, params);
+        if let Some(l) = self.line.as_mut() {
+            l.send(req).await.unwrap();
+        } else {
+            self.framed.as_mut().unwrap().send(Frame::rpc(&req)).await.unwrap();
+        }
+        let fut = async {
+            loop {
+                let v = self.next_rpc().await;
+                if v["id"] == id {
+                    return v;
+                }
+                self.backlog.push(v);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), fut).await.expect("response timed out")
+    }
+
+    /// Next JSON-RPC message (line mode or channel 0); stream frames go to `frames`.
+    pub async fn next_rpc(&mut self) -> Value {
+        loop {
+            if let Some(l) = self.line.as_mut() {
+                let b = l.next().await.unwrap().unwrap();
+                return serde_json::from_slice(&b).unwrap();
+            }
+            let f = self.framed.as_mut().unwrap().next().await.unwrap().unwrap();
+            if f.channel == 0 {
+                return serde_json::from_slice(&f.payload).unwrap();
+            }
+            self.frames.push(f);
+        }
+    }
+
+    pub async fn next_frame(&mut self) -> Frame {
+        if !self.frames.is_empty() {
+            return self.frames.remove(0);
+        }
+        let fut = async {
+            loop {
+                let f = self.framed.as_mut().unwrap().next().await.unwrap().unwrap();
+                if f.channel != 0 {
+                    return f;
+                }
+                self.backlog.push(serde_json::from_slice(&f.payload).unwrap());
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), fut).await.expect("frame timed out")
+    }
+
+    pub async fn send_frame(&mut self, f: Frame) {
+        self.framed.as_mut().unwrap().send(f).await.unwrap();
+    }
+
+    /// Wait for a notification matching `pred` (line mode).
+    pub async fn wait_notification(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
+        if let Some(i) = self.backlog.iter().position(&pred) {
+            return self.backlog.remove(i);
+        }
+        let fut = async {
+            loop {
+                let v = self.next_rpc().await;
+                if pred(&v) {
+                    return v;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), fut).await.expect("notification timed out")
+    }
+}
+
+/// Poll `f` until it returns Some, or panic after `secs`.
+pub async fn eventually<T, F, Fut>(secs: u64, what: &str, mut f: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let end = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        if tokio::time::Instant::now() > end {
+            panic!("timed out waiting for {what}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

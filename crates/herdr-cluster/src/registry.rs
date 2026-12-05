@@ -1,0 +1,290 @@
+//! Live worker pool: connections, telemetry, workspace index, drain state.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use herdr_proto::{ClusterToAgent, MuxOpener, NodeHealth, RemoteSession, RepoInfo};
+use tokio::sync::{mpsc, watch};
+
+use crate::scheduler::{select_pod, PodView, RunRequest, SchedConfig};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainState {
+    Active,
+    /// `SetDrain(true)` sent at this instant, not yet acknowledged.
+    Requested(Instant),
+    /// The agent acknowledged the drain at this instant.
+    Acked(Instant),
+}
+
+pub struct PodEntry {
+    pub pod: String,
+    pub node: String,
+    pub agent_version: String,
+    pub conn_id: u64,
+    pub opener: MuxOpener,
+    pub control: mpsc::Sender<ClusterToAgent>,
+    pub connected_at: Instant,
+    pub health: Option<NodeHealth>,
+    pub last_heartbeat: Option<Instant>,
+    pub repos: Vec<RepoInfo>,
+    pub sessions: Vec<RemoteSession>,
+    pub drain: DrainState,
+    /// Expiry instants of pending placements.
+    pending: Vec<Instant>,
+    /// Aborts the connection task.
+    pub abort: Option<tokio::task::AbortHandle>,
+}
+
+impl PodEntry {
+    pub fn new(
+        pod: String,
+        node: String,
+        agent_version: String,
+        conn_id: u64,
+        opener: MuxOpener,
+        control: mpsc::Sender<ClusterToAgent>,
+    ) -> Self {
+        PodEntry {
+            pod,
+            node,
+            agent_version,
+            conn_id,
+            opener,
+            control,
+            connected_at: Instant::now(),
+            health: None,
+            last_heartbeat: None,
+            repos: Vec::new(),
+            sessions: Vec::new(),
+            drain: DrainState::Active,
+            pending: Vec::new(),
+            abort: None,
+        }
+    }
+
+    fn view(&self, now: Instant) -> PodView {
+        PodView {
+            pod: self.pod.clone(),
+            health: self.health.clone(),
+            heartbeat_age: self.last_heartbeat.map(|t| now.duration_since(t)),
+            repos: self.repos.clone(),
+            draining: self.drain != DrainState::Active,
+            pending: self.pending.iter().filter(|e| **e > now).count() as u32,
+        }
+    }
+}
+
+/// A pending placement; dropping it leaves the slot counted for a short grace
+/// period so the pod's next heartbeat can pick the new session up.
+pub struct Reservation {
+    pub pod: String,
+    registry: Arc<Registry>,
+    slot: Instant,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let grace = Instant::now() + Duration::from_secs(3);
+        let mut pods = self.registry.pods.write().expect("registry lock");
+        if let Some(p) = pods.get_mut(&self.pod) {
+            if let Some(e) = p.pending.iter_mut().find(|e| **e == self.slot) {
+                *e = grace;
+            }
+        }
+    }
+}
+
+pub struct Registry {
+    pods: RwLock<BTreeMap<String, PodEntry>>,
+    next_conn: AtomicU64,
+    changes: watch::Sender<u64>,
+    me: std::sync::Weak<Registry>,
+}
+
+impl Registry {
+    pub fn new() -> Arc<Self> {
+        Arc::new_cyclic(|me| Registry {
+            pods: RwLock::new(BTreeMap::new()),
+            next_conn: AtomicU64::new(1),
+            changes: watch::channel(0).0,
+            me: me.clone(),
+        })
+    }
+
+    pub fn next_conn_id(&self) -> u64 {
+        self.next_conn.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// A receiver that ticks on every registry change.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn bump(&self) {
+        self.changes.send_modify(|g| *g += 1);
+    }
+
+    /// Register a connection, replacing (and aborting) an older one for the same pod.
+    pub fn insert(&self, entry: PodEntry) {
+        let old = self.pods.write().expect("registry lock").insert(entry.pod.clone(), entry);
+        if let Some(old) = old {
+            if let Some(a) = old.abort {
+                a.abort();
+            }
+        }
+        self.bump();
+    }
+
+    pub fn set_abort(&self, pod: &str, conn_id: u64, abort: tokio::task::AbortHandle) {
+        if let Some(p) = self.pods.write().expect("registry lock").get_mut(pod) {
+            if p.conn_id == conn_id {
+                p.abort = Some(abort);
+            }
+        }
+    }
+
+    /// Remove `pod` if `conn_id` is still its current connection. Returns true if removed.
+    pub fn remove(&self, pod: &str, conn_id: u64) -> bool {
+        let mut pods = self.pods.write().expect("registry lock");
+        let current = pods.get(pod).map(|p| p.conn_id == conn_id).unwrap_or(false);
+        if current {
+            pods.remove(pod);
+            drop(pods);
+            self.bump();
+        }
+        current
+    }
+
+    /// Mutate a pod entry if `conn_id` is current.
+    pub fn update<R>(&self, pod: &str, conn_id: u64, f: impl FnOnce(&mut PodEntry) -> R) -> Option<R> {
+        let r = {
+            let mut pods = self.pods.write().expect("registry lock");
+            let p = pods.get_mut(pod).filter(|p| p.conn_id == conn_id)?;
+            f(p)
+        };
+        self.bump();
+        Some(r)
+    }
+
+    pub fn with_pod<R>(&self, pod: &str, f: impl FnOnce(&PodEntry) -> R) -> Option<R> {
+        self.pods.read().expect("registry lock").get(pod).map(f)
+    }
+
+    pub fn opener(&self, pod: &str) -> Option<MuxOpener> {
+        self.with_pod(pod, |p| p.opener.clone())
+    }
+
+    pub fn pod_names(&self) -> Vec<String> {
+        self.pods.read().expect("registry lock").keys().cloned().collect()
+    }
+
+    pub fn contains(&self, pod: &str) -> bool {
+        self.pods.read().expect("registry lock").contains_key(pod)
+    }
+
+    pub fn views(&self) -> Vec<PodView> {
+        let now = Instant::now();
+        self.pods.read().expect("registry lock").values().map(|p| p.view(now)).collect()
+    }
+
+    /// Pick a pod for `req` and hold a pending slot on it.
+    pub fn reserve(&self, req: &RunRequest, cfg: &SchedConfig) -> Option<Reservation> {
+        let now = Instant::now();
+        let slot = now + Duration::from_secs(3600);
+        let pod = {
+            let mut pods = self.pods.write().expect("registry lock");
+            for p in pods.values_mut() {
+                p.pending.retain(|e| *e > now);
+            }
+            let views: Vec<PodView> = pods.values().map(|p| p.view(now)).collect();
+            let pod = select_pod(&views, req, cfg)?;
+            pods.get_mut(&pod)?.pending.push(slot);
+            pod
+        };
+        Some(Reservation { pod, registry: self.me.upgrade()?, slot })
+    }
+
+    /// Hold a slot on a specific pod (for `on:` placement).
+    /// Hold a slot on `pod` only if the scheduler would place work there now.
+    pub fn reserve_if_eligible(&self, pod: &str, cfg: &SchedConfig) -> Option<Reservation> {
+        let now = Instant::now();
+        let slot = now + Duration::from_secs(3600);
+        {
+            let mut pods = self.pods.write().expect("registry lock");
+            let p = pods.get_mut(pod)?;
+            p.pending.retain(|e| *e > now);
+            if !crate::scheduler::eligible(&p.view(now), cfg) {
+                return None;
+            }
+            p.pending.push(slot);
+        }
+        Some(Reservation { pod: pod.to_string(), registry: self.me.upgrade()?, slot })
+    }
+
+    pub fn reserve_on(&self, pod: &str) -> Option<Reservation> {
+        let slot = Instant::now() + Duration::from_secs(3600);
+        self.pods.write().expect("registry lock").get_mut(pod)?.pending.push(slot);
+        Some(Reservation { pod: pod.to_string(), registry: self.me.upgrade()?, slot })
+    }
+
+    /// Pods silent for longer than `after` (connected but no heartbeat counts from connect time).
+    pub fn stale(&self, after: Duration) -> Vec<(String, u64)> {
+        let now = Instant::now();
+        self.pods
+            .read()
+            .expect("registry lock")
+            .values()
+            .filter(|p| now.duration_since(p.last_heartbeat.unwrap_or(p.connected_at)) > after)
+            .map(|p| (p.pod.clone(), p.conn_id))
+            .collect()
+    }
+
+    /// Set the cluster-side drain state of the current connection for `pod`.
+    pub fn set_drain(&self, pod: &str, state: DrainState) {
+        if let Some(p) = self.pods.write().expect("registry lock").get_mut(pod) {
+            p.drain = state;
+        }
+        self.bump();
+    }
+
+    /// Send a control message to a pod.
+    pub fn send(&self, pod: &str, msg: ClusterToAgent) -> bool {
+        self.with_pod(pod, |p| p.control.try_send(msg).is_ok()).unwrap_or(false)
+    }
+
+    pub fn summary(&self) -> serde_json::Value {
+        let now = Instant::now();
+        let pods = self.pods.read().expect("registry lock");
+        serde_json::Value::Array(
+            pods.values()
+                .map(|p| {
+                    let v = p.view(now);
+                    serde_json::json!({
+                        "pod": p.pod,
+                        "node": p.node,
+                        "agent_version": p.agent_version,
+                        "connected_ms": now.duration_since(p.connected_at).as_millis() as u64,
+                        "heartbeat_age_ms": v.heartbeat_age.map(|a| a.as_millis() as u64),
+                        "drain": match p.drain { DrainState::Active => "active", DrainState::Requested(_) => "requested", DrainState::Acked(_) => "acked" },
+                        "pending": v.pending,
+                        "health": p.health.as_ref().map(|h| serde_json::json!({
+                            "mem_used_bytes": h.mem_used_bytes,
+                            "mem_limit_bytes": h.mem_limit_bytes,
+                            "mem_ratio": h.mem_ratio(),
+                            "mem_psi_avg10": h.mem_psi_avg10,
+                            "cpu_usage_ratio": h.cpu_usage_ratio,
+                            "active_sessions": h.active_sessions,
+                            "draining": h.draining,
+                        })),
+                        "repos": p.repos.iter().map(|r| serde_json::json!({
+                            "name": r.name(), "path": r.path, "remote": r.remote, "branch": r.branch, "warm": r.has_warm_cache
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect(),
+        )
+    }
+}
