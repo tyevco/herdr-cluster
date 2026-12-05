@@ -83,7 +83,8 @@ remotes (`ssh://`, `user@host:path`) are cloned, always after `--`.
 Scale-down considers only the highest ordinal (`herdr-worker-N`). That pod must be
 idle with no pending placements, and cluster memory must be under 35%. The cluster
 sends `SetDrain(true)`, waits for the agent's `DrainAck` plus 3 s, re-checks that the
-pod is still idle, and only then lowers `replicas`.
+pod is still idle (by its telemetry and by its core's `terminal.list`), and only
+then lowers `replicas`.
 
 ## `hc` inside a worker pod
 
@@ -182,6 +183,27 @@ old link timed out. The scheduler trusts telemetry only from verified pods.
 **Version and features** reported to clients come from the workers' cores:
 the oldest version among them (or `--core-version`, env `HERDR_CORE_VERSION`),
 and only the features every one of them announces.
+
+**Limits** (so one client or pod cannot exhaust the control plane):
+
+| what | limit |
+|---|---|
+| client JSON-RPC line, or channel-0 frame | 12 MiB (hc sends at most 8 MB raw as base64); other channels are untouched |
+| client connections (TCP and unix together) | 256 |
+| agent connections | 256 |
+| `hc` clients per pod through its agent | 32 |
+| requests in progress per connection | 64 (more get `data.kind: "busy"`) |
+| chunked puts open per connection | 8 |
+| yamux per agent link | 256 streams, 64 MiB receive window |
+| calls to a worker | 60 s; waits (`terminal.wait`, `machine.exec`, `wait: true`) their own `timeout` + 30 s, else 1 h (exec 630 s) |
+| WAL rows per pod | `--wal-sessions-per-pod` (env `HERDR_WAL_SESSIONS_PER_POD`, 512); a new one displaces the pod's oldest finished row |
+| WAL retention | exited rows 24 h, orphaned rows 7 days (children move up to the removed row's parent) |
+| cluster documents | 1024, 64 MiB together |
+
+A pod's session sync is written in one redb transaction, off the async
+runtime. Before scaling a pod away, the cluster also asks the pod's core for
+live terminals (`terminal.list`), so an agent that reports itself idle cannot
+get a busy pod removed.
 
 The agent link is plain TCP inside the cluster network; TLS on it is not done
 yet. The client listener has no auth of its own: expose it only on the tailnet,

@@ -19,6 +19,13 @@ use tokio::net::TcpListener;
 
 pub use config::ClusterConfig;
 
+/// Client connections (TCP and unix socket together) served at once.
+pub const MAX_CLIENT_CONNS: usize = 256;
+/// Agent connections (pods, and handshakes in progress) at once.
+pub const MAX_AGENT_CONNS: usize = 256;
+/// `hc` clients one pod may have connected through its agent at once.
+pub const MAX_CLIENT_RPC_PER_POD: usize = 32;
+
 /// Version reported to clients until a worker's core tells us its own.
 pub const HC_COMPAT_VERSION: &str = "0.1.23";
 
@@ -181,18 +188,28 @@ pub async fn start_with(
     tasks.push(tokio::spawn(agents::serve(agent_l, shared.clone())));
     tasks.push(tokio::spawn(agents::reaper(shared.clone())));
 
+    let client_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CLIENT_CONNS));
     let mut client_addr = None;
     if let Some(addr) = &shared.cfg.client_listen {
         let l = TcpListener::bind(addr).await?;
         client_addr = Some(l.local_addr()?);
         tracing::info!(addr = %l.local_addr()?, "client TCP listener");
         let s = shared.clone();
+        let slots = client_slots.clone();
         tasks.push(tokio::spawn(async move {
             loop {
                 match l.accept().await {
-                    Ok((sock, _)) => {
+                    Ok((sock, peer)) => {
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            tracing::warn!(%peer, "client refused: {MAX_CLIENT_CONNS} connections already open");
+                            continue;
+                        };
                         let _ = sock.set_nodelay(true);
-                        tokio::spawn(frontend::serve_conn(sock, s.clone()));
+                        let s = s.clone();
+                        tokio::spawn(async move {
+                            frontend::serve_conn(sock, s).await;
+                            drop(slot);
+                        });
                     }
                     Err(e) => {
                         tracing::warn!("client accept: {e}");
@@ -212,11 +229,22 @@ pub async fn start_with(
         let l = tokio::net::UnixListener::bind(path)?;
         tracing::info!(path = %path.display(), "client unix socket (HC_SOCKET)");
         let s = shared.clone();
+        let slots = client_slots.clone();
         tasks.push(tokio::spawn(async move {
             loop {
                 match l.accept().await {
                     Ok((sock, _)) => {
-                        tokio::spawn(frontend::serve_conn(sock, s.clone()));
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            tracing::warn!(
+                                "unix client refused: {MAX_CLIENT_CONNS} connections already open"
+                            );
+                            continue;
+                        };
+                        let s = s.clone();
+                        tokio::spawn(async move {
+                            frontend::serve_conn(sock, s).await;
+                            drop(slot);
+                        });
                     }
                     Err(e) => {
                         tracing::warn!("unix accept: {e}");

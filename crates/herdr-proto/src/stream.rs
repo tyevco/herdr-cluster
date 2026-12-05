@@ -107,11 +107,13 @@ where
 }
 
 /// Yamux settings: streams may grow to at least 1 MiB windows so bulk output on
-/// one stream never starves keystrokes on another.
+/// one stream never starves keystrokes on another, while what one connection
+/// can make its peer buffer stays bounded (64 MiB across its streams).
 pub fn yamux_config() -> yamux::Config {
     let mut cfg = yamux::Config::default();
-    cfg.set_max_connection_receive_window(Some(512 * 1024 * 1024));
-    cfg.set_max_num_streams(512);
+    // Streams first: the window must cover 256 KiB for each of them.
+    cfg.set_max_num_streams(256);
+    cfg.set_max_connection_receive_window(Some(64 * 1024 * 1024));
     cfg
 }
 

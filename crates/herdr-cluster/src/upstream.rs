@@ -53,6 +53,40 @@ pub async fn line_client(shared: &Shared, pod: &str) -> Result<LineClient<MuxStr
     Ok(c)
 }
 
+/// How long an ordinary call to a worker may take.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Slack on top of a timeout the request carries itself.
+const SLACK: Duration = Duration::from_secs(30);
+
+/// How long `method` may take upstream: a request that waits by design
+/// (`terminal.wait`, `machine.exec`, `run`/`send` with `wait`) gets the
+/// timeout it carries plus slack, else an hour for waits; anything else a
+/// minute. `None`: no limit.
+pub fn timeout_for(method: &str, params: &Value) -> Option<Duration> {
+    let own = params
+        .get("timeout")
+        .and_then(Value::as_f64)
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .map(|t| Duration::from_secs_f64(t.min(86_400.0)) + SLACK);
+    let waits = method == "terminal.wait"
+        || method == "machine.exec"
+        || params.get("wait").and_then(Value::as_bool) == Some(true);
+    Some(match (waits, own) {
+        (true, Some(t)) => t,
+        (true, None) if method == "machine.exec" => Duration::from_secs(600) + SLACK,
+        (true, None) => Duration::from_secs(3600),
+        (false, _) => CALL_TIMEOUT,
+    })
+}
+
+pub fn timed_out(pod: &str, method: &str) -> RpcError {
+    RpcError::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("{method} on {pod} did not answer in time"),
+    ))
+}
+
 /// One request on a fresh stream; returns the raw response object.
 pub async fn call_raw(
     shared: &Shared,
@@ -60,8 +94,17 @@ pub async fn call_raw(
     method: &str,
     params: Value,
 ) -> Result<Value, RpcError> {
-    let mut c = line_client(shared, pod).await?;
-    c.call_raw(method, params).await
+    let limit = timeout_for(method, &params);
+    let call = async {
+        let mut c = line_client(shared, pod).await?;
+        c.call_raw(method, params).await
+    };
+    match limit {
+        Some(d) => tokio::time::timeout(d, call)
+            .await
+            .unwrap_or_else(|_| Err(timed_out(pod, method))),
+        None => call.await,
+    }
 }
 
 /// One request; `Ok(result)` or the core's error.
@@ -82,20 +125,25 @@ pub async fn framed_call(
     method: &str,
     params: Value,
 ) -> Result<(Framed<MuxStream, FrameCodec>, Value), RpcError> {
-    let mut s = open(shared, pod).await?;
-    hello_framed(&mut s, json!({})).await?;
-    let mut f = Framed::new(s, FrameCodec);
-    f.send(Frame::rpc(&hcwire::request(1, method, params)))
-        .await?;
-    loop {
-        let fr = f.next().await.ok_or(RpcError::Closed)??;
-        if fr.channel != RPC_CHANNEL {
-            continue;
+    let call = async {
+        let mut s = open(shared, pod).await?;
+        hello_framed(&mut s, json!({})).await?;
+        let mut f = Framed::new(s, FrameCodec);
+        f.send(Frame::rpc(&hcwire::request(1, method, params)))
+            .await?;
+        loop {
+            let fr = f.next().await.ok_or(RpcError::Closed)??;
+            if fr.channel != RPC_CHANNEL {
+                continue;
+            }
+            let v: Value =
+                serde_json::from_slice(&fr.payload).map_err(|e| RpcError::Bad(e.to_string()))?;
+            if v.get("id").and_then(Value::as_u64) == Some(1) {
+                return Ok((f, v));
+            }
         }
-        let v: Value =
-            serde_json::from_slice(&fr.payload).map_err(|e| RpcError::Bad(e.to_string()))?;
-        if v.get("id").and_then(Value::as_u64) == Some(1) {
-            return Ok((f, v));
-        }
-    }
+    };
+    tokio::time::timeout(CALL_TIMEOUT, call)
+        .await
+        .unwrap_or_else(|_| Err(timed_out(pod, method)))
 }

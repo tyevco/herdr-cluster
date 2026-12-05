@@ -138,10 +138,8 @@ struct Conn {
     next_channel: AtomicU32,
     routes: Mutex<HashMap<u32, Route>>,
     line_subs: Mutex<Vec<Tasks>>,
-    /// `transfer` id -> pod, for chunked puts.
-    transfers: Mutex<HashMap<String, String>>,
-    /// One persistent upstream per pod for connection-bound state (chunked puts).
-    sticky: tokio::sync::Mutex<HashMap<String, LineClient<MuxStream>>>,
+    /// Chunked puts in progress, by `transfer` id.
+    transfers: Mutex<HashMap<String, Transfer>>,
     /// What a dialing core calls us (`hello.calls_you`, e.g. `k3s`). hc does not
     /// re-prefix addresses that already hold a `/`, so we add `k3s/` ourselves
     /// and strip it from what comes in.
@@ -247,13 +245,12 @@ where
         routes: Mutex::new(HashMap::new()),
         line_subs: Mutex::new(Vec::new()),
         transfers: Mutex::new(HashMap::new()),
-        sticky: tokio::sync::Mutex::new(HashMap::new()),
         calls_you: Mutex::new(None),
         inflight: AtomicU32::new(0),
         origin,
     });
 
-    let mut line = Framed::new(io, LineCodec::default());
+    let mut line = Framed::new(io, LineCodec::with_max(hcwire::MAX_RPC));
     let framed = loop {
         tokio::select! {
             msg = line.next() => {
@@ -363,9 +360,25 @@ async fn framed_loop<S>(
     }
 }
 
+/// Requests one connection may have in progress at once; more are refused.
+pub const MAX_INFLIGHT: u32 = 64;
+
+/// Chunked puts one connection may have open at once.
+const MAX_TRANSFERS: usize = 8;
+
 fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value) {
     let conn = conn.clone();
-    conn.inflight.fetch_add(1, Ordering::SeqCst);
+    if conn.inflight.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT {
+        conn.inflight.fetch_sub(1, Ordering::SeqCst);
+        let msg = json!({"jsonrpc": "2.0", "id": id, "error": {
+            "code": -32000,
+            "message": format!("too many requests in progress on this connection (at most {MAX_INFLIGHT})"),
+            "data": {"kind": "busy"},
+        }});
+        // Never wait here: this runs on the connection's read loop.
+        let _ = conn.out.try_send(Out::Rpc(msg));
+        return;
+    }
     tokio::spawn(async move {
         struct Done<'a>(&'a AtomicU32);
         impl Drop for Done<'_> {
@@ -911,6 +924,7 @@ fn local_doc(shared: &Shared, method: &str, params: &Value) -> Reply {
             "code": -32000, "message": format!("version mismatch: now {stored}"),
             "data": {"kind": "version_mismatch", "version": stored}
         })),
+        Err(crate::store::StoreError::Quota(q)) => err("quota", q),
         Err(e) => err("internal", e.to_string()),
     }
 }
@@ -1587,7 +1601,13 @@ async fn open_subscription(
     let mut p = params.clone();
     localize_params(&mut p, pod);
     let mut client = upstream::line_client(shared, pod).await?;
-    let mut res = into_result(client.call_raw("events.subscribe", p).await?)?;
+    let raw = tokio::time::timeout(
+        upstream::CALL_TIMEOUT,
+        client.call_raw("events.subscribe", p),
+    )
+    .await
+    .unwrap_or_else(|_| Err(upstream::timed_out(pod, "events.subscribe")))?;
+    let mut res = into_result(raw)?;
     qualify_addresses(&mut res, pod);
     let terms = match res.get_mut("terminals").map(Value::take) {
         Some(Value::Array(a)) => a,
@@ -1624,7 +1644,14 @@ async fn pump_events(
 }
 
 // ---------------------------------------------------------------------------
-// Chunked puts: connection-bound on the worker, so they share one upstream.
+// Chunked puts: connection-bound on the worker, so each transfer keeps the
+// upstream connection it began on.
+
+struct Transfer {
+    pod: String,
+    /// `None` while a call on the transfer is in progress.
+    client: Option<LineClient<MuxStream>>,
+}
 
 async fn put_begin(conn: &Arc<Conn>, mut params: Value) -> Reply {
     let shared = &conn.shared;
@@ -1640,62 +1667,105 @@ async fn put_begin(conn: &Arc<Conn>, mut params: Value) -> Reply {
     ) else {
         return err("usage", "terminal and transfer are required");
     };
+    {
+        let t = conn.transfers.lock().expect("transfers");
+        if t.contains_key(&transfer) {
+            return err("usage", format!("transfer {transfer} is already open"));
+        }
+        if t.len() >= MAX_TRANSFERS {
+            return err(
+                "busy",
+                format!("at most {MAX_TRANSFERS} transfers at once on a connection"),
+            );
+        }
+    }
     let (pod, local) = match resolve(shared, &target).await {
         Ok(x) => x,
         Err(r) => return r,
     };
     params["terminal"] = Value::String(local);
-    conn.transfers
-        .lock()
-        .expect("transfers")
-        .insert(transfer, pod.clone());
-    sticky_call(conn, &pod, "terminal.put_begin", params).await
+    let mut client = match upstream::line_client(shared, &pod).await {
+        Ok(c) => c,
+        Err(e) => return rpc_err(e),
+    };
+    let reply = transfer_call(&mut client, &pod, "terminal.put_begin", params).await;
+    if matches!(&reply, Reply::Raw(raw) if raw.get("error").is_none()) {
+        conn.transfers.lock().expect("transfers").insert(
+            transfer,
+            Transfer {
+                pod,
+                client: Some(client),
+            },
+        );
+    }
+    reply
 }
 
 async fn put_piece(conn: &Arc<Conn>, method: &str, params: Value) -> Reply {
-    let Some(transfer) = params.get("transfer").and_then(Value::as_str) else {
+    let Some(transfer) = params
+        .get("transfer")
+        .and_then(Value::as_str)
+        .map(String::from)
+    else {
         return err("usage", "transfer is required");
     };
-    let pod = conn
-        .transfers
-        .lock()
-        .expect("transfers")
-        .get(transfer)
-        .cloned();
-    let Some(pod) = pod else {
-        return err(
-            "not_found",
-            format!("no transfer {transfer} on this connection"),
-        );
+    // Take the transfer's upstream out: no lock is held across the call.
+    let taken = {
+        let mut t = conn.transfers.lock().expect("transfers");
+        match t.get_mut(&transfer) {
+            None => None,
+            Some(tr) => Some((tr.pod.clone(), tr.client.take())),
+        }
     };
-    if method != "terminal.put_chunk" {
-        conn.transfers.lock().expect("transfers").remove(transfer);
+    let (pod, mut client) = match taken {
+        None => {
+            return err(
+                "not_found",
+                format!("no transfer {transfer} on this connection"),
+            )
+        }
+        Some((_, None)) => {
+            return err(
+                "busy",
+                format!("transfer {transfer} has a call in progress"),
+            )
+        }
+        Some((pod, Some(c))) => (pod, c),
+    };
+    let reply = transfer_call(&mut client, &pod, method, params).await;
+    let failed = !matches!(&reply, Reply::Raw(raw) if raw.get("error").is_none());
+    let mut t = conn.transfers.lock().expect("transfers");
+    if method == "terminal.put_chunk" && !failed {
+        if let Some(tr) = t.get_mut(&transfer) {
+            tr.client = Some(client);
+        }
+    } else {
+        t.remove(&transfer);
     }
-    sticky_call(conn, &pod, method, params).await
+    reply
 }
 
-async fn sticky_call(conn: &Arc<Conn>, pod: &str, method: &str, params: Value) -> Reply {
-    let mut sticky = conn.sticky.lock().await;
-    if !sticky.contains_key(pod) {
-        match upstream::line_client(&conn.shared, pod).await {
-            Ok(c) => {
-                sticky.insert(pod.to_string(), c);
-            }
-            Err(e) => return rpc_err(e),
-        }
-    }
-    let c = sticky.get_mut(pod).expect("sticky client");
-    match c.call_raw(method, params).await {
+async fn transfer_call(
+    client: &mut LineClient<MuxStream>,
+    pod: &str,
+    method: &str,
+    params: Value,
+) -> Reply {
+    let limit = upstream::timeout_for(method, &params);
+    let res = match limit {
+        Some(d) => tokio::time::timeout(d, client.call_raw(method, params))
+            .await
+            .unwrap_or_else(|_| Err(upstream::timed_out(pod, method))),
+        None => client.call_raw(method, params).await,
+    };
+    match res {
         Ok(mut raw) => {
             if let Some(r) = raw.get_mut("result") {
                 qualify_addresses(r, pod);
             }
             Reply::Raw(raw)
         }
-        Err(e) => {
-            sticky.remove(pod);
-            rpc_err(e)
-        }
+        Err(e) => rpc_err(e),
     }
 }
 

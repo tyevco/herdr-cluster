@@ -67,7 +67,13 @@ pub enum StoreError {
     Decode(#[from] rmp_serde::decode::Error),
     #[error("version mismatch: stored {stored}")]
     VersionMismatch { stored: u64 },
+    #[error("quota: {0}")]
+    Quota(String),
 }
+
+/// Documents the cluster keeps at most, and their total size.
+pub const MAX_DOCS: usize = 1024;
+pub const MAX_DOC_BYTES: usize = 64 * 1024 * 1024;
 
 macro_rules! db_err {
     ($($t:ty),*) => { $(impl From<$t> for StoreError { fn from(e: $t) -> Self { StoreError::Db(e.to_string()) } })* };
@@ -84,7 +90,11 @@ db_err!(
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// Point every child of `old` at `new`.
-fn reparent(t: &mut redb::Table<&str, &[u8]>, old: &str, new: Option<&str>) -> Result<()> {
+fn reparent(
+    t: &mut redb::Table<'_, &'static str, &'static [u8]>,
+    old: &str,
+    new: Option<&str>,
+) -> Result<()> {
     let mut moved = Vec::new();
     for row in t.iter()? {
         let (k, v) = row?;
@@ -111,6 +121,54 @@ pub struct Store {
     db: Database,
 }
 
+/// Session rows inside one write transaction ([`Store::batch`]).
+pub struct Batch<'a, 'txn> {
+    t: &'a mut redb::Table<'txn, &'static str, &'static [u8]>,
+}
+
+impl Batch<'_, '_> {
+    pub fn get(&self, id: &str) -> Result<Option<PersistedSession>> {
+        match self.t.get(id)? {
+            Some(v) => Ok(Some(rmp_serde::from_slice(v.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn put(&mut self, s: &PersistedSession) -> Result<()> {
+        let bytes = rmp_serde::to_vec_named(s)?;
+        self.t.insert(s.session_id.as_str(), bytes.as_slice())?;
+        Ok(())
+    }
+
+    /// Remove a row; its children move up to its parent.
+    pub fn remove(&mut self, id: &str) -> Result<bool> {
+        let removed: Option<PersistedSession> = match self.t.remove(id)? {
+            Some(v) => Some(rmp_serde::from_slice(v.value())?),
+            None => None,
+        };
+        match removed {
+            Some(r) => {
+                reparent(self.t, id, r.parent.as_deref())?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Every row of `pod`.
+    pub fn pod_rows(&self, pod: &str) -> Result<Vec<PersistedSession>> {
+        let mut out = Vec::new();
+        for row in self.t.iter()? {
+            let (_, v) = row?;
+            let s: PersistedSession = rmp_serde::from_slice(v.value())?;
+            if s.pod_name == pod {
+                out.push(s);
+            }
+        }
+        Ok(out)
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -122,6 +180,43 @@ impl Store {
         tx.open_table(DOCS)?;
         tx.commit()?;
         Ok(Store { db })
+    }
+
+    /// Run `f` over the session rows in one write transaction; nothing is
+    /// written if it fails.
+    pub fn batch<R>(&self, f: impl FnOnce(&mut Batch<'_, '_>) -> Result<R>) -> Result<R> {
+        let tx = self.db.begin_write()?;
+        let r = {
+            let mut t = tx.open_table(SESSIONS)?;
+            f(&mut Batch { t: &mut t })?
+        };
+        tx.commit()?;
+        Ok(r)
+    }
+
+    /// Drop rows of sessions that exited before `exited_before`, or were
+    /// orphaned before `orphaned_before` (ms since the epoch).
+    pub fn prune(&self, exited_before: u64, orphaned_before: u64) -> Result<usize> {
+        let old: Vec<String> = self
+            .list()?
+            .into_iter()
+            .filter(|s| match s.state {
+                SessionState::Exited(_) => s.updated_at < exited_before,
+                SessionState::Orphaned => s.updated_at < orphaned_before,
+                SessionState::Running => false,
+            })
+            .map(|s| s.session_id)
+            .collect();
+        if old.is_empty() {
+            return Ok(0);
+        }
+        self.batch(|b| {
+            let mut n = 0;
+            for id in &old {
+                n += b.remove(id)? as usize;
+            }
+            Ok(n)
+        })
     }
 
     pub fn upsert(&self, s: &PersistedSession) -> Result<()> {
@@ -145,21 +240,7 @@ impl Store {
     /// Remove a session. Its children move up to its parent, so a run tree
     /// stays connected when a terminal in the middle of it goes away.
     pub fn remove(&self, id: &str) -> Result<bool> {
-        let tx = self.db.begin_write()?;
-        let existed;
-        {
-            let mut t = tx.open_table(SESSIONS)?;
-            let removed: Option<PersistedSession> = match t.remove(id)? {
-                Some(v) => Some(rmp_serde::from_slice(v.value())?),
-                None => None,
-            };
-            existed = removed.is_some();
-            if let Some(removed) = removed {
-                reparent(&mut t, id, removed.parent.as_deref())?;
-            }
-        }
-        tx.commit()?;
-        Ok(existed)
+        self.batch(|b| b.remove(id))
     }
 
     /// Children of `old` become children of `new` (a resumed session takes
@@ -348,6 +429,26 @@ impl Store {
                     return Err(StoreError::VersionMismatch { stored });
                 }
             }
+            if !value.is_null() {
+                let new_len = value.to_string().len();
+                let (mut count, mut total, mut mine) = (0usize, 0usize, None);
+                for row in t.iter()? {
+                    let (k, v) = row?;
+                    count += 1;
+                    total += v.value().len();
+                    if k.value() == name {
+                        mine = Some(v.value().len());
+                    }
+                }
+                if mine.is_none() && count >= MAX_DOCS {
+                    return Err(StoreError::Quota(format!("at most {MAX_DOCS} documents")));
+                }
+                if total - mine.unwrap_or(0) + new_len > MAX_DOC_BYTES {
+                    return Err(StoreError::Quota(format!(
+                        "documents take at most {MAX_DOC_BYTES} bytes together"
+                    )));
+                }
+            }
             version = stored + 1;
             let doc = StoredDoc {
                 version,
@@ -457,6 +558,42 @@ mod tests {
         // A loop does not hang the walk.
         s.set_lineage("w1/t2", Some("w1/t1".into()), None).unwrap();
         assert!(!s.in_tree("w0/t1", "w1/t1").unwrap());
+    }
+
+    #[test]
+    fn prunes_old_finished_rows_and_keeps_trees_connected() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(&d.path().join("s.redb")).unwrap();
+        let mut old = sess("w0/t2", "w0", SessionState::Exited(0));
+        old.updated_at = 10;
+        s.upsert(&sess("w0/t1", "w0", SessionState::Running))
+            .unwrap();
+        s.upsert(&old).unwrap();
+        s.upsert(&sess("w0/t3", "w0", SessionState::Running))
+            .unwrap();
+        s.set_lineage("w0/t2", Some("w0/t1".into()), None).unwrap();
+        s.set_lineage("w0/t3", Some("w0/t2".into()), None).unwrap();
+        assert_eq!(s.prune(100, 0).unwrap(), 1);
+        assert!(s.get("w0/t2").unwrap().is_none());
+        assert!(s.in_tree("w0/t1", "w0/t3").unwrap());
+        assert_eq!(s.prune(100, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn docs_have_a_quota() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(&d.path().join("s.redb")).unwrap();
+        for i in 0..MAX_DOCS {
+            s.doc_set(&format!("d{i}"), &serde_json::json!(1), None)
+                .unwrap();
+        }
+        assert!(matches!(
+            s.doc_set("one-more", &serde_json::json!(1), None),
+            Err(StoreError::Quota(_))
+        ));
+        // Rewriting or deleting one is still fine.
+        s.doc_set("d1", &serde_json::json!(2), None).unwrap();
+        s.doc_set("d2", &serde_json::Value::Null, None).unwrap();
     }
 
     #[test]

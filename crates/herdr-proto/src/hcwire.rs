@@ -18,6 +18,10 @@ pub const RPC_CHANNEL: u32 = 0;
 pub const FRAME_HEADER: usize = 9;
 pub const MAX_FRAME_PAYLOAD: usize = 64 * 1024 * 1024;
 pub const MAX_LINE: usize = 64 * 1024 * 1024;
+/// Largest JSON-RPC message accepted from a client: a line, or a channel-0
+/// frame. hc's biggest requests carry 8 MB raw (`file.write`, `terminal.put`,
+/// `machine.exec` input) as base64, about 10.7 MiB of JSON.
+pub const MAX_RPC: usize = 12 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -65,6 +69,14 @@ impl Decoder for FrameCodec {
             return Ok(None);
         }
         let len = u32::from_le_bytes([src[5], src[6], src[7], src[8]]) as usize;
+        // Only the header is read here: payloads of other channels stay opaque.
+        let channel = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+        if channel == RPC_CHANNEL && len > MAX_RPC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("RPC frame of {len} bytes exceeds {MAX_RPC}"),
+            ));
+        }
         if len > MAX_FRAME_PAYLOAD {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -101,9 +113,23 @@ impl Encoder<Frame> for FrameCodec {
 }
 
 /// Newline-delimited JSON. Decodes to raw line bytes (without `\n`), encodes a `Value`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LineCodec {
     scanned: usize,
+    max: usize,
+}
+
+impl Default for LineCodec {
+    fn default() -> Self {
+        LineCodec::with_max(MAX_LINE)
+    }
+}
+
+impl LineCodec {
+    /// Refuse lines longer than `max` bytes.
+    pub fn with_max(max: usize) -> Self {
+        LineCodec { scanned: 0, max }
+    }
 }
 
 impl Decoder for LineCodec {
@@ -122,7 +148,7 @@ impl Decoder for LineCodec {
             return Ok(Some(line.freeze()));
         }
         self.scanned = src.len();
-        if src.len() > MAX_LINE {
+        if src.len() > self.max {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "line too long",
@@ -416,6 +442,33 @@ mod tests {
             assert!(methods.iter().any(|x| x == m), "missing {m}");
         }
         assert!(frames.iter().any(|f| f.kind == KIND_CREDIT));
+    }
+
+    #[test]
+    fn rpc_frames_and_lines_are_capped_but_streams_are_not() {
+        let header = |ch: u32, len: usize| {
+            let mut b = BytesMut::new();
+            b.put_u32_le(ch);
+            b.put_u8(KIND_DATA);
+            b.put_u32_le(len as u32);
+            b
+        };
+        // An oversized RPC frame is refused from its header alone.
+        assert!(FrameCodec
+            .decode(&mut header(RPC_CHANNEL, MAX_RPC + 1))
+            .is_err());
+        // The same size on a stream channel waits for its payload.
+        assert!(FrameCodec
+            .decode(&mut header(7, MAX_RPC + 1))
+            .unwrap()
+            .is_none());
+        let mut c = LineCodec::with_max(8);
+        assert!(c.decode(&mut BytesMut::from(&b"0123456789"[..])).is_err());
+        let mut c = LineCodec::with_max(8);
+        assert!(c
+            .decode(&mut BytesMut::from(&b"01234\n"[..]))
+            .unwrap()
+            .is_some());
     }
 
     #[test]
