@@ -56,14 +56,18 @@ pub struct ServeArgs {
 
     /// The listener `tailscale serve --proxy-protocol=2 --tcp=<port>` forwards
     /// to (each connection starts with a PROXY header).
-    #[arg(long, env = "HERDR_TS_LISTEN", default_value = "127.0.0.1:9479")]
+    #[arg(
+        long = "client-proxy-listen",
+        env = "HERDR_CLIENT_PROXY_LISTEN",
+        default_value = "127.0.0.1:9479"
+    )]
     pub ts_listen: String,
 
     /// tailscaled's LocalAPI socket (the sidecar's, on a shared volume).
     #[arg(
-        long,
-        env = "HERDR_TS_SOCKET",
-        default_value = "/var/run/tailscale/tailscaled.sock"
+        long = "ts-localapi-sock",
+        env = "HERDR_TS_LOCALAPI_SOCK",
+        default_value = "/run/tailscale/tailscaled.sock"
     )]
     pub ts_socket: PathBuf,
 
@@ -218,7 +222,7 @@ impl ClusterConfig {
             ),
             ClientAuthMode::Tailscale if a.client_listen.is_some() => anyhow::bail!(
                 "HERDR_CLIENT_LISTEN is an unauthenticated listener, only for --client-auth none; \
-                 tailnet clients come through HERDR_TS_LISTEN"
+                 tailnet clients come through HERDR_CLIENT_PROXY_LISTEN"
             ),
             ClientAuthMode::Tailscale if a.ts_capability.trim().is_empty() => anyhow::bail!(
                 "--client-auth tailscale needs HERDR_TS_CAPABILITY (the tailnet grant capability)"
