@@ -232,8 +232,13 @@ pub async fn scale_up(
     // spent: a new pod would wait too, and that one gets the next free account.
     let waiting = shared.registry.waiting_for_account();
     if !waiting.is_empty() {
-        tracing::info!(?waiting, "runs are queued but pods are waiting for Claude accounts; not scaling up");
-        shared.set_scaler_status(json!({"enabled": true, "last": "held: pods waiting for accounts", "waiting": waiting}));
+        let status = json!({"enabled": true, "last": "held: pods waiting for accounts", "waiting": waiting});
+        // Pressure arrives about every second while runs queue: say it once
+        // per change, not every time.
+        if shared.scaler_status() != status {
+            tracing::info!(?waiting, "runs are queued but pods are waiting for Claude accounts; not scaling up");
+            shared.set_scaler_status(status);
+        }
         return Ok(false);
     }
     let r = scaler.replicas().await?;

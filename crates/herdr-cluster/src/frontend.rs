@@ -20,7 +20,8 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use herdr_proto::coreclient::{into_result, LineClient, RpcError};
 use herdr_proto::hcwire::{
-    self, classify, error_response, localize_params, notification, qualify_addresses, response, split_address,
+    self, classify, error_response, localize_params, notification, qualify_addresses, qualify_for_machine,
+    response, split_address,
     Frame, FrameCodec, LineCodec, Rpc, KIND_CLOSE, KIND_DATA, RPC_CHANNEL,
 };
 use herdr_proto::{MuxStream, RemoteSession};
@@ -138,7 +139,7 @@ impl Conn {
     /// Addresses as the client should see them.
     fn outward(&self, v: &mut Value) {
         if let Some(cy) = self.calls_you() {
-            qualify_addresses(v, &cy);
+            qualify_for_machine(v, &cy);
         }
     }
     fn clear(&self) {
@@ -1020,7 +1021,7 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
                         let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
                         if let Some(p) = msg.get_mut("params") {
                             if let Some(cy) = &calls_you {
-                                qualify_addresses(p, cy);
+                                qualify_for_machine(p, cy);
                             }
                             if let Some(p) = p.as_object_mut() {
                                 p.insert("seq".into(), json!(n));
