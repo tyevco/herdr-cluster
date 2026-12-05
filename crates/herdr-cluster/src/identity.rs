@@ -1,7 +1,8 @@
 //! Who a client on the tailnet listener is.
 //!
 //! A `tailscaled` sidecar forwards the tailnet port to herdr-cluster with
-//! `tailscale serve --proxy-protocol=2 --tcp=<port> tcp://127.0.0.1:<ts-listen>`.
+//! `tailscale serve --proxy-protocol=2 --tcp=<port> tcp://<ts-listen>` (`HERDR_TS_LISTEN`,
+//! default `127.0.0.2:9479`).
 //! Each connection starts with a PROXY protocol header naming the real peer
 //! (`100.x.y.z:port`); the cluster asks the sidecar's LocalAPI who that is
 //! (`GET /localapi/v0/whois?addr=...` on its unix socket) and reads the

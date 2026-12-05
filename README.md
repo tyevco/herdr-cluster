@@ -23,7 +23,7 @@ The wire protocol was traced from a live hc 0.1.23. See [docs/protocol.md](docs/
 **As a machine of your local hc** (recommended; works from any OS):
 
 ```sh
-hc machine add --via "herdr-cluster bridge --addr herdr-cluster:9478" --name k3s
+hc machine add --via "herdr-cluster bridge --addr <tailnet-host>:9478" --name k3s
 hc ls                                    # ... k3s/herdr-worker-0/t1 ...
 hc run --bg --on k3s claude              # the cluster's scheduler picks the pod
 hc run --bg --on k3s --label repo=app claude                    # prefer pods holding `app`
@@ -31,8 +31,9 @@ hc run --bg --on k3s --label herdr-cluster/on=herdr-worker-1 bash   # pin a pod
 hc attach k3s/herdr-worker-0/t1
 ```
 
-`herdr-cluster:9478` is the cluster's tailnet name: a `tailscaled` sidecar serves
-it, and only people with the tailnet grant get in (see [Client identity](#client-identity)).
+`<tailnet-host>` is the hostname the cluster's `tailscaled` sidecar joins the tailnet
+under (e.g. `herdr`, so `herdr:9478`); it serves port 9478, and only people
+with the tailnet grant get in (see [Client identity](#client-identity)).
 
 **Directly**: `HC_SOCKET=/run/herdr/cluster.sock hc ls` in the control-plane pod
 (`kubectl exec`; an operator), or any JSON-RPC client through the tailnet.
@@ -40,12 +41,12 @@ it, and only people with the tailnet grant get in (see [Client identity](#client
 **Extension methods** (no hc subcommand; send them with the bridge):
 
 ```sh
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.status"}' | herdr-cluster bridge --addr herdr-cluster:9478
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.status"}' | herdr-cluster bridge --addr <tailnet-host>:9478
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.resume","params":{"terminal":"herdr-worker-1/t3","allow_relocate":true}}' \
-  | herdr-cluster bridge --addr herdr-cluster:9478
+  | herdr-cluster bridge --addr <tailnet-host>:9478
 # admins: stop (or allow again) new runs from users
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"open":false}}' \
-  | herdr-cluster bridge --addr herdr-cluster:9478
+  | herdr-cluster bridge --addr <tailnet-host>:9478
 ```
 
 ## How requests are routed
