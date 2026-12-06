@@ -15,7 +15,13 @@ for HC_SOCKET:
 
   herdr-bridge --addr herdr-cluster.herdr:9480 --token-file <file> --listen /run/herdr/hc.sock
 
+Check the path to the cluster (who it takes you for, your pods, latency,
+direct or relayed tailnet path); runs nothing, takes no session slot:
+
+  herdr-bridge doctor --addr <host>:9478
+
 Usage: herdr-bridge [bridge] --addr <ADDR> [--token-file <FILE>] [--listen <SOCKET>] [IGNORED]...
+       herdr-bridge doctor --addr <ADDR> [--token-file <FILE>] [--json] [--no-tailscale]
 
 Options:
   --addr <ADDR>        host:port of the cluster's client listener (or, on unix, a
@@ -34,16 +40,30 @@ struct Args {
     addr: String,
     token_file: Option<String>,
     listen: Option<String>,
+    /// `doctor` instead of bridging.
+    doctor: bool,
+    json: bool,
+    tailscale: bool,
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String> {
     let mut addr = None;
     let mut token_file = None;
     let mut listen = None;
+    let mut doctor = false;
+    let mut json = false;
+    let mut tailscale = true;
     let mut args = args.into_iter().peekable();
     // `herdr-bridge bridge --addr ...` reads like `herdr-cluster bridge --addr ...`.
-    if args.peek().map(String::as_str) == Some("bridge") {
-        args.next();
+    match args.peek().map(String::as_str) {
+        Some("bridge") => {
+            args.next();
+        }
+        Some("doctor") => {
+            args.next();
+            doctor = true;
+        }
+        _ => {}
     }
     while let Some(a) = args.next() {
         let (flag, inline) = match a.split_once('=') {
@@ -65,6 +85,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
             "--addr" => addr = Some(value("--addr")?),
             "--token-file" => token_file = Some(value("--token-file")?),
             "--listen" => listen = Some(value("--listen")?),
+            "--json" if doctor => json = true,
+            "--no-tailscale" if doctor => tailscale = false,
             // The first other argument starts what hc appends: stop here.
             _ => break,
         }
@@ -76,6 +98,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
     let token_file = token_file
         .or_else(|| std::env::var("HERDR_WORKLOAD_TOKEN_FILE").ok())
         .filter(|t| !t.is_empty());
+    if doctor && listen.is_some() {
+        return Err("doctor checks a connection: --listen does not apply".into());
+    }
     if listen.is_some() && token_file.is_none() {
         return Err("--listen serves a workload: it needs --token-file".into());
     }
@@ -86,6 +111,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
         addr,
         token_file,
         listen,
+        doctor,
+        json,
+        tailscale,
     }))
 }
 
@@ -103,6 +131,7 @@ fn main() -> ExitCode {
     };
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_io()
+        .enable_time()
         .build()
     {
         Ok(rt) => rt,
@@ -112,6 +141,27 @@ fn main() -> ExitCode {
         }
     };
     let token = args.token_file.as_deref().map(std::path::Path::new);
+    if args.doctor {
+        let report = rt.block_on(herdr_bridge::doctor::doctor(
+            &args.addr,
+            token,
+            args.tailscale,
+        ));
+        if args.json {
+            let checks: Vec<serde_json::Value> = report
+                .checks
+                .iter()
+                .map(|c| serde_json::json!({"check": c.name, "level": c.level.as_str().to_lowercase(), "detail": c.detail}))
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({"addr": args.addr, "checks": checks, "whoami": report.whoami})
+            );
+        } else {
+            print!("{}", report.render(&args.addr));
+        }
+        std::process::exit(if report.failed() { 1 } else { 0 });
+    }
     let r = match (&args.listen, token) {
         #[cfg(unix)]
         (Some(listen), Some(token)) => rt.block_on(herdr_bridge::serve_unix(
@@ -151,6 +201,18 @@ mod tests {
             Ok(Some("h:1".into()))
         );
         assert_eq!(p(&["-h"]), Ok(None));
+        let d = parse(
+            ["doctor", "--addr", "h:1", "--json"]
+                .iter()
+                .map(|s| s.to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(d.doctor && d.json && d.tailscale);
+        assert!(
+            p(&["--addr", "h:1", "--json"]).is_ok(),
+            "--json outside doctor ends the options"
+        );
         assert!(p(&["--addr"]).is_err());
     }
 

@@ -240,3 +240,59 @@ async fn terminal_list_answers_from_the_agents_reports() {
         p50(&mut cached)
     );
 }
+
+/// `events.subscribe` opens every pod's subscription at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscribing_waits_for_the_slowest_pod_not_the_sum() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ClusterConfig::for_tests(dir.path().join("state.redb"));
+    let c = herdr_cluster::start(cfg, None).await.unwrap();
+    let mut keep = Vec::new();
+    let pods = [
+        "herdr-worker-0",
+        "herdr-worker-1",
+        "herdr-worker-2",
+        "herdr-worker-3",
+    ];
+    for pod in pods {
+        let core = MockCore::start().await;
+        let ws = tempfile::tempdir().unwrap();
+        let relay = delay_proxy(c.agent_addr.to_string(), ONE_WAY).await;
+        tokio::spawn(herdr_agent::run(agent_config(
+            &relay,
+            pod,
+            &core,
+            ws.path(),
+            0.1,
+        )));
+        keep.push((core, ws));
+    }
+    let shared = c.shared.clone();
+    eventually(10, "workers ready", || {
+        let shared = shared.clone();
+        async move {
+            pods.iter()
+                .all(|p| shared.registry.with_pod(p, |e| e.health.is_some()) == Some(true))
+                .then_some(())
+        }
+    })
+    .await;
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        let mut cl = Client::connect(c.client_addr.unwrap()).await;
+        let t = Instant::now();
+        let v = cl.call("events.subscribe", json!({})).await;
+        samples.push(t.elapsed());
+        assert!(v.get("error").is_none(), "{v}");
+    }
+    let rtt = ONE_WAY * 2;
+    let d = p50(&mut samples);
+    eprintln!(
+        "link rtt {rtt:?}: events.subscribe over {} pods p50 {d:?}",
+        pods.len()
+    );
+    assert!(
+        d < rtt * 2,
+        "subscribe p50 {d:?}: pods asked one after another"
+    );
+}

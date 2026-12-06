@@ -122,6 +122,19 @@ impl MockCore {
                 t["exit_code"] = json!(0);
                 Ok(json!({"terminal": addr, "exit_code": 0}))
             }
+            "terminal.rm" => {
+                let addr = p["terminal"].as_str().unwrap_or("").to_string();
+                let mut ts = self.terminals.lock().unwrap();
+                let i = ts
+                    .iter()
+                    .position(|t| t["address"] == addr || t["name"] == addr)
+                    .ok_or(("not_found", addr.clone()))?;
+                if ts[i]["state"] == "live" {
+                    return Err(("live", format!("{addr} is still running")));
+                }
+                ts.remove(i);
+                Ok(json!({"terminal": addr}))
+            }
             "terminal.read" => {
                 let t = self
                     .find(p["terminal"].as_str().unwrap_or(""))

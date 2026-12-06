@@ -158,7 +158,14 @@ struct Conn {
     ident: Option<ClientIdentity>,
     /// A workload on the workload listener (lane 2).
     workload: Option<WorkloadIdentity>,
+    /// This connection's number in the audit log.
+    id: u64,
+    /// What the client called itself in `hello`, for the audit log.
+    client: Mutex<Option<Value>>,
 }
+
+/// Numbers client connections for the audit log.
+static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Where an in-pod `hc` client runs.
 #[derive(Debug, Clone)]
@@ -265,12 +272,19 @@ impl Conn {
     }
 
     fn audit(&self, method: &str, target: Option<&str>, outcome: &str) {
-        self.audit_pod(method, target, None, outcome)
+        self.audit_pod(method, target, None, outcome, None)
     }
 
     /// The audit line; a workload's also names the pool the call reached
     /// (from the target, or `placed`, the pod a run went to).
-    fn audit_pod(&self, method: &str, target: Option<&str>, placed: Option<&str>, outcome: &str) {
+    fn audit_pod(
+        &self,
+        method: &str,
+        target: Option<&str>,
+        placed: Option<&str>,
+        outcome: &str,
+        shape: Option<Value>,
+    ) {
         let (login, role) = self.audit_who();
         let pool = match self.caller() {
             Caller::Workload(w) => {
@@ -284,9 +298,23 @@ impl Conn {
             }
             _ => None,
         };
-        self.shared
-            .audit
-            .record_pool(&login, role, method, target, outcome, pool.as_deref());
+        let mut extra = serde_json::Map::new();
+        extra.insert("conn".into(), json!(self.id));
+        if let Some(c) = self.client.lock().expect("client").clone() {
+            extra.insert("client".into(), c);
+        }
+        if let Some(s) = shape {
+            extra.insert("shape".into(), s);
+        }
+        self.shared.audit.record_with(
+            &login,
+            role,
+            method,
+            target,
+            outcome,
+            pool.as_deref(),
+            extra,
+        );
     }
 
     fn alloc_channel(&self) -> u32 {
@@ -296,6 +324,9 @@ impl Conn {
         self.calls_you.lock().expect("calls_you").clone()
     }
     fn note_hello(&self, params: &Value) {
+        if let Some(c) = crate::audit::client_of_hello(params) {
+            *self.client.lock().expect("client") = Some(c);
+        }
         if let Some(name) = params.get("calls_you").and_then(Value::as_str) {
             if !name.is_empty() && !name.contains('/') {
                 *self.calls_you.lock().expect("calls_you") = Some(name.to_string());
@@ -598,6 +629,8 @@ async fn serve_line<S>(
         origin,
         ident,
         workload,
+        id: NEXT_CONN.fetch_add(1, Ordering::Relaxed),
+        client: Mutex::new(None),
     });
 
     let framed = loop {
@@ -749,6 +782,7 @@ fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value
             }
         }
         let target = crate::audit::target(&method, &params);
+        let shape = crate::audit::shape(&method, &params);
         let reply = match conn.caller() {
             Caller::Workload(w) => match gate_workload(&conn.shared, w, &method, &mut params).await
             {
@@ -781,7 +815,7 @@ fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value
             Reply::Ok(r) => r.pointer("/terminal/address").and_then(Value::as_str),
             _ => None,
         };
-        conn.audit_pod(&method, target.as_deref(), placed, &outcome);
+        conn.audit_pod(&method, target.as_deref(), placed, &outcome, shape);
         let msg = match reply {
             Reply::Ok(mut r) => {
                 conn.outward(&mut r);
@@ -885,6 +919,7 @@ async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> 
                 None => cluster_status(shared),
             },
         }),
+        "cluster.whoami" => Reply::Ok(whoami(conn)),
         "cluster.resume" => resume(shared, params).await,
         "cluster.admission" => cluster_admission(shared, conn.caller(), &params),
         m if ADDRESS_METHODS.contains(&m) => address_call(shared, m, params).await,
@@ -1003,7 +1038,7 @@ async fn gate(
     };
     match method {
         "hello" | "server.status" | "machine.list" | "templates.list" | "rpc.discover"
-        | "terminal.list" => Ok(()),
+        | "terminal.list" | "cluster.whoami" => Ok(()),
         // Bound to a transfer this connection began (checked at put_begin).
         "terminal.put_chunk" | "terminal.put_finish" | "terminal.put_abort" => Ok(()),
         "terminal.run" => {
@@ -1193,7 +1228,7 @@ async fn gate_user(
     };
     match method {
         "hello" | "server.status" | "machine.list" | "templates.list" | "rpc.discover"
-        | "cluster.status" => Ok(()),
+        | "cluster.status" | "cluster.whoami" => Ok(()),
         // Bound to a transfer this connection began (checked at put_begin).
         "terminal.put_chunk" | "terminal.put_finish" | "terminal.put_abort" => Ok(()),
         "terminal.list" | "events.subscribe" | "terminal.run" => {
@@ -1280,7 +1315,7 @@ async fn gate_workload(
     };
     match method {
         "hello" | "server.status" | "machine.list" | "templates.list" | "rpc.discover"
-        | "cluster.status" => Ok(()),
+        | "cluster.status" | "cluster.whoami" => Ok(()),
         "terminal.list" | "events.subscribe" | "terminal.run" => {
             for key in ["terminal", "children_of", "parent"] {
                 if method == "terminal.run" && key != "parent" {
@@ -1557,9 +1592,10 @@ async fn any_pod(shared: &Shared, method: &str, params: Value) -> Reply {
 fn add_cluster_methods(mut raw: Value) -> Value {
     if let Some(Value::Array(ms)) = raw.pointer_mut("/result/methods") {
         ms.push(json!({"name": "cluster.status", "summary": "herdr-cluster: workers, health, queue and repo affinity.", "params": [], "result": {"name": "result", "schema": {"type": "object"}}}));
-        ms.push(json!({"name": "cluster.resume", "summary": "herdr-cluster: bring back a session from the WAL, on its pod or (allow_relocate) elsewhere.",
-            "params": [{"name": "terminal", "required": true, "schema": {"type": "string"}}, {"name": "allow_relocate", "required": false, "schema": {"type": "boolean"}}],
+        ms.push(json!({"name": "cluster.resume", "summary": "herdr-cluster: bring back a session from the WAL, on its pod or (allow_relocate) elsewhere, under its original name (or name).",
+            "params": [{"name": "terminal", "required": true, "schema": {"type": "string"}}, {"name": "allow_relocate", "required": false, "schema": {"type": "boolean"}}, {"name": "name", "required": false, "schema": {"type": "string"}}],
             "result": {"name": "result", "schema": {"type": "object"}}}));
+        ms.push(json!({"name": "cluster.whoami", "summary": "herdr-cluster: who the cluster takes you for, and your pods' account health, drain state and heartbeat age.", "params": [], "result": {"name": "result", "schema": {"type": "object"}}}));
     }
     raw
 }
@@ -1851,6 +1887,53 @@ fn cluster_status(shared: &Shared) -> Value {
         },
         "repo_affinity": affinity,
         "scaler": shared.scaler_status(),
+        "admission": {"open": shared.admission_open.load(Ordering::SeqCst)},
+    })
+}
+
+/// `cluster.whoami`: who the cluster takes this connection for, and the
+/// state of the pods that are its own (all pods for an operator). Cheap:
+/// answered from memory, it takes no session slot and asks no pod.
+fn whoami(conn: &Conn) -> Value {
+    let shared = &conn.shared;
+    let (you, pods) = match conn.caller() {
+        Caller::Operator => (
+            json!({"kind": "operator", "login": null, "role": "admin"}),
+            shared.registry.pod_names(),
+        ),
+        Caller::Person(id) => (
+            json!({"kind": "person", "login": id.login, "display_name": id.display_name,
+                   "node": id.node, "role": id.role.as_str()}),
+            shared.registry.pods_of_owner(&id.login),
+        ),
+        Caller::Workload(w) => (
+            json!({"kind": "workload", "login": w.service_account, "role": "workload",
+                   "pools": w.pools}),
+            shared.registry.pods_of_owner(&w.service_account),
+        ),
+        Caller::Pod(o) => (
+            json!({"kind": "pod", "login": null, "role": "pod", "pod": o.pod,
+                   "terminal": o.root()}),
+            vec![o.pod.clone()],
+        ),
+    };
+    let scope = conn.caller().scope().map(String::from);
+    let running = shared
+        .store
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.state == SessionState::Running)
+        .filter(|s| scope.is_none() || s.owner == scope)
+        .count();
+    json!({
+        "cluster": shared.cfg.name,
+        "version": shared.core_version(),
+        "you": you,
+        "connection": conn.id,
+        "pods": shared.registry.brief(&pods),
+        "sessions": {"running": running},
+        "max_sessions": scope.as_deref().map(|l| quota_for(shared, l)),
         "admission": {"open": shared.admission_open.load(Ordering::SeqCst)},
     })
 }
@@ -2801,8 +2884,14 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
     let seq = Arc::new(AtomicU64::new(0));
     let mut terminals = Vec::new();
     let mut clients = Vec::new();
-    for pod in &pods {
-        match open_subscription(&shared, pod, &params).await {
+    // Every pod at once: the slowest one sets the wait, not their sum.
+    let opened = futures::future::join_all(pods.iter().map(|pod| {
+        let (shared, params) = (&shared, &params);
+        async move { (pod, open_subscription(shared, pod, params).await) }
+    }))
+    .await;
+    for (pod, r) in opened {
+        match r {
             Ok((mut snapshot, client)) => {
                 if let Some(v) = &visible {
                     snapshot.retain(|t| v(&t["address"]));
@@ -3281,8 +3370,20 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
         }
     }
 
+    // The name: `name` if given, else the original. On its own pod the old,
+    // finished terminal still holds that name; it is being replaced (its
+    // record goes below), so it is removed first.
+    let asked = params
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+        .map(String::from);
+    let name = asked.clone().or_else(|| s.name.clone());
+    if !relocated && name.is_some() && !local.is_empty() {
+        let _ = upstream::call(shared, &pod, "terminal.rm", json!({"terminal": local})).await;
+    }
     let mut run = json!({"argv": s.command, "cwd": s.cwd});
-    if let Some(n) = &s.name {
+    if let Some(n) = &name {
         run["name"] = json!(n);
     }
     if let Some(w) = &s.started_by {
@@ -3299,9 +3400,20 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
     };
     let mut reply = run_on(shared, &pod, run.clone(), lineage.clone()).await;
     if let Reply::Raw(raw) = &reply {
-        if raw.pointer("/error/data/kind").and_then(Value::as_str) == Some("name_taken") {
-            run.as_object_mut().expect("object").remove("name");
-            reply = run_on(shared, &pod, run, lineage).await;
+        // Someone else holds the original name: keep it recognisable. A name
+        // asked for explicitly is the caller's to change.
+        if raw.pointer("/error/data/kind").and_then(Value::as_str) == Some("name_taken")
+            && asked.is_none()
+        {
+            if let Some(n) = &name {
+                run["name"] = json!(format!("{n}-resumed"));
+                reply = run_on(shared, &pod, run.clone(), lineage.clone()).await;
+                if matches!(&reply, Reply::Raw(r) if r.pointer("/error/data/kind").and_then(Value::as_str) == Some("name_taken"))
+                {
+                    run.as_object_mut().expect("object").remove("name");
+                    reply = run_on(shared, &pod, run, lineage).await;
+                }
+            }
         }
     }
     match reply {

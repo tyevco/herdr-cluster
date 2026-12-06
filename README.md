@@ -46,9 +46,21 @@ script prints the pinned installer command and checksum, e.g.
 `curl -fsSL https://releases.herdr.dev/core/install.sh | HC_VERSION=0.1.23 sh`.
 Options: `--port`, `--name`, `--version vX.Y.Z`, `--sha256 <archive sum>` (to pin
 a sum handed to you out-of-band), `--no-machine`, `--force` (replace an existing
-machine of that name); PowerShell takes the same as `-Port`, `-Name`, ….
+machine of that name), `--with-skill` (also install the
+[herdr-cluster skill](skills/herdr-cluster/SKILL.md) for Claude Code into
+`~/.claude/skills/herdr-cluster/`, or under `$CLAUDE_CONFIG_DIR`: how to start,
+watch and stop agents on the cluster with hc, use `doctor`, and clean up
+helpers); PowerShell takes the same as `-Port`, `-Name`, …, `-WithSkill`.
 Then `hc ls`, `hc run --bg --on k3s claude`. You see and touch only your own
 sessions.
+
+**Check your connection** with `herdr-bridge doctor --addr <tailnet-host>:9478`:
+it connects, shows who the cluster takes you for (login, role), your pods
+(Claude account healthy or waiting, drain state, heartbeat age), the latency
+of calls the cluster answers itself, and whether the tailnet path is direct or
+relayed through DERP (via the local `tailscale ping`; `--no-tailscale` skips
+it). It runs nothing and takes no session slot. `--json` for scripts; exit
+code 1 when the connection, `hello` or identity fails.
 
 Releases are cut by pushing a `v*` tag (`.github/workflows/release.yml`).
 
@@ -76,6 +88,8 @@ with the tailnet grant get in (see [Client identity](#client-identity)).
 
 ```sh
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.status"}' | herdr-bridge --addr <tailnet-host>:9478
+# who you are, your pods' account health, drain state, heartbeat age (cheap: no pod asked)
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.whoami"}' | herdr-bridge --addr <tailnet-host>:9478
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.resume","params":{"terminal":"herdr-worker-1/t3","allow_relocate":true}}' \
   | herdr-bridge --addr <tailnet-host>:9478
 # admins: stop (or allow again) new runs from users
@@ -99,6 +113,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
   appended (`reason: "orphaned"`), and the caller's filter (own sessions, run
   tree) applies as before. Agents and clusters of either age interoperate:
   the list is an optional heartbeat field.
+* `events.subscribe` opens every pod's subscription at once: it waits for the
+  slowest pod, not the sum of them.
 * A call forwarded to a worker writes its core's `hello` and the request in
   one go, so it costs one round trip on the agent link, not two
   (`tests/latency.rs` measures it across a delay relay). Ordinary calls then
@@ -167,7 +183,10 @@ Sessions on a lost pod (connection drop or 6 s without a heartbeat) are marked
 alive as `Running`. `cluster.resume` reattaches if the session is still live,
 re-runs the command on the original pod (same PVC), or with `allow_relocate`
 clones `repo_remote` on another pod and runs it there. Only `https://` and ssh
-remotes (`ssh://`, `user@host:path`) are cloned, always after `--`.
+remotes (`ssh://`, `user@host:path`) are cloned, always after `--`. The new
+session keeps the original's name (`name` picks another): on the original pod
+the old, finished terminal is removed first so the name is free; if a live
+terminal holds it, the session is named `<name>-resumed`.
 
 Scale-down of the legacy set considers only the highest ordinal (`herdr-worker-N`). That pod must be
 idle with no pending placements, and cluster memory must be under 35%. The cluster
@@ -219,8 +238,32 @@ included (`data.kind: "closed"`), until
 **Audit:** every client call writes one JSON line to stdout:
 `{"ts": <ms>, "login", "role", "method", "target", "outcome"}`. `target` is
 the terminal, pod or document named; `outcome` is `ok` or the error's kind.
-Arguments and payloads (argv, text, keys, files) are never logged. In-pod
-calls log `role: "pod"` and the tree's owner.
+To tell polling sources apart, a line also carries `conn` (the client
+connection's number), `client` (what the client called itself in `hello`:
+`client: {name, version}`, else a dialing core's `core.name`) and `shape`:
+the request's parameter names, plus for `terminal.run` argv[0]'s last path
+component, `template` and the cwd's last component, and for `terminal.list`
+/ `events.subscribe` the `all` flag and the label names filtered on.
+Everything client-supplied is clipped and stripped of control characters.
+Arguments and payloads (the rest of argv, text, keys, env, label values,
+files) are never logged. In-pod calls log `role: "pod"` and the tree's owner.
+
+**Done/blocked notifications** (off by default): set
+`HERDR_NOTIFY_WEBHOOKS_FILE` to a JSON file mapping logins to webhook URLs,
+mounted from a Secret (never committed):
+
+```json
+{"alice@example.com": "https://hooks.example.com/services/..."}
+```
+
+When one of an owner's live sessions turns `done` (its agent's turn ended)
+or `blocked` (it waits for an answer), the cluster POSTs
+`{"event", "terminal", "name", "owner", "cluster", "ts", "text"}` there
+(`text` reads as a Slack-style incoming webhook as is; never the screen).
+The file is re-read per notification, so a Secret update applies without a
+restart; failures are logged, not retried. Agents send a session sync as soon
+as a status changes, so this (and `cluster.status`, scale-down) hears it
+within one heartbeat (1.5 s) instead of at the next 30 s resync.
 
 ## One owner per pod
 
@@ -387,7 +430,7 @@ belong to their login, and it reaches nothing else:
 |---|---|
 | allowed, own sessions only | `terminal.run` (placed within its pools), `terminal.get/read/send/keys/wait/interrupt/kill/rm/label`, `terminal.list`, `events.subscribe`, `cluster.resume` (same pod, no `allow_relocate`) |
 | allowed, its pools' pods only | `machine.exec`, `file.read/write/edit`, with `on: <pod>` (required) |
-| views of its own | `hello`, `server.status`, `machine.list`, `cluster.status` (its pools, sessions, queue, quota), `templates.list`, `rpc.discover` |
+| views of its own | `hello`, `server.status`, `machine.list`, `cluster.status` (its pools, sessions, queue, quota), `cluster.whoami`, `templates.list`, `rpc.discover` |
 
 `cluster.status` for a workload also lists each of its pools as its connected
 pods stand: `pools: [{"name", "core_version", "pods", "slots_used",
