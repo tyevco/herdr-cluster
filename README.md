@@ -99,6 +99,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
   appended (`reason: "orphaned"`), and the caller's filter (own sessions, run
   tree) applies as before. Agents and clusters of either age interoperate:
   the list is an optional heartbeat field.
+* `events.subscribe` opens every pod's subscription at once: it waits for the
+  slowest pod, not the sum of them.
 * A call forwarded to a worker writes its core's `hello` and the request in
   one go, so it costs one round trip on the agent link, not two
   (`tests/latency.rs` measures it across a delay relay). Ordinary calls then
