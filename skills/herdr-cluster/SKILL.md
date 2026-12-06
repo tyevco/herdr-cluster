@@ -70,7 +70,7 @@ Finish with `hc ls --all` and remove what you no longer need.
 ## A session whose pod went away
 
 If a pod restarts, its sessions show as finished with reason `orphaned`. Bring
-one back on its pod once that is back:
+one back, under its old name, on its pod once that is back:
 
 ```sh
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.resume","params":{"terminal":"herdr-worker-alice-0/t3"}}' \

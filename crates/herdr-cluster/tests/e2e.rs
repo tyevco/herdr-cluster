@@ -784,3 +784,87 @@ async fn bridge_doctor_checks_the_path() {
     let gone = herdr_bridge::doctor::doctor("127.0.0.1:1", None, false).await;
     assert!(gone.failed());
 }
+
+/// A session restarted by `cluster.resume` keeps its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_keeps_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cluster(&dir).await;
+    let w0 = worker(&c, "herdr-worker-0", None, 0.10).await;
+    until_ready(&c, "herdr-worker-0", 0).await;
+    let mut cl = Client::connect(c.client_addr.unwrap()).await;
+    let shared = c.shared.clone();
+    let exited = |id: &'static str| {
+        let s = shared.clone();
+        move || {
+            let s = s.clone();
+            async move {
+                s.store
+                    .get(id)
+                    .unwrap()
+                    .filter(|r| matches!(r.state, herdr_cluster::store::SessionState::Exited(_)))
+                    .map(|_| ())
+            }
+        }
+    };
+
+    let r = cl
+        .call(
+            "terminal.run",
+            json!({"argv": ["claude"], "name": "fix-login", "on": "herdr-worker-0"}),
+        )
+        .await;
+    assert_eq!(result(&r)["address"], "herdr-worker-0/t1");
+    cl.call("terminal.kill", json!({"terminal": "herdr-worker-0/t1"}))
+        .await;
+    eventually(10, "t1 exited", exited("herdr-worker-0/t1")).await;
+    let r = cl
+        .call("cluster.resume", json!({"terminal": "herdr-worker-0/t1"}))
+        .await;
+    let r = result(&r);
+    assert_eq!(r["resumed"], "restarted", "{r}");
+    assert_eq!(r["terminal"]["name"], "fix-login", "{r}");
+    let new = r["terminal"]["address"].as_str().unwrap().to_string();
+    assert_eq!(
+        w0.core
+            .terminals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t["name"] == "fix-login")
+            .count(),
+        1,
+        "the old terminal made way"
+    );
+
+    // Someone else holds the name meanwhile: still recognisable.
+    cl.call("terminal.kill", json!({"terminal": new.clone()}))
+        .await;
+    let id: &'static str = Box::leak(new.clone().into_boxed_str());
+    eventually(10, "exited again", exited(id)).await;
+    w0.core.terminals.lock().unwrap().push(json!({
+        "address": "t90", "name": "fix-login", "argv": ["bash"], "cwd": "/", "state": "live",
+        "created_ms": 1, "labels": {}, "exit_code": null,
+    }));
+    let r = cl
+        .call("cluster.resume", json!({"terminal": new.clone()}))
+        .await;
+    assert_eq!(result(&r)["terminal"]["name"], "fix-login-resumed", "{r}");
+
+    // An explicit name wins.
+    let addr = result(&r)["terminal"]["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    cl.call("terminal.kill", json!({"terminal": addr.clone()}))
+        .await;
+    let id: &'static str = Box::leak(addr.clone().into_boxed_str());
+    eventually(10, "exited a third time", exited(id)).await;
+    let r = cl
+        .call(
+            "cluster.resume",
+            json!({"terminal": addr, "name": "second-try"}),
+        )
+        .await;
+    assert_eq!(result(&r)["terminal"]["name"], "second-try", "{r}");
+}

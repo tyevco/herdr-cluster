@@ -1592,8 +1592,8 @@ async fn any_pod(shared: &Shared, method: &str, params: Value) -> Reply {
 fn add_cluster_methods(mut raw: Value) -> Value {
     if let Some(Value::Array(ms)) = raw.pointer_mut("/result/methods") {
         ms.push(json!({"name": "cluster.status", "summary": "herdr-cluster: workers, health, queue and repo affinity.", "params": [], "result": {"name": "result", "schema": {"type": "object"}}}));
-        ms.push(json!({"name": "cluster.resume", "summary": "herdr-cluster: bring back a session from the WAL, on its pod or (allow_relocate) elsewhere.",
-            "params": [{"name": "terminal", "required": true, "schema": {"type": "string"}}, {"name": "allow_relocate", "required": false, "schema": {"type": "boolean"}}],
+        ms.push(json!({"name": "cluster.resume", "summary": "herdr-cluster: bring back a session from the WAL, on its pod or (allow_relocate) elsewhere, under its original name (or name).",
+            "params": [{"name": "terminal", "required": true, "schema": {"type": "string"}}, {"name": "allow_relocate", "required": false, "schema": {"type": "boolean"}}, {"name": "name", "required": false, "schema": {"type": "string"}}],
             "result": {"name": "result", "schema": {"type": "object"}}}));
         ms.push(json!({"name": "cluster.whoami", "summary": "herdr-cluster: who the cluster takes you for, and your pods' account health, drain state and heartbeat age.", "params": [], "result": {"name": "result", "schema": {"type": "object"}}}));
     }
@@ -3370,8 +3370,20 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
         }
     }
 
+    // The name: `name` if given, else the original. On its own pod the old,
+    // finished terminal still holds that name; it is being replaced (its
+    // record goes below), so it is removed first.
+    let asked = params
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+        .map(String::from);
+    let name = asked.clone().or_else(|| s.name.clone());
+    if !relocated && name.is_some() && !local.is_empty() {
+        let _ = upstream::call(shared, &pod, "terminal.rm", json!({"terminal": local})).await;
+    }
     let mut run = json!({"argv": s.command, "cwd": s.cwd});
-    if let Some(n) = &s.name {
+    if let Some(n) = &name {
         run["name"] = json!(n);
     }
     if let Some(w) = &s.started_by {
@@ -3388,9 +3400,20 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
     };
     let mut reply = run_on(shared, &pod, run.clone(), lineage.clone()).await;
     if let Reply::Raw(raw) = &reply {
-        if raw.pointer("/error/data/kind").and_then(Value::as_str) == Some("name_taken") {
-            run.as_object_mut().expect("object").remove("name");
-            reply = run_on(shared, &pod, run, lineage).await;
+        // Someone else holds the original name: keep it recognisable. A name
+        // asked for explicitly is the caller's to change.
+        if raw.pointer("/error/data/kind").and_then(Value::as_str) == Some("name_taken")
+            && asked.is_none()
+        {
+            if let Some(n) = &name {
+                run["name"] = json!(format!("{n}-resumed"));
+                reply = run_on(shared, &pod, run.clone(), lineage.clone()).await;
+                if matches!(&reply, Reply::Raw(r) if r.pointer("/error/data/kind").and_then(Value::as_str) == Some("name_taken"))
+                {
+                    run.as_object_mut().expect("object").remove("name");
+                    reply = run_on(shared, &pod, run, lineage).await;
+                }
+            }
         }
     }
     match reply {

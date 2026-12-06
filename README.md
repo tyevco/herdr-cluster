@@ -183,7 +183,10 @@ Sessions on a lost pod (connection drop or 6 s without a heartbeat) are marked
 alive as `Running`. `cluster.resume` reattaches if the session is still live,
 re-runs the command on the original pod (same PVC), or with `allow_relocate`
 clones `repo_remote` on another pod and runs it there. Only `https://` and ssh
-remotes (`ssh://`, `user@host:path`) are cloned, always after `--`.
+remotes (`ssh://`, `user@host:path`) are cloned, always after `--`. The new
+session keeps the original's name (`name` picks another): on the original pod
+the old, finished terminal is removed first so the name is free; if a live
+terminal holds it, the session is named `<name>-resumed`.
 
 Scale-down of the legacy set considers only the highest ordinal (`herdr-worker-N`). That pod must be
 idle with no pending placements, and cluster memory must be under 35%. The cluster
