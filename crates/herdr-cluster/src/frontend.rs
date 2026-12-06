@@ -448,6 +448,30 @@ async fn refuse_conn<S>(io: S, why: &str)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    refuse_with(io, why, "unauthenticated").await
+}
+
+/// `hc` inside a pod of a lane 2 pool: pools are brokered, so a session
+/// there never reaches the cluster. Answer its first request with
+/// `forbidden`, then close.
+pub async fn refuse_in_pod<S>(io: S, pod: &str)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    refuse_with(io, &brokered_why(pod), "forbidden").await
+}
+
+fn brokered_why(pod: &str) -> String {
+    format!(
+        "{pod} belongs to a brokered pool: hc inside its sessions does not reach herdr-cluster \
+         (only the pool's workload does)"
+    )
+}
+
+async fn refuse_with<S>(io: S, why: &str, kind: &str)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut line = Framed::new(io, LineCodec::with_max(hcwire::MAX_RPC));
     let first = tokio::time::timeout(Duration::from_secs(5), line.next()).await;
     let id = match first {
@@ -460,7 +484,7 @@ where
     let msg = json!({"jsonrpc": "2.0", "id": id, "error": {
         "code": -32000,
         "message": format!("herdr-cluster refused this connection: {why}"),
-        "data": {"kind": "unauthenticated"},
+        "data": {"kind": kind},
     }});
     let _ = line.send(msg).await;
 }
@@ -849,6 +873,13 @@ async fn gate(
 ) -> Result<(), Reply> {
     if !params.is_object() {
         *params = json!({});
+    }
+    // A pool's pods are brokered (checked when the stream opened, again here
+    // in case the set was relabelled since). Until the worker sets are
+    // listed, nobody knows whether this pod is a pool's: refuse.
+    fleet_known(shared)?;
+    if shared.registry.pool_of_pod(&origin.pod).is_some() {
+        return Err(forbidden(brokered_why(&origin.pod)));
     }
     let root = origin.root();
     let in_tree = |addr: &str| -> bool {
@@ -1724,6 +1755,7 @@ fn pool_has(shared: &Shared, pool: &Pool, pod: &str) -> bool {
         pending: 0,
         account_healthy: true,
         owner: set.as_ref().and_then(|s| s.owner.clone()),
+        pool: set.as_ref().and_then(|s| s.pool.clone()),
         set: set.map(|s| s.name),
     };
     pool.admits(&view)

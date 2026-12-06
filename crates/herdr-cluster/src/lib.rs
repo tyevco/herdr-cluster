@@ -191,6 +191,7 @@ pub async fn start_full(
     let core_id = cfg.core_id.clone().unwrap_or_else(|| load_core_id(&store));
     let registry = registry::Registry::new();
     registry.set_legacy(&cfg.statefulset);
+    registry.set_pool_owners(cfg.workload_pools.pool_owners());
     if !cfg.follow_worker_sets {
         registry.mark_fleet_loaded();
     }

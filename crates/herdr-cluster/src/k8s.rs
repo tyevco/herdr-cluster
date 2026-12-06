@@ -109,6 +109,13 @@ impl Scaler for MemScaler {
 pub const WORKER_APP: &str = "herdr-worker";
 pub const OWNER_SLUG_LABEL: &str = "herdr.dev/owner-slug";
 pub const OWNER_ANNOTATION: &str = "herdr.dev/owner";
+/// Lane 2: the pool a worker StatefulSet serves (label), and that it is
+/// brokered (label, `"true"`; pools are brokered only).
+pub const POOL_LABEL: &str = "herdr.dev/pool";
+pub const BROKERED_LABEL: &str = "herdr.dev/brokered";
+/// Lane 2 pool sizing (annotations on the pool's StatefulSet).
+pub const MAX_REPLICAS_ANNOTATION: &str = "herdr.dev/max-replicas";
+pub const SESSIONS_PER_POD_ANNOTATION: &str = "herdr.dev/sessions-per-pod";
 
 /// A StatefulSet as the cluster sees it; `None` unless it is a worker set
 /// (label `app=herdr-worker`).
@@ -121,16 +128,46 @@ pub fn worker_set(
     if labels.get("app").map(String::as_str) != Some(WORKER_APP) {
         return None;
     }
-    Some(crate::registry::WorkerSet {
-        name: m.name.clone()?,
-        owner: m
-            .annotations
+    let ann = |k: &str| {
+        m.annotations
             .as_ref()
-            .and_then(|a| a.get(OWNER_ANNOTATION))
+            .and_then(|a| a.get(k))
             .map(|o| o.trim().to_string())
-            .filter(|o| !o.is_empty()),
+            .filter(|o| !o.is_empty())
+    };
+    let name = m.name.clone()?;
+    let pool = labels
+        .get(POOL_LABEL)
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    let brokered = labels
+        .get(BROKERED_LABEL)
+        .is_none_or(|b| b.trim() != "false");
+    if let Some(p) = &pool {
+        if !brokered {
+            tracing::warn!(set = %name, pool = %p, "pool marked {BROKERED_LABEL}=false: pools are brokered only, so nobody's runs go to it");
+        }
+        if ann(OWNER_ANNOTATION).is_some() {
+            tracing::warn!(set = %name, pool = %p, "a pool's {OWNER_ANNOTATION} is ignored: a pool is never a person's");
+        }
+    }
+    Some(crate::registry::WorkerSet {
+        owner: if pool.is_some() {
+            None
+        } else {
+            ann(OWNER_ANNOTATION)
+        },
         slug: labels.get(OWNER_SLUG_LABEL).cloned(),
         replicas: sts.spec.as_ref().and_then(|s| s.replicas),
+        max_replicas: ann(MAX_REPLICAS_ANNOTATION)
+            .and_then(|v| v.parse().ok())
+            .filter(|n: &i32| *n >= 0),
+        sessions_per_pod: ann(SESSIONS_PER_POD_ANNOTATION)
+            .and_then(|v| v.parse().ok())
+            .filter(|n: &u32| *n >= 1),
+        pool,
+        brokered,
+        name,
     })
 }
 
@@ -807,6 +844,31 @@ mod account_tests {
         assert_eq!(w.owner.as_deref(), Some("alice@example.com"));
         assert_eq!(w.slug.as_deref(), Some("alice"));
         assert_eq!(w.replicas, Some(0));
+        assert_eq!(w.pool, None);
+
+        // A pool: its owner comes from the workload map, never the annotation.
+        let mut pool = sts.clone();
+        pool.metadata.name = Some("herdr-worker-pool-a".into());
+        pool.metadata.labels.as_mut().unwrap().extend([
+            (POOL_LABEL.to_string(), "pool-a".to_string()),
+            (BROKERED_LABEL.to_string(), "true".to_string()),
+        ]);
+        pool.metadata.annotations.as_mut().unwrap().extend([
+            (MAX_REPLICAS_ANNOTATION.to_string(), "3".to_string()),
+            (SESSIONS_PER_POD_ANNOTATION.to_string(), "2".to_string()),
+        ]);
+        let p = worker_set(&pool).unwrap();
+        assert_eq!(p.pool.as_deref(), Some("pool-a"));
+        assert!(p.brokered);
+        assert_eq!(p.owner, None);
+        assert_eq!((p.max_replicas, p.sessions_per_pod), (Some(3), Some(2)));
+        pool.metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert(BROKERED_LABEL.to_string(), "false".to_string());
+        assert!(!worker_set(&pool).unwrap().brokered);
+
         // Not a worker set without the label.
         sts.metadata.labels = None;
         assert!(worker_set(&sts).is_none());

@@ -47,8 +47,11 @@ pub struct PodView {
     pub account_healthy: bool,
     /// The worker StatefulSet the pod belongs to, when known.
     pub set: Option<String>,
-    /// Whose pod it is (its StatefulSet's `herdr.dev/owner`).
+    /// Whose pod it is (its StatefulSet's `herdr.dev/owner`, or a pool's
+    /// workload).
     pub owner: Option<String>,
+    /// The lane 2 pool it belongs to (`herdr.dev/pool`).
+    pub pool: Option<String>,
 }
 
 impl PodView {
@@ -84,7 +87,7 @@ pub enum Pool {
     /// Pods of these StatefulSets: an owner's own.
     Sets(Vec<String>),
     /// Operators' runs: the legacy StatefulSet's pods (the admin's own pool,
-    /// owned or not) and pods nobody owns.
+    /// owned or not) and pods nobody owns. Never a lane 2 pool's.
     Admin { legacy: String },
 }
 
@@ -93,7 +96,9 @@ impl Pool {
         match self {
             Pool::Any => true,
             Pool::Sets(sets) => v.set.as_ref().is_some_and(|s| sets.contains(s)),
-            Pool::Admin { legacy } => v.owner.is_none() || v.set.as_deref() == Some(legacy),
+            Pool::Admin { legacy } => {
+                v.pool.is_none() && (v.owner.is_none() || v.set.as_deref() == Some(legacy))
+            }
         }
     }
 }
@@ -371,6 +376,7 @@ mod tests {
             account_healthy: true,
             set: None,
             owner: None,
+            pool: None,
         }
     }
 

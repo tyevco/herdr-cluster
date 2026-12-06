@@ -305,6 +305,31 @@ anywhere else (the tailnet, the unix socket, in-pod `hc`) is refused. A
 tailnet login that looks like a ServiceAccount (`system:serviceaccount:...`)
 is refused, so a person can never be taken for a workload.
 
+**Pools.** A pool is a worker StatefulSet labelled `app: herdr-worker`,
+`herdr.dev/pool: <pool>` and `herdr.dev/brokered: "true"` (its pod template
+carries the same labels), e.g. `herdr-worker-<pool>`, with its own
+ServiceAccount, PVCs and Secrets. Its owner is the workload
+`HERDR_WORKLOAD_POOLS` gives it to; a `herdr.dev/owner` annotation on a pool is
+ignored. So:
+
+* **Brokered only.** `hc` inside a pool's pods never reaches the cluster: the
+  agent's `ClientRpc` streams from them are refused (`data.kind:
+  "forbidden"`), whatever the pod's agent serves. Deploy pool pods with
+  `HERDR_HC_SOCKET=""` and without the hc shim anyway. A pool labelled
+  `herdr.dev/brokered: "false"` is used by nobody (pools have no direct mode).
+* **Never for people.** No user's or admin's run is placed on a pool's pods,
+  and a pin (`on`, `herdr-cluster/on`) to one is `forbidden`; pool pods are
+  not "nobody's" for the admin pool. Users do not see pool sessions (their
+  owner is the workload); admins and operators do. Operators (the unix
+  socket) still pin anywhere.
+* **One workload each.** A pool no workload is given is used by nobody; a
+  pool is given to one workload only.
+* Pool pods take runs unless cluster-swap marks them
+  `cluster-swap.dev/account-healthy: "false"`; they never wait for a person's
+  account. The legacy set cannot be a pool.
+* Until the worker sets are listed, in-pod `hc` is refused with `data.kind:
+  "unavailable"` (whether the pod is a pool's is not known yet).
+
 ## Build and test
 
 Linux is the target. On this Windows machine there is no MSVC linker, so build in WSL:

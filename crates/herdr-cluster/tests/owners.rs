@@ -26,6 +26,7 @@ fn owner_set(slug: &str, login: &str, replicas: i32) -> WorkerSet {
         owner: Some(login.into()),
         slug: Some(slug.into()),
         replicas: Some(replicas),
+        ..Default::default()
     }
 }
 
@@ -862,6 +863,7 @@ async fn an_owned_legacy_set_still_scales_up_for_its_owner() {
         owner: Some("alice@example.com".into()),
         slug: Some("alice".into()),
         replicas: Some(1),
+        ..Default::default()
     }]);
     let _l = worker(&c, L_POD).await;
     until_ready(&c, L_POD).await;
