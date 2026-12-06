@@ -1127,13 +1127,14 @@ async fn resolve_owned(shared: &Shared, login: &str, addr: &str) -> Result<Strin
 }
 
 /// What a tailnet user (role `user`) may do: their own sessions, nothing of
-/// anyone else's, and nothing that reaches past sessions (`machine.exec`,
-/// `file.*`, `doc.*`, moving a session, the admission switch).
+/// anyone else's, `machine.exec`/`file.*` on their own pool's pods only (see
+/// [`users_own_pod`]), and nothing else that reaches past sessions (`doc.*`,
+/// moving a session, the admission switch).
 ///
 /// On success, a terminal the call targets is rewritten to its `pod/tN`, so
 /// the handler routes exactly what was checked.
 async fn gate_user(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     user: &ClientIdentity,
     method: &str,
     params: &mut Value,
@@ -1206,8 +1207,36 @@ async fn gate_user(
                 None => Err(forbidden("name a terminal")),
             }
         }
+        // On their own pool's pods only, where `hc run` gives them a shell
+        // anyway. Without `on`, the same default as an admin's, over their
+        // own terminals and pool.
+        "machine.exec" | "file.read" | "file.write" | "file.edit" => {
+            let pod = match nonempty(params, "on") {
+                Some(on) => split_address(&on).map_or(on.clone(), |(p, _)| p.to_string()),
+                None => default_on(shared, Caller::Person(user), method, params)?,
+            };
+            if !users_own_pod(shared, &user.login, &pod) {
+                return Err(forbidden(format!(
+                    "{method} runs only on your own workers ({}), not {pod}",
+                    shared.registry.pods_of_owner(&user.login).join(", ")
+                )));
+            }
+            params["on"] = Value::String(pod);
+            Ok(())
+        }
         _ => Err(forbidden(format!("{method} is for admins"))),
     }
+}
+
+/// Whether `pod` is one of `login`'s own workers: a pod of their own
+/// StatefulSet, never the legacy (admin) set even when they own it, never a
+/// lane 2 pool's, never one nobody owns.
+fn users_own_pod(shared: &Shared, login: &str, pod: &str) -> bool {
+    shared.registry.set_of(pod).is_some_and(|s| {
+        s.owner.as_deref() == Some(login)
+            && s.pool.is_none()
+            && s.name != shared.registry.legacy_set()
+    })
 }
 
 /// What a workload (lane 2) may do: run, watch and drive sessions in its own
@@ -1536,8 +1565,9 @@ fn add_cluster_methods(mut raw: Value) -> Value {
 /// Only terminals the caller sees count ([`visible_to`]), and the pod chosen
 /// is always one the caller could pin a run to ([`may_pin`]: an admin's own
 /// pool and unowned pods, an operator's every pod), so a default never
-/// reaches further than an explicit `on` would. Tailnet users and
-/// workloads never get here: their gates refuse or require `on` first.
+/// reaches further than an explicit `on` would. A tailnet user gets here
+/// from [`gate_user`] (their own terminals, their own pool, checked again
+/// there); workloads never do: their gate requires `on`.
 fn default_on(
     shared: &Arc<Shared>,
     caller: Caller<'_>,

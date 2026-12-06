@@ -122,10 +122,11 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
   3. otherwise `usage`, listing the workers.
 
   Only terminals the caller sees count, and the pod is always one they could
-  pin a run to (an admin: their own pool and unowned pods; an operator: any),
-  so the default never reaches further than an explicit `on`. Tailnet users
-  still cannot use these methods, workloads still must pass `on`, and in-pod
-  `hc` still defaults to its own pod.
+  pin a run to (a user: their own pool; an admin: also unowned pods; an
+  operator: any), so the default never reaches further than an explicit `on`.
+  A tailnet user's terminals and pool are their own only (see below),
+  workloads still must pass `on`, and in-pod `hc` still defaults to its own
+  pod.
 * `doc.*` without `on` is stored in the cluster's redb; names under
   `__herdr_cluster/` are the cluster's own and refused to `doc.set`.
 * A core dialing in (`hello.calls_you = "k3s"`) gets `k3s/pod/tN` addresses. hc
@@ -164,8 +165,13 @@ A tailnet **user** (grant role `user`):
   interrupt/put/attach/resume` on another owner's terminal is refused with
   `data.kind: "forbidden"`; a bare name or `tN` means one of their own
   sessions, never someone else's (`not_found` otherwise);
-* cannot use `machine.exec`, `file.*`, `doc.*`, `cluster.admission` or
-  `cluster.resume` with `allow_relocate` (admin only);
+* may use `machine.exec` and `file.*` only on the pods of their own worker
+  StatefulSet (where `hc run` already gives them a shell): an explicit `on`
+  naming another owner's pod, the legacy (admin) set's, a pod nobody owns or a
+  lane 2 pool's is `forbidden`. Without `on` the default below applies, over
+  their own terminals and pool only;
+* cannot use `doc.*`, `cluster.admission` or `cluster.resume` with
+  `allow_relocate` (admin only);
 * starts runs whose `started-by` (and `HERDR_STARTED_BY`) is always
   `Display Name <login>` from WhoIs; a label or variable they send is dropped.
   The workers' git hook adds `Co-authored-by` only when the login is an email.

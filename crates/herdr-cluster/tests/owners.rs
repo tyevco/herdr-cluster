@@ -277,10 +277,10 @@ async fn users_reach_only_their_own_sessions() {
     assert!(ok(&r)["text"].as_str().unwrap().starts_with("screen of"));
     assert_eq!(w.core.terminals.lock().unwrap()[0]["state"], "live");
 
-    // What only admins do.
+    // What only admins do (exec and file.* only on one's own pods).
     for (m, p) in [
-        ("machine.exec", json!({"on": A_POD, "line": "id"})),
-        ("file.read", json!({"on": A_POD, "path": "/etc/passwd"})),
+        ("machine.exec", json!({"on": B_POD, "line": "id"})),
+        ("file.read", json!({"on": B_POD, "path": "/etc/passwd"})),
         ("doc.get", json!({"name": "x"})),
         ("doc.set", json!({"name": "x", "value": 1})),
         ("cluster.admission", json!({"open": false})),
@@ -761,7 +761,7 @@ async fn exec_without_on_goes_to_the_terminals_pod_or_the_callers_only_one() {
     let dir = tempfile::tempdir().unwrap();
     let (c, _ts) = setup(&dir, 3).await;
     let a = worker(&c, A_POD).await;
-    let _b = worker(&c, B_POD).await;
+    let b = worker(&c, B_POD).await;
     let l0 = worker(&c, L_POD).await;
     for p in [A_POD, B_POD, L_POD] {
         until_ready(&c, p).await;
@@ -802,27 +802,49 @@ async fn exec_without_on_goes_to_the_terminals_pod_or_the_callers_only_one() {
         .await;
     assert_eq!(answered_by(&r), a.core.addr, "{r}");
 
-    // Users still cannot exec at all: no default widens that, not even
-    // through a cwd in their own terminal or someone else's.
+    // A user reaches their own pool's pods only: without `on` (by cwd or as
+    // their only pod) or naming it.
     for p in [
         json!({"argv": ["id"]}),
-        json!({"argv": ["id"], "cwd": "/w/alice"}),
+        json!({"argv": ["id"], "cwd": "/w/alice/src"}),
+        json!({"argv": ["id"], "on": A_POD}),
     ] {
-        assert_eq!(
-            kind(&alice.call("machine.exec", p.clone()).await),
-            "forbidden",
-            "{p}"
-        );
+        let r = alice.call("machine.exec", p.clone()).await;
+        assert_eq!(answered_by(&r), a.core.addr, "{p}: {r}");
     }
+    let r = alice
+        .call("file.read", json!({"path": "/w/alice/notes.md"}))
+        .await;
+    assert_eq!(answered_by(&r), a.core.addr, "{r}");
+    // Never another owner's pod, the legacy (admin) pool's, or one nobody owns.
+    for p in [
+        json!({"argv": ["id"], "on": B_POD}),
+        json!({"argv": ["id"], "on": L_POD}),
+        json!({"argv": ["id"], "on": format!("{B_POD}/inner")}),
+    ] {
+        let r = alice.call("machine.exec", p.clone()).await;
+        assert_eq!(kind(&r), "forbidden", "{p}: {r}");
+    }
+    let r = alice
+        .call("file.read", json!({"path": "/etc/passwd", "on": L_POD}))
+        .await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    // Someone else's terminal is not Bob's to match: a cwd or path in
+    // Alice's never reaches her pod (he gets his own only pod).
     let r = bob
         .call(
             "machine.exec",
             json!({"argv": ["id"], "cwd": "/w/alice/src"}),
         )
         .await;
-    assert_eq!(kind(&r), "forbidden", "{r}");
+    assert_eq!(answered_by(&r), b.core.addr, "{r}");
     let r = bob
         .call("file.read", json!({"path": "/w/alice/secret"}))
+        .await;
+    assert_eq!(answered_by(&r), b.core.addr, "{r}");
+    // Documents stay admin only.
+    let r = alice
+        .call("doc.get", json!({"name": "x", "on": A_POD}))
         .await;
     assert_eq!(kind(&r), "forbidden", "{r}");
 

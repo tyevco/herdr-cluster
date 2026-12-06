@@ -389,6 +389,13 @@ async fn pools_are_brokered_and_never_for_people() {
         .call("terminal.run", json!({"argv": ["bash"], "on": PA_POD}))
         .await;
     assert_eq!(kind(&r), "forbidden", "{r}");
+    // Nor exec or file.* on a pool's pod (only on their own).
+    for (m, p) in [
+        ("machine.exec", json!({"argv": ["id"], "on": PA_POD})),
+        ("file.read", json!({"path": "/etc/hostname", "on": PA_POD})),
+    ] {
+        assert_eq!(kind(&alice.call(m, p.clone()).await), "forbidden", "{m}");
+    }
     let r = alice.call("terminal.run", json!({"argv": ["bash"]})).await;
     assert!(
         ok(&r)["address"].as_str().unwrap().starts_with(A_POD),
