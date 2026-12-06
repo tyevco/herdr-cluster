@@ -47,10 +47,17 @@ jobs:
           esac
           rel=$RUNNER_TEMP/rel; mkdir -p "$rel"
           tar -C target/release -czf "$rel/herdr-bridge-$t.tar.gz" herdr-bridge
-          (cd "$rel" && shasum -a 256 herdr-bridge-* > SHA256SUMS)
+          cp skills/herdr-cluster/SKILL.md "$rel/herdr-cluster-SKILL.md"
+          (cd "$rel" && shasum -a 256 herdr-bridge-* herdr-cluster-SKILL.md > SHA256SUMS)
           export HERDR_BRIDGE_BASE_URL="file://$rel" HOME="$RUNNER_TEMP/home"
           sh scripts/install-bridge.sh --no-machine | tee out1
           grep -q '^installed herdr-bridge' out1
+          test ! -e "$HOME/.claude/skills/herdr-cluster/SKILL.md"
+          sh scripts/install-bridge.sh --no-machine --with-skill | tee outs
+          grep -q 'installed the herdr-cluster skill' outs
+          cmp skills/herdr-cluster/SKILL.md "$HOME/.claude/skills/herdr-cluster/SKILL.md"
+          sh scripts/install-bridge.sh --no-machine --with-skill | tee outs
+          grep -q 'skill is up to date' outs
           sh scripts/install-bridge.sh --no-machine | tee out2
           grep -q 'up to date' out2
           "$HOME/.local/bin/herdr-bridge" --version
@@ -68,7 +75,10 @@ jobs:
           $zip = Join-Path $rel herdr-bridge-x86_64-pc-windows-msvc.zip
           Compress-Archive -Path target/release/herdr-bridge.exe -DestinationPath $zip
           $sum = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
-          Set-Content -Path (Join-Path $rel SHA256SUMS) -Value "$sum  herdr-bridge-x86_64-pc-windows-msvc.zip"
+          $skill = Join-Path $rel herdr-cluster-SKILL.md
+          Copy-Item skills/herdr-cluster/SKILL.md $skill
+          $ssum = (Get-FileHash -Algorithm SHA256 $skill).Hash.ToLower()
+          Set-Content -Path (Join-Path $rel SHA256SUMS) -Value "$sum  herdr-bridge-x86_64-pc-windows-msvc.zip", "$ssum  herdr-cluster-SKILL.md"
           $env:HERDR_BRIDGE_BASE_URL = $rel
           $dir = Join-Path $env:RUNNER_TEMP "bridge dir"
           foreach ($ps in "powershell", "pwsh") {
@@ -77,6 +87,12 @@ jobs:
             if ($LASTEXITCODE) { throw "install failed under $ps" }
             $out = & $ps -NoProfile -ExecutionPolicy Bypass -File scripts/install-bridge.ps1 -NoMachine -Dir $dir | Out-String
             if ($out -notmatch "up to date") { throw "not idempotent: $out" }
+            $env:CLAUDE_CONFIG_DIR = Join-Path $env:RUNNER_TEMP "claude $ps"
+            $out = & $ps -NoProfile -ExecutionPolicy Bypass -File scripts/install-bridge.ps1 -NoMachine -WithSkill -Dir $dir | Out-String
+            if ($out -notmatch "installed the herdr-cluster skill") { throw "skill not installed: $out" }
+            $out = & $ps -NoProfile -ExecutionPolicy Bypass -File scripts/install-bridge.ps1 -NoMachine -WithSkill -Name lab -Dir $dir | Out-String
+            if (-not (Select-String -Quiet -Path (Join-Path $env:CLAUDE_CONFIG_DIR "skills\herdr-cluster\SKILL.md") -Pattern "machine ``lab``")) { throw "machine note missing" }
+            Remove-Item Env:CLAUDE_CONFIG_DIR
             $out = & $ps -NoProfile -ExecutionPolicy Bypass -File scripts/install-bridge.ps1 some-host -Dir $dir 2>&1 | Out-String
             if ($LASTEXITCODE -eq 0 -or $out -notmatch "not installed") { throw "expected hc missing: $out" }
             Write-Host $out

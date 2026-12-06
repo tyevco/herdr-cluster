@@ -46,7 +46,11 @@ script prints the pinned installer command and checksum, e.g.
 `curl -fsSL https://releases.herdr.dev/core/install.sh | HC_VERSION=0.1.23 sh`.
 Options: `--port`, `--name`, `--version vX.Y.Z`, `--sha256 <archive sum>` (to pin
 a sum handed to you out-of-band), `--no-machine`, `--force` (replace an existing
-machine of that name); PowerShell takes the same as `-Port`, `-Name`, ….
+machine of that name), `--with-skill` (also install the
+[herdr-cluster skill](skills/herdr-cluster/SKILL.md) for Claude Code into
+`~/.claude/skills/herdr-cluster/`, or under `$CLAUDE_CONFIG_DIR`: how to start,
+watch and stop agents on the cluster with hc, use `doctor`, and clean up
+helpers); PowerShell takes the same as `-Port`, `-Name`, …, `-WithSkill`.
 Then `hc ls`, `hc run --bg --on k3s claude`. You see and touch only your own
 sessions.
 

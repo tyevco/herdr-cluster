@@ -24,6 +24,9 @@
 #   --dir DIR          where herdr-bridge goes (default: ~/.local/bin)
 #   --no-machine       install the bridge only
 #   --force            replace an hc machine of the same name
+#   --with-skill       also install the herdr-cluster skill for Claude Code into
+#                      ${CLAUDE_CONFIG_DIR:-~/.claude}/skills/herdr-cluster/
+#                      (checked against SHA256SUMS too)
 # Env: HERDR_BRIDGE_REPO (default tyevco/herdr-cluster) for forks;
 #      HERDR_BRIDGE_BASE_URL serves the release assets from elsewhere (tests).
 set -eu
@@ -38,12 +41,13 @@ pin=
 dir=${HOME}/.local/bin
 machine=1
 force=0
+skill=0
 
 say() { printf '%s\n' "$*"; }
 fail() { say "install-bridge: $*" >&2; exit 1; }
 usage() {
   printf '%s\n' "usage: install-bridge.sh [<cluster-host>] [--port N] [--name NAME] [--version vX.Y.Z]" \
-    "      [--sha256 HEX] [--dir DIR] [--no-machine] [--force]" \
+    "      [--sha256 HEX] [--dir DIR] [--no-machine] [--force] [--with-skill]" \
     "Installs herdr-bridge and adds the cluster to hc as a machine (default: herdr:9478 as k3s)."
 }
 need_arg() { [ "$#" -ge 2 ] || fail "$1 needs a value"; }
@@ -57,6 +61,7 @@ while [ "$#" -gt 0 ]; do
     --dir) need_arg "$@"; dir=$2; shift 2 ;;
     --no-machine) machine=0; shift ;;
     --force) force=1; shift ;;
+    --with-skill) skill=1; shift ;;
     -h | --help) usage; exit 0 ;;
     -*) fail "unknown option $1 (try --help)" ;;
     *) host=$1; shift ;;
@@ -118,6 +123,30 @@ else
   "$bridge.new" --version >/dev/null 2>&1 || { rm -f "$bridge.new"; fail "the downloaded herdr-bridge does not run here"; }
   mv -f "$bridge.new" "$bridge"
   say "installed $("$bridge" --version) into $bridge"
+fi
+
+# --- 1b. the Claude Code skill (--with-skill) ---------------------------------
+if [ "$skill" = 1 ]; then
+  skill_asset=herdr-cluster-SKILL.md
+  skill_want=$(awk -v a="$skill_asset" '$2 == a || $2 == "*" a { print $1 }' "$tmp/SHA256SUMS")
+  [ -n "$skill_want" ] || fail "no $skill_asset in the $version release"
+  curl -fsSL "$base/$skill_asset" -o "$tmp/$skill_asset" || fail "cannot fetch $base/$skill_asset"
+  [ "$(sha256 "$tmp/$skill_asset")" = "$skill_want" ] || fail "checksum mismatch for $skill_asset"
+  if [ "$name" != k3s ]; then
+    # The skill says `k3s`; this hc calls the cluster something else.
+    awk -v n="$name" 'NR > 1 && /^---$/ && !done { print; print ""; print "> On this computer the cluster is the hc machine `" n "`: read `k3s` below as `" n "`."; done = 1; next } { print }' \
+      "$tmp/$skill_asset" > "$tmp/skill.md"
+  else
+    cp "$tmp/$skill_asset" "$tmp/skill.md"
+  fi
+  skill_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/herdr-cluster
+  mkdir -p "$skill_dir"
+  if [ -f "$skill_dir/SKILL.md" ] && [ "$(sha256 "$skill_dir/SKILL.md")" = "$(sha256 "$tmp/skill.md")" ]; then
+    say "the herdr-cluster skill is up to date in $skill_dir"
+  else
+    cp "$tmp/skill.md" "$skill_dir/SKILL.md"
+    say "installed the herdr-cluster skill into $skill_dir"
+  fi
 fi
 [ "$machine" = 1 ] || exit 0
 
