@@ -38,6 +38,11 @@ k8s-openapi = { workspace = true, optional = true, features = ["v1_33"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 # SHA-256 for the token-review cache key; already linked in through rustls.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+# Done/blocked webhooks (off unless configured); already linked in through kube.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "aws-lc-rs", "tls12"] }
+http-body-util = "0.1"
 
 [dev-dependencies]
 herdr-agent = { workspace = true }

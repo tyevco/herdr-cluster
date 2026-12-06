@@ -7,6 +7,7 @@ pub mod config;
 pub mod frontend;
 pub mod identity;
 pub mod k8s;
+pub mod notify;
 pub mod registry;
 pub mod scheduler;
 pub mod store;
@@ -54,6 +55,8 @@ pub struct Shared {
     pub audit: audit::Audit,
     /// Idle line clients to the workers' cores.
     pub lines: upstream::LinePool,
+    /// Owners' done/blocked webhooks.
+    pub notifier: notify::Notifier,
     scaler_status: Mutex<Value>,
 }
 
@@ -271,6 +274,7 @@ pub async fn start_full(
             audit::Audit::Memory(Mutex::new(Vec::new()))
         },
         lines: Default::default(),
+        notifier: notify::Notifier::new(cfg.notify_webhooks_file.clone()),
         scaler_status: Mutex::new(json!({"enabled": scaler.is_some()})),
         cfg,
     });

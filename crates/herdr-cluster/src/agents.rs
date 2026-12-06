@@ -304,7 +304,41 @@ async fn on_message(shared: &Arc<Shared>, pod: &str, conn_id: u64, msg: AgentMes
                     }
                 }
             }
-            reg.update(pod, conn_id, |p| p.sessions = list);
+            // Agents whose turn just ended or who wait for an answer: tell
+            // their owners (sessions this connection already knew of only).
+            let changed = reg
+                .update(pod, conn_id, |p| {
+                    let turned: Vec<RemoteSession> = list
+                        .iter()
+                        .filter(|s| s.state == "live")
+                        .filter(|s| {
+                            let now = s.status.as_deref().unwrap_or("");
+                            crate::notify::worth_telling(now)
+                                && p.sessions.iter().any(|o| {
+                                    o.address == s.address && o.status.as_deref() != Some(now)
+                                })
+                        })
+                        .cloned()
+                        .collect();
+                    p.sessions = list;
+                    turned
+                })
+                .unwrap_or_default();
+            if shared.notifier.enabled() {
+                for s in changed {
+                    let id = format!("{pod}/{}", s.address);
+                    let Some(owner) = crate::frontend::terminal_owner(shared, &id) else {
+                        continue;
+                    };
+                    shared.notifier.tell(
+                        &shared.cfg.name,
+                        &owner,
+                        &id,
+                        s.name.as_deref(),
+                        s.status.as_deref().unwrap_or(""),
+                    );
+                }
+            }
         }
         AgentMessage::SessionEvent(ev) => {
             match &ev {

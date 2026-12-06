@@ -1183,3 +1183,135 @@ async fn whoami_shows_a_person_their_own_pods() {
     assert_eq!(w["you"]["role"], "admin", "{w}");
     assert_eq!(w["pods"], json!([]));
 }
+
+/// A tiny webhook receiver: each POST's JSON body, answered 200.
+async fn webhook_sink() -> (String, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", l.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if body.len() < len {
+                        continue;
+                    }
+                    let _ = tx.send(serde_json::from_str(&body[..len]).unwrap());
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+            });
+        }
+    });
+    (url, rx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owners_hear_when_their_agents_are_done_or_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, mut hooks) = webhook_sink().await;
+    let file = dir.path().join("webhooks.json");
+    std::fs::write(&file, json!({"alice@example.com": url}).to_string()).unwrap();
+    let (c, _ts) = setup_with(
+        &dir,
+        3,
+        |cfg| cfg.notify_webhooks_file = Some(file.clone()),
+        None,
+    )
+    .await;
+    let w = worker(&c, A_POD).await;
+    let wb = worker(&c, B_POD).await;
+    for p in [A_POD, B_POD] {
+        until_ready(&c, p).await;
+    }
+    let mut alice = person(&c, ALICE).await;
+    let mut bob = person(&c, BOB).await;
+    let a = ok(&alice
+        .call(
+            "terminal.run",
+            json!({"argv": ["claude"], "name": "a-task"}),
+        )
+        .await)["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(&bob.call("terminal.run", json!({"argv": ["claude"]})).await);
+    let set = |core: &MockCore, status: &str| {
+        for t in core.terminals.lock().unwrap().iter_mut() {
+            t["status"] = json!({"app": "claude-code", "state": status});
+        }
+    };
+    // Working first, so the cluster knows the session before it turns.
+    set(&w.core, "working");
+    set(&wb.core, "working");
+    let shared = c.shared.clone();
+    let status_is = |want: &'static str| {
+        let s = shared.clone();
+        move || {
+            let s = s.clone();
+            async move {
+                s.registry
+                    .with_pod(A_POD, |p| {
+                        p.sessions.iter().any(|x| x.status.as_deref() == Some(want))
+                    })
+                    .filter(|b| *b)
+                    .map(|_| ())
+            }
+        }
+    };
+    eventually(10, "working seen", status_is("working")).await;
+
+    // Done: the status reaches the cluster within about a heartbeat (150 ms
+    // here), not the next 20-heartbeat resync, and Alice's hook hears.
+    let t = std::time::Instant::now();
+    set(&w.core, "done");
+    set(&wb.core, "done");
+    eventually(10, "done seen", status_is("done")).await;
+    let took = t.elapsed();
+    eprintln!("status change reached the cluster in {took:?} (heartbeat 150 ms, resync 3 s)");
+    assert!(took < std::time::Duration::from_millis(1500), "{took:?}");
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(5), hooks.recv())
+        .await
+        .expect("webhook")
+        .unwrap();
+    assert_eq!(msg["event"], "done", "{msg}");
+    assert_eq!(msg["terminal"], a.as_str());
+    assert_eq!(msg["name"], "a-task");
+    assert_eq!(msg["owner"], "alice@example.com");
+    assert!(msg["text"].as_str().unwrap().contains("a-task"), "{msg}");
+
+    set(&w.core, "blocked");
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(5), hooks.recv())
+        .await
+        .expect("webhook")
+        .unwrap();
+    assert_eq!(msg["event"], "blocked", "{msg}");
+    // Bob has no hook: nothing else arrived.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(hooks.try_recv().is_err());
+}

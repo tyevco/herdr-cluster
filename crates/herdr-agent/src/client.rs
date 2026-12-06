@@ -231,7 +231,12 @@ async fn heartbeat_loop(
             busy_sessions: Some(tracker.busy_count()),
             draining: draining.load(Ordering::SeqCst),
         };
-        let resync = first || force_sync || ticks.is_multiple_of(20);
+        // A full sync on connect, on request, every ~30 s as a safety net,
+        // and as soon as an agent's status changes (its turn ended, it is
+        // blocked), so the cluster hears it within a heartbeat. A sync is
+        // what every cluster understands; no new message is needed.
+        let resync =
+            first || force_sync || ticks.is_multiple_of(20) || tracker.take_status_changed();
         let terminals = match (&poll, tracker.snapshot()) {
             (Ok(()), Some((hash, raw, polled))) if raw.len() <= MAX_TERMINAL_SNAPSHOT => {
                 let send_list = resync || sent_hash != Some(hash);
@@ -248,7 +253,6 @@ async fn heartbeat_loop(
             }
         };
         if poll.is_ok() {
-            // A full sync on connect, on request, and every ~30 s as a safety net.
             if resync {
                 if out
                     .send(AgentToCluster::SessionSync(tracker.sessions()))
@@ -288,6 +292,8 @@ pub struct SessionTracker {
     /// The last good poll's `terminals` as JSON, its hash, and when that
     /// poll started.
     raw: Option<(u64, String, Instant)>,
+    /// A known live session's status changed since the last look.
+    status_changed: bool,
 }
 
 impl SessionTracker {
@@ -356,6 +362,7 @@ impl SessionTracker {
                         exit_code: s.exit_code,
                     });
                 }
+                Some(old) if old.status != s.status => self.status_changed = true,
                 _ => {}
             }
         }
@@ -388,6 +395,11 @@ impl SessionTracker {
 
     pub fn sessions(&self) -> Vec<RemoteSession> {
         self.known.values().cloned().collect()
+    }
+
+    /// Whether a session's status changed since the last call.
+    pub fn take_status_changed(&mut self) -> bool {
+        std::mem::take(&mut self.status_changed)
     }
 
     pub fn take_events(&mut self) -> Vec<SessionEvent> {
@@ -471,6 +483,21 @@ mod tests {
         }));
         assert!(ev.contains(&SessionEvent::Created(rs("t2", "live"))));
         assert_eq!(t.live_count(), 1);
+        assert!(!t.take_status_changed());
+        t.take_events();
+        let done = RemoteSession {
+            status: Some("done".into()),
+            ..rs("t2", "live")
+        };
+        t.diff(
+            [
+                ("t1".into(), rs("t1", "finished")),
+                ("t2".into(), done.clone()),
+            ]
+            .into(),
+        );
+        assert!(t.take_status_changed(), "working -> done is news");
+        assert!(!t.take_status_changed());
         t.diff([("t2".into(), rs("t2", "live"))].into());
         assert_eq!(
             t.take_events(),

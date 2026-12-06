@@ -168,6 +168,12 @@ pub struct ServeArgs {
     #[arg(long, env = "HERDR_WAL_SESSIONS_PER_POD", default_value_t = 512)]
     pub wal_sessions_per_pod: usize,
 
+    /// A JSON file (mount it from a Secret) mapping logins to webhook URLs:
+    /// the cluster POSTs there when one of that owner's sessions turns
+    /// `done` or `blocked`. Unset: no notifications.
+    #[arg(long, env = "HERDR_NOTIFY_WEBHOOKS_FILE")]
+    pub notify_webhooks_file: Option<PathBuf>,
+
     /// Memory use ratio at or above which a pod takes no new sessions.
     #[arg(long, default_value_t = 0.80)]
     pub mem_ceiling: f64,
@@ -253,6 +259,8 @@ pub struct ClusterConfig {
     pub core_id: Option<String>,
     pub sched: crate::scheduler::SchedConfig,
     pub wal_sessions_per_pod: usize,
+    /// Owners' done/blocked webhooks (see `notify`).
+    pub notify_webhooks_file: Option<PathBuf>,
     /// How long finished and orphaned sessions stay in the WAL.
     pub wal_exited_ttl: Duration,
     pub wal_orphaned_ttl: Duration,
@@ -409,6 +417,10 @@ impl ClusterConfig {
                 heartbeat_stale: Duration::from_secs(5),
             },
             wal_sessions_per_pod: a.wal_sessions_per_pod.max(1),
+            notify_webhooks_file: a
+                .notify_webhooks_file
+                .clone()
+                .filter(|p| !p.as_os_str().is_empty()),
             wal_exited_ttl: Duration::from_secs(24 * 3600),
             wal_orphaned_ttl: Duration::from_secs(7 * 24 * 3600),
             admission_timeout: Duration::from_secs(a.admission_timeout_secs),
@@ -456,6 +468,7 @@ impl ClusterConfig {
             core_id: None,
             sched: crate::scheduler::SchedConfig::default(),
             wal_sessions_per_pod: 512,
+            notify_webhooks_file: None,
             wal_exited_ttl: Duration::from_secs(24 * 3600),
             wal_orphaned_ttl: Duration::from_secs(7 * 24 * 3600),
             admission_timeout: Duration::from_secs(5),

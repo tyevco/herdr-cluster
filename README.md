@@ -248,6 +248,23 @@ Everything client-supplied is clipped and stripped of control characters.
 Arguments and payloads (the rest of argv, text, keys, env, label values,
 files) are never logged. In-pod calls log `role: "pod"` and the tree's owner.
 
+**Done/blocked notifications** (off by default): set
+`HERDR_NOTIFY_WEBHOOKS_FILE` to a JSON file mapping logins to webhook URLs,
+mounted from a Secret (never committed):
+
+```json
+{"alice@example.com": "https://hooks.example.com/services/..."}
+```
+
+When one of an owner's live sessions turns `done` (its agent's turn ended)
+or `blocked` (it waits for an answer), the cluster POSTs
+`{"event", "terminal", "name", "owner", "cluster", "ts", "text"}` there
+(`text` reads as a Slack-style incoming webhook as is; never the screen).
+The file is re-read per notification, so a Secret update applies without a
+restart; failures are logged, not retried. Agents send a session sync as soon
+as a status changes, so this (and `cluster.status`, scale-down) hears it
+within one heartbeat (1.5 s) instead of at the next 30 s resync.
+
 ## One owner per pod
 
 Each person has their **own worker StatefulSet** `herdr-worker-<slug>`
