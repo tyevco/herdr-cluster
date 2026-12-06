@@ -553,3 +553,49 @@ impl StubLocalApi {
         );
     }
 }
+
+impl Client {
+    /// Connect to the workload listener and present `token` with
+    /// `cluster.authenticate`; on success, `hello` too. Returns the
+    /// authenticate answer (an error when refused).
+    pub async fn connect_workload(addr: std::net::SocketAddr, token: &str) -> (Client, Value) {
+        let s = TcpStream::connect(addr).await.unwrap();
+        let mut c = Client {
+            line: Some(Framed::new(s, LineCodec::default())),
+            framed: None,
+            next: 1,
+            backlog: vec![],
+            frames: vec![],
+        };
+        let a = c
+            .call("cluster.authenticate", json!({"token": token}))
+            .await;
+        if a.get("result").is_some() {
+            let h = c.call("hello", json!({"generation": 1})).await;
+            assert!(h.get("result").is_some(), "{h}");
+        }
+        (c, a)
+    }
+
+    /// Whether the cluster has closed the connection (within 5 s).
+    pub async fn closed(&mut self) -> bool {
+        let Some(l) = self.line.as_mut() else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), l.next()).await,
+            Ok(None) | Ok(Some(Err(_)))
+        )
+    }
+}
+
+/// A projected ServiceAccount token review, as the API server answers it.
+pub fn sa_review(ns: &str, sa: &str, audience: &str) -> herdr_cluster::auth::Review {
+    herdr_cluster::auth::Review {
+        authenticated: true,
+        username: format!("system:serviceaccount:{ns}:{sa}"),
+        audiences: vec![audience.into()],
+        pod_name: Some(format!("{sa}-5f7c9")),
+        error: None,
+    }
+}

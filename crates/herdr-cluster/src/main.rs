@@ -39,16 +39,24 @@ async fn main() -> anyhow::Result<()> {
     if !k8s_auth && cfg.token.is_empty() {
         anyhow::bail!("--auth shared needs HERDR_CLUSTER_TOKEN: agents are refused without it");
     }
-    let reviewer = if k8s_auth {
-        Some(token_reviewer().await?)
+    // One TokenReview client serves agents (`--auth k8s`) and workloads
+    // (`HERDR_WORKLOAD_LISTEN`), whichever are on.
+    let workloads_on = cfg.workload_listen.is_some();
+    let review: Option<Arc<dyn herdr_cluster::auth::TokenReviewer>> = if k8s_auth || workloads_on {
+        Some(Arc::from(token_reviewer().await?))
     } else {
         None
     };
+    let boxed = |r: &Arc<dyn herdr_cluster::auth::TokenReviewer>| -> Box<dyn herdr_cluster::auth::TokenReviewer> {
+        Box::new(r.clone())
+    };
+    let reviewer = review.as_ref().filter(|_| k8s_auth).map(boxed);
+    let workload_reviewer = review.as_ref().filter(|_| workloads_on).map(boxed);
     let scaler = make_scaler(&cfg).await;
     let watch =
         (cfg.scale.is_some() || k8s_auth).then(|| (cfg.namespace.clone(), cfg.statefulset.clone()));
     tracing::info!(auth = ?cfg.auth, "agent authentication");
-    let mut running = herdr_cluster::start_with(cfg, scaler, reviewer).await?;
+    let mut running = herdr_cluster::start_full(cfg, scaler, reviewer, workload_reviewer).await?;
     #[cfg(feature = "k8s")]
     if let Some((namespace, statefulset)) = watch {
         tokio::spawn(herdr_cluster::k8s::watch_worker_sets(

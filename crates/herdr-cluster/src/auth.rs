@@ -43,48 +43,48 @@ pub trait TokenReviewer: Send + Sync {
     fn review<'a>(&'a self, token: &'a str, audience: &'a str) -> BoxFut<'a, Review>;
 }
 
-/// A verdict and when it expires.
-type Cached = (Instant, Result<String, String>);
-
 const CACHE_MAX: usize = 1024;
 const CACHE_OK: Duration = Duration::from_secs(60);
 const CACHE_DENIED: Duration = Duration::from_secs(10);
 
-/// Checks worker tokens: the API server's verdict, the audience, the
-/// ServiceAccount, and the pod they name. Verdicts are cached for a minute by
-/// the token's SHA-256 (never the token itself).
-pub struct Authenticator {
-    reviewer: Box<dyn TokenReviewer>,
-    service_account: String,
-    cache: Mutex<HashMap<[u8; 32], Cached>>,
+/// TokenReview verdicts by the token's SHA-256 (never the token itself): a
+/// minute for an accepted token, 10 s for a refused one, at most
+/// `CACHE_MAX` entries. A review that could not be made is not remembered.
+pub(crate) struct VerdictCache<T> {
+    entries: Mutex<HashMap<[u8; 32], Cached<T>>>,
 }
 
-impl Authenticator {
-    /// `service_account` is the full username
-    /// (`system:serviceaccount:herdr:herdr-worker`) or a bare ServiceAccount
-    /// name in `namespace`.
-    pub fn new(reviewer: Box<dyn TokenReviewer>, service_account: &str, namespace: &str) -> Self {
-        Authenticator {
-            reviewer,
-            service_account: service_account_username(service_account, namespace),
-            cache: Mutex::new(HashMap::new()),
+/// A verdict and when it expires.
+type Cached<T> = (Instant, Result<T, String>);
+
+impl<T: Clone> VerdictCache<T> {
+    pub(crate) fn new() -> Self {
+        VerdictCache {
+            entries: Mutex::new(HashMap::new()),
         }
     }
 
-    /// The pod the token belongs to, or why it is refused.
-    pub async fn pod_for(&self, token: &str) -> Result<String, String> {
+    /// The cached verdict for `token`, else `review` it and `judge` the
+    /// answer.
+    pub(crate) async fn verdict(
+        &self,
+        reviewer: &dyn TokenReviewer,
+        token: &str,
+        audience: &str,
+        judge: impl FnOnce(&Review) -> Result<T, String>,
+    ) -> Result<T, String> {
         if token.is_empty() {
             return Err("no token".into());
         }
         let key = sha256(token.as_bytes());
         let now = Instant::now();
-        if let Some((until, verdict)) = self.cache.lock().expect("cache").get(&key) {
+        if let Some((until, verdict)) = self.entries.lock().expect("cache").get(&key) {
             if *until > now {
                 return verdict.clone();
             }
         }
-        let verdict = match self.reviewer.review(token, AUDIENCE).await {
-            Ok(r) => self.judge(&r),
+        let verdict = match reviewer.review(token, audience).await {
+            Ok(r) => judge(&r),
             // The API server could not be asked: refuse, but do not remember it.
             Err(e) => return Err(format!("token review failed: {e:#}")),
         };
@@ -93,7 +93,7 @@ impl Authenticator {
         } else {
             CACHE_DENIED
         };
-        let mut cache = self.cache.lock().expect("cache");
+        let mut cache = self.entries.lock().expect("cache");
         if cache.len() >= CACHE_MAX {
             cache.retain(|_, (until, _)| *until > now);
             if cache.len() >= CACHE_MAX {
@@ -102,6 +102,41 @@ impl Authenticator {
         }
         cache.insert(key, (now + ttl, verdict.clone()));
         verdict
+    }
+}
+
+/// Checks worker tokens: the API server's verdict, the audience, the
+/// ServiceAccount, and the pod they name. Verdicts are cached for a minute by
+/// the token's SHA-256 (never the token itself).
+pub struct Authenticator {
+    reviewer: Box<dyn TokenReviewer>,
+    service_accounts: Vec<String>,
+    cache: VerdictCache<String>,
+}
+
+impl Authenticator {
+    /// `service_account` is one or more ServiceAccounts, comma-separated:
+    /// full usernames (`system:serviceaccount:herdr:herdr-worker`) or bare
+    /// names in `namespace`. Lane 2 pools run their workers as their own
+    /// ServiceAccounts; the pod a token is bound to is the identity either way.
+    pub fn new(reviewer: Box<dyn TokenReviewer>, service_account: &str, namespace: &str) -> Self {
+        Authenticator {
+            reviewer,
+            service_accounts: service_account
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| service_account_username(s, namespace))
+                .collect(),
+            cache: VerdictCache::new(),
+        }
+    }
+
+    /// The pod the token belongs to, or why it is refused.
+    pub async fn pod_for(&self, token: &str) -> Result<String, String> {
+        self.cache
+            .verdict(self.reviewer.as_ref(), token, AUDIENCE, |r| self.judge(r))
+            .await
     }
 
     fn judge(&self, r: &Review) -> Result<String, String> {
@@ -117,8 +152,8 @@ impl Authenticator {
         if !r.audiences.iter().any(|a| a == AUDIENCE) {
             return Err(format!("token is not for audience {AUDIENCE}"));
         }
-        if r.username != self.service_account {
-            return Err(format!("{} is not the worker ServiceAccount", r.username));
+        if !self.service_accounts.contains(&r.username) {
+            return Err(format!("{} is not a worker ServiceAccount", r.username));
         }
         match r.pod_name.as_deref() {
             Some(p) if valid_pod_name(p) => Ok(p.to_string()),
@@ -127,7 +162,12 @@ impl Authenticator {
     }
 }
 
+/// `herdr-worker` in `herdr` -> `system:serviceaccount:herdr:herdr-worker`;
+/// `ns/name` names another namespace; a full username stays as it is.
 pub fn service_account_username(sa: &str, namespace: &str) -> String {
+    if let Some((ns, name)) = sa.split_once('/') {
+        return format!("system:serviceaccount:{ns}:{name}");
+    }
     if sa.contains(':') {
         sa.to_string()
     } else {
@@ -204,6 +244,8 @@ impl TokenReviewer for KubeTokenReviewer {
 pub struct StaticReviewer {
     pub tokens: Mutex<HashMap<String, Review>>,
     pub calls: std::sync::atomic::AtomicUsize,
+    /// Every review fails, as when the API server cannot be reached.
+    pub fail: std::sync::atomic::AtomicBool,
 }
 
 impl StaticReviewer {
@@ -222,6 +264,9 @@ impl StaticReviewer {
 impl TokenReviewer for StaticReviewer {
     fn review<'a>(&'a self, token: &'a str, _audience: &'a str) -> BoxFut<'a, Review> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async { Err(anyhow::anyhow!("API server unreachable")) });
+        }
         let r = self
             .tokens
             .lock()

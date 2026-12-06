@@ -33,6 +33,7 @@ use tokio_util::codec::{Framed, FramedParts};
 use crate::identity::{ClientIdentity, Role};
 use crate::scheduler::{Pool, RunRequest};
 use crate::store::{Owner, PersistedSession, SessionState};
+use crate::workload::WorkloadIdentity;
 use crate::{agents, upstream, Shared};
 
 /// hc methods plus the cluster's extensions, advertised in `hello`.
@@ -155,6 +156,8 @@ struct Conn {
     /// Who a tailnet client is; `None` on the operator's unix socket (and
     /// with `--client-auth none`) and for in-pod clients.
     ident: Option<ClientIdentity>,
+    /// A workload on the workload listener (lane 2).
+    workload: Option<WorkloadIdentity>,
 }
 
 /// Where an in-pod `hc` client runs.
@@ -183,6 +186,8 @@ enum Caller<'a> {
     Person(&'a ClientIdentity),
     /// `hc` inside a worker pod.
     Pod(&'a Origin),
+    /// A service using its pools (lane 2): never an admin, never a person.
+    Workload(&'a WorkloadIdentity),
 }
 
 impl Caller<'_> {
@@ -199,17 +204,18 @@ impl Caller<'_> {
         match self {
             Caller::Operator => true,
             Caller::Person(id) => id.role == Role::Admin,
-            Caller::Pod(_) => false,
+            Caller::Pod(_) | Caller::Workload(_) => false,
         }
     }
 }
 
 impl Conn {
     fn caller(&self) -> Caller<'_> {
-        match (&self.origin, &self.ident) {
-            (Some(o), _) => Caller::Pod(o),
-            (None, Some(id)) => Caller::Person(id),
-            (None, None) => Caller::Operator,
+        match (&self.origin, &self.ident, &self.workload) {
+            (Some(o), _, _) => Caller::Pod(o),
+            (None, _, Some(w)) => Caller::Workload(w),
+            (None, Some(id), None) => Caller::Person(id),
+            (None, None, None) => Caller::Operator,
         }
     }
 
@@ -218,6 +224,7 @@ impl Conn {
         match self.caller() {
             Caller::Operator => ("operator".into(), "admin"),
             Caller::Person(id) => (id.login.clone(), id.role.as_str()),
+            Caller::Workload(w) => (w.service_account.clone(), "workload"),
             Caller::Pod(o) => {
                 let owner = o
                     .root()
@@ -308,6 +315,96 @@ where
     serve_as(io, shared, origin, None).await
 }
 
+/// A connection on the workload listener (lane 2): its first request must be
+/// `cluster.authenticate {token}` with a projected ServiceAccount token for
+/// the workload audience. The cluster checks it with a TokenReview and maps
+/// the ServiceAccount to its pools. Anything else, or any doubt: refused with
+/// `data.kind: "unauthenticated"`, and the connection closes.
+pub async fn serve_workload<S>(io: S, shared: Arc<Shared>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut line = Framed::new(io, LineCodec::with_max(hcwire::MAX_RPC));
+    let first = match tokio::time::timeout(Duration::from_secs(5), line.next()).await {
+        Ok(Some(Ok(b))) => b,
+        Ok(_) => return,
+        Err(_) => {
+            tracing::warn!("workload refused: no cluster.authenticate within 5 s");
+            return;
+        }
+    };
+    let req = serde_json::from_slice::<Value>(&first).ok();
+    let id = req
+        .as_ref()
+        .and_then(|v| v.get("id").cloned())
+        .unwrap_or(Value::Null);
+    let refuse = |why: String| {
+        json!({"jsonrpc": "2.0", "id": id.clone(), "error": {
+            "code": -32000,
+            "message": format!("herdr-cluster refused this workload: {why}"),
+            "data": {"kind": "unauthenticated"},
+        }})
+    };
+    let token = req.as_ref().and_then(|v| {
+        (v.get("method").and_then(Value::as_str) == Some(crate::workload::AUTH_METHOD))
+            .then(|| v.pointer("/params/token").and_then(Value::as_str))
+            .flatten()
+            .map(String::from)
+    });
+    let Some(token) = token else {
+        let why = format!(
+            "the first request must be {} {{token}}",
+            crate::workload::AUTH_METHOD
+        );
+        tracing::warn!("workload refused: {why}");
+        shared.audit.record(
+            "unknown",
+            "workload",
+            crate::workload::AUTH_METHOD,
+            None,
+            "unauthenticated",
+        );
+        let _ = line.send(refuse(why)).await;
+        return;
+    };
+    let verdict = match &shared.workloads {
+        Some(w) => w.identify(&token).await,
+        None => Err("no workload listener is configured".into()),
+    };
+    drop(token);
+    let who = match verdict {
+        Ok(w) => w,
+        Err(why) => {
+            tracing::warn!("workload refused: {why}");
+            shared.audit.record(
+                "unknown",
+                "workload",
+                crate::workload::AUTH_METHOD,
+                None,
+                "unauthenticated",
+            );
+            let _ = line.send(refuse(why)).await;
+            return;
+        }
+    };
+    tracing::info!(workload = %who.short_name(), pools = ?who.pools, pod = ?who.pod, "workload connected");
+    shared.audit.record(
+        &who.service_account,
+        "workload",
+        crate::workload::AUTH_METHOD,
+        who.pod.as_deref(),
+        "ok",
+    );
+    let ok = json!({"jsonrpc": "2.0", "id": id, "result": {
+        "service_account": who.service_account,
+        "pools": who.pools,
+    }});
+    if line.send(ok).await.is_err() {
+        return;
+    }
+    serve_line(line, shared, None, None, Some(who)).await
+}
+
 /// A connection on the tailnet listener: a PROXY header names the peer,
 /// tailscaled says who it is, and the grant capability says what they may do.
 /// Anything short of that is refused.
@@ -376,6 +473,19 @@ async fn serve_as<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let line = Framed::new(io, LineCodec::with_max(hcwire::MAX_RPC));
+    serve_line(line, shared, origin, ident, None).await
+}
+
+async fn serve_line<S>(
+    mut line: Framed<S, LineCodec>,
+    shared: Arc<Shared>,
+    origin: Option<Origin>,
+    ident: Option<ClientIdentity>,
+    workload: Option<WorkloadIdentity>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (out_tx, mut out_rx) = mpsc::channel::<Out>(256);
     let conn = Arc::new(Conn {
         shared,
@@ -389,9 +499,9 @@ async fn serve_as<S>(
         inflight: AtomicU32::new(0),
         origin,
         ident,
+        workload,
     });
 
-    let mut line = Framed::new(io, LineCodec::with_max(hcwire::MAX_RPC));
     let framed = loop {
         tokio::select! {
             msg = line.next() => {
@@ -542,6 +652,11 @@ fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value
         }
         let target = crate::audit::target(&method, &params);
         let reply = match conn.caller() {
+            Caller::Workload(w) => match gate_workload(&conn.shared, w, &method, &mut params).await
+            {
+                Ok(()) => dispatch(&conn, &id, &method, params).await,
+                Err(r) => r,
+            },
             Caller::Pod(origin) => {
                 from_pod(&conn.shared, origin, &mut params).await;
                 match gate(&conn.shared, origin, &method, &mut params).await {
@@ -616,6 +731,10 @@ async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> 
             format!("{method} is managed by herdr-cluster, not through the API"),
         ),
         "machine.list" => Reply::Ok(machine_list(shared, conn.caller().user())),
+        crate::workload::AUTH_METHOD => err(
+            "refused",
+            "cluster.authenticate is only for the workload listener, as its first request",
+        ),
         "templates.list" | "rpc.discover" => any_pod(shared, method, params).await,
         "terminal.list" => {
             let pods = conn
@@ -998,6 +1117,20 @@ async fn gate_user(
             }
         }
         _ => Err(forbidden(format!("{method} is for admins"))),
+    }
+}
+
+/// What a workload (lane 2) may do. Nothing yet beyond `hello` and
+/// `server.status`: the pool rules come with pool placement.
+async fn gate_workload(
+    _shared: &Shared,
+    _w: &WorkloadIdentity,
+    method: &str,
+    _params: &mut Value,
+) -> Result<(), Reply> {
+    match method {
+        "hello" => Ok(()),
+        _ => Err(forbidden(format!("{method} is not available to workloads"))),
     }
 }
 
@@ -1747,6 +1880,11 @@ fn run_owner(shared: &Shared, caller: Caller<'_>) -> Option<Owner> {
         Caller::Person(id) => Some(Owner {
             login: id.login.clone(),
             admin: id.role == Role::Admin,
+        }),
+        // A workload's runs are its ServiceAccount's; never an admin's.
+        Caller::Workload(w) => Some(Owner {
+            login: w.service_account.clone(),
+            admin: false,
         }),
         Caller::Pod(o) => o
             .root()

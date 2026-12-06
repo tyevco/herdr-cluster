@@ -11,6 +11,7 @@ pub mod registry;
 pub mod scheduler;
 pub mod store;
 pub mod upstream;
+pub mod workload;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -43,6 +44,8 @@ pub struct Shared {
     pub auth: Option<auth::Authenticator>,
     /// Identifies tailnet clients (`--client-auth tailscale`).
     pub clients: Option<identity::ClientAuth>,
+    /// Verifies workloads on `HERDR_WORKLOAD_LISTEN` (lane 2).
+    pub workloads: Option<workload::WorkloadAuth>,
     /// Admission for users' runs (`cluster.admission`); kept in the store.
     pub admission_open: std::sync::atomic::AtomicBool,
     /// Runs being placed (queued or starting), per owner: they count toward
@@ -96,6 +99,8 @@ pub struct Running {
     pub client_addr: Option<SocketAddr>,
     /// The tailnet (PROXY protocol) listener, with `--client-auth tailscale`.
     pub ts_addr: Option<SocketAddr>,
+    /// The workload listener (`HERDR_WORKLOAD_LISTEN`).
+    pub workload_addr: Option<SocketAddr>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -171,6 +176,17 @@ pub async fn start_with(
     scaler: Option<Arc<dyn k8s::Scaler>>,
     reviewer: Option<Box<dyn auth::TokenReviewer>>,
 ) -> anyhow::Result<Running> {
+    start_full(cfg, scaler, reviewer, None).await
+}
+
+/// [`start_with`], with what checks workload tokens on
+/// `HERDR_WORKLOAD_LISTEN` (needed when it is set).
+pub async fn start_full(
+    cfg: ClusterConfig,
+    scaler: Option<Arc<dyn k8s::Scaler>>,
+    reviewer: Option<Box<dyn auth::TokenReviewer>>,
+    workload_reviewer: Option<Box<dyn auth::TokenReviewer>>,
+) -> anyhow::Result<Running> {
     let store = store::Store::open(&cfg.db)?;
     let core_id = cfg.core_id.clone().unwrap_or_else(|| load_core_id(&store));
     let registry = registry::Registry::new();
@@ -206,6 +222,19 @@ pub async fn start_with(
         }
         identity::ClientAuthMode::None => None,
     };
+    let workloads = match &cfg.workload_listen {
+        Some(_) => {
+            let r = workload_reviewer.ok_or_else(|| {
+                anyhow::anyhow!("HERDR_WORKLOAD_LISTEN needs a TokenReview client")
+            })?;
+            Some(workload::WorkloadAuth::new(
+                r,
+                &cfg.workload_audience,
+                cfg.workload_pools.clone(),
+            ))
+        }
+        None => None,
+    };
     let admission =
         scheduler::Admission::new(registry.clone(), cfg.sched.clone(), cfg.admission_timeout);
     let shared = Arc::new(Shared {
@@ -216,6 +245,7 @@ pub async fn start_with(
         core_id,
         auth,
         clients,
+        workloads,
         admission_open: std::sync::atomic::AtomicBool::new(admission_open),
         placing: Mutex::new(Default::default()),
         audit: if cfg.audit_stdout {
@@ -300,6 +330,37 @@ pub async fn start_with(
         }));
     }
 
+    let mut workload_addr = None;
+    if let (Some(addr), Some(_)) = (&shared.cfg.workload_listen, &shared.workloads) {
+        let l = TcpListener::bind(addr).await?;
+        workload_addr = Some(l.local_addr()?);
+        tracing::info!(addr = %l.local_addr()?, audience = %shared.cfg.workload_audience, "workload listener (ServiceAccount tokens, TokenReview)");
+        let s = shared.clone();
+        let slots = client_slots.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                match l.accept().await {
+                    Ok((sock, peer)) => {
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            tracing::warn!(%peer, "workload refused: {MAX_CLIENT_CONNS} connections already open");
+                            continue;
+                        };
+                        let _ = sock.set_nodelay(true);
+                        let s = s.clone();
+                        tokio::spawn(async move {
+                            frontend::serve_workload(sock, s).await;
+                            drop(slot);
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!("workload accept: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        }));
+    }
+
     #[cfg(unix)]
     if let Some(path) = &shared.cfg.client_sock {
         if let Some(dir) = path.parent() {
@@ -348,6 +409,7 @@ pub async fn start_with(
         agent_addr,
         client_addr,
         ts_addr,
+        workload_addr,
         tasks,
     })
 }

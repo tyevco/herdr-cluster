@@ -286,6 +286,11 @@ pub fn identify(r: &WhoIsResponse, capability: &str) -> Result<ClientIdentity, S
     if login.chars().any(|c| c.is_control() || c.is_whitespace()) || login.len() > 256 {
         return Err("unusable login name".into());
     }
+    // Workloads own their sessions under their ServiceAccount's name: a
+    // tailnet login must never be taken for one.
+    if crate::workload::is_workload_owner(&login) {
+        return Err(format!("{login} names a ServiceAccount, not a person"));
+    }
     let values = r
         .cap_map
         .as_ref()

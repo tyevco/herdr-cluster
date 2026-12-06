@@ -271,6 +271,40 @@ The agent serves the socket at `HERDR_HC_SOCKET` (default
 `/run/herdr/hc.sock`, mode 0600; empty turns it off). While the cluster link is
 down, a client waits up to 5 s and is then refused.
 
+## Workloads (lane 2)
+
+People (lane 1, above) use the cluster interactively. **Workloads** are
+services, such as a job runner, that use it as a session host for their own
+**pools** of worker pods. A workload is never a person and never an admin.
+
+**Identity.** Workloads have their own listener, `HERDR_WORKLOAD_LISTEN`
+(e.g. `0.0.0.0:9480`; off unless set), reachable in-cluster only (never through
+the tailnet). The first request on each connection presents a projected
+ServiceAccount token for the workload audience (`HERDR_WORKLOAD_AUDIENCE`,
+default `herdr-cluster-workload`, never the agents' `herdr-cluster`):
+
+```json
+{"jsonrpc": "2.0", "id": 0, "method": "cluster.authenticate", "params": {"token": "<jwt>"}}
+```
+
+The cluster checks it with a `TokenReview` (cached a minute by the token's
+SHA-256, like the agents') and answers
+`{"service_account": "system:serviceaccount:agents:runner-a", "pools": ["pool-a"]}`;
+then the connection speaks the hc protocol (`hello`, ...) as that workload.
+`HERDR_WORKLOAD_POOLS` says which ServiceAccount may use which pools:
+
+```sh
+HERDR_WORKLOAD_POOLS="agents/runner-a=pool-a,pool-b; agents/runner-b=pool-c"
+```
+
+A pool belongs to one workload (the cluster refuses to start otherwise). Not
+authenticated, the wrong audience, a ServiceAccount the map does not name, a
+review that fails, or any other first request: `data.kind:
+"unauthenticated"`, and the connection closes. `cluster.authenticate`
+anywhere else (the tailnet, the unix socket, in-pod `hc`) is refused. A
+tailnet login that looks like a ServiceAccount (`system:serviceaccount:...`)
+is refused, so a person can never be taken for a workload.
+
 ## Build and test
 
 Linux is the target. On this Windows machine there is no MSVC linker, so build in WSL:
@@ -323,6 +357,10 @@ What a deployment must provide for herdr-cluster:
   PROXY header and so picks who they are, and userspace tailscaled forwards
   tailnet connections `serve` does not take to `127.0.0.1` and `::1` on the
   same port.
+* workloads (lane 2, optional): `HERDR_WORKLOAD_LISTEN`, `HERDR_WORKLOAD_POOLS`,
+  and the cluster's ServiceAccount allowed to create `tokenreviews` (also
+  with `--auth shared`); each workload pod gets a projected token with the
+  workload audience (see [Workloads](#workloads-lane-2)).
 * worker pods: ServiceAccount `herdr-worker`
   (`automountServiceAccountToken: false`), a projected token with audience
   `herdr-cluster` mounted at `/var/run/secrets/herdr/herdr-cluster/token`,
@@ -343,7 +381,8 @@ What a deployment must provide for herdr-cluster:
   cluster's ServiceAccount needs `create` on
   `authentication.k8s.io/tokenreviews`. `--worker-service-account` (env
   `WORKER_SERVICE_ACCOUNT`, default `herdr-worker`) names the workers'
-  ServiceAccount.
+  ServiceAccounts, comma-separated (`herdr-worker,pool-a-worker`; `ns/name`
+  for another namespace): lane 2 pools run their workers as their own.
 * `shared` (the default with `--no-k8s`): agents present `HERDR_CLUSTER_TOKEN`
   and name their own pod. For development and tests; never give the shared
   token to worker pods.
