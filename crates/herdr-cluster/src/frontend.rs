@@ -158,7 +158,14 @@ struct Conn {
     ident: Option<ClientIdentity>,
     /// A workload on the workload listener (lane 2).
     workload: Option<WorkloadIdentity>,
+    /// This connection's number in the audit log.
+    id: u64,
+    /// What the client called itself in `hello`, for the audit log.
+    client: Mutex<Option<Value>>,
 }
+
+/// Numbers client connections for the audit log.
+static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Where an in-pod `hc` client runs.
 #[derive(Debug, Clone)]
@@ -265,12 +272,19 @@ impl Conn {
     }
 
     fn audit(&self, method: &str, target: Option<&str>, outcome: &str) {
-        self.audit_pod(method, target, None, outcome)
+        self.audit_pod(method, target, None, outcome, None)
     }
 
     /// The audit line; a workload's also names the pool the call reached
     /// (from the target, or `placed`, the pod a run went to).
-    fn audit_pod(&self, method: &str, target: Option<&str>, placed: Option<&str>, outcome: &str) {
+    fn audit_pod(
+        &self,
+        method: &str,
+        target: Option<&str>,
+        placed: Option<&str>,
+        outcome: &str,
+        shape: Option<Value>,
+    ) {
         let (login, role) = self.audit_who();
         let pool = match self.caller() {
             Caller::Workload(w) => {
@@ -284,9 +298,23 @@ impl Conn {
             }
             _ => None,
         };
-        self.shared
-            .audit
-            .record_pool(&login, role, method, target, outcome, pool.as_deref());
+        let mut extra = serde_json::Map::new();
+        extra.insert("conn".into(), json!(self.id));
+        if let Some(c) = self.client.lock().expect("client").clone() {
+            extra.insert("client".into(), c);
+        }
+        if let Some(s) = shape {
+            extra.insert("shape".into(), s);
+        }
+        self.shared.audit.record_with(
+            &login,
+            role,
+            method,
+            target,
+            outcome,
+            pool.as_deref(),
+            extra,
+        );
     }
 
     fn alloc_channel(&self) -> u32 {
@@ -296,6 +324,9 @@ impl Conn {
         self.calls_you.lock().expect("calls_you").clone()
     }
     fn note_hello(&self, params: &Value) {
+        if let Some(c) = crate::audit::client_of_hello(params) {
+            *self.client.lock().expect("client") = Some(c);
+        }
         if let Some(name) = params.get("calls_you").and_then(Value::as_str) {
             if !name.is_empty() && !name.contains('/') {
                 *self.calls_you.lock().expect("calls_you") = Some(name.to_string());
@@ -598,6 +629,8 @@ async fn serve_line<S>(
         origin,
         ident,
         workload,
+        id: NEXT_CONN.fetch_add(1, Ordering::Relaxed),
+        client: Mutex::new(None),
     });
 
     let framed = loop {
@@ -749,6 +782,7 @@ fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value
             }
         }
         let target = crate::audit::target(&method, &params);
+        let shape = crate::audit::shape(&method, &params);
         let reply = match conn.caller() {
             Caller::Workload(w) => match gate_workload(&conn.shared, w, &method, &mut params).await
             {
@@ -781,7 +815,7 @@ fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value
             Reply::Ok(r) => r.pointer("/terminal/address").and_then(Value::as_str),
             _ => None,
         };
-        conn.audit_pod(&method, target.as_deref(), placed, &outcome);
+        conn.audit_pod(&method, target.as_deref(), placed, &outcome, shape);
         let msg = match reply {
             Reply::Ok(mut r) => {
                 conn.outward(&mut r);

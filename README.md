@@ -221,8 +221,15 @@ included (`data.kind: "closed"`), until
 **Audit:** every client call writes one JSON line to stdout:
 `{"ts": <ms>, "login", "role", "method", "target", "outcome"}`. `target` is
 the terminal, pod or document named; `outcome` is `ok` or the error's kind.
-Arguments and payloads (argv, text, keys, files) are never logged. In-pod
-calls log `role: "pod"` and the tree's owner.
+To tell polling sources apart, a line also carries `conn` (the client
+connection's number), `client` (what the client called itself in `hello`:
+`client: {name, version}`, else a dialing core's `core.name`) and `shape`:
+the request's parameter names, plus for `terminal.run` argv[0]'s last path
+component, `template` and the cwd's last component, and for `terminal.list`
+/ `events.subscribe` the `all` flag and the label names filtered on.
+Everything client-supplied is clipped and stripped of control characters.
+Arguments and payloads (the rest of argv, text, keys, env, label values,
+files) are never logged. In-pod calls log `role: "pod"` and the tree's owner.
 
 ## One owner per pod
 
