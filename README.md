@@ -108,9 +108,26 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
   rewritten both ways, and payloads (PTY bytes, RESIZE, CREDIT) are never parsed.
 * `events.subscribe`: per-pod subscriptions merged under one `seq`. Pods that
   connect later join the stream.
-* `machine.exec`, `file.*`: need `on: <pod>`. `doc.*` without `on` is stored in
-  the cluster's redb; names under `__herdr_cluster/` are the cluster's own and
-  refused to `doc.set`.
+* `machine.exec`, `file.*`: `on: <pod>` routes them. Clients that open a
+  workspace view on the cluster (the herdr app) send no `on` and no terminal,
+  only a `cwd` (`file.*` also a `path`), so without `on` the pod is, in order:
+  1. the pod of the caller's running terminal whose `cwd` is the call's
+     absolute `cwd` or a folder above it (`file.*` without `cwd`: its absolute
+     `path`); the longest match wins, matches on more than one pod are refused
+     as `ambiguous` (with `data.candidates`), and a match on a pod the caller
+     could not pin a run to is refused (`usage`, naming the pod) rather than
+     run anywhere else;
+  2. the caller's only connected pod, when their pool (what `terminal.run`
+     places in) has exactly one;
+  3. otherwise `usage`, listing the workers.
+
+  Only terminals the caller sees count, and the pod is always one they could
+  pin a run to (an admin: their own pool and unowned pods; an operator: any),
+  so the default never reaches further than an explicit `on`. Tailnet users
+  still cannot use these methods, workloads still must pass `on`, and in-pod
+  `hc` still defaults to its own pod.
+* `doc.*` without `on` is stored in the cluster's redb; names under
+  `__herdr_cluster/` are the cluster's own and refused to `doc.set`.
 * A core dialing in (`hello.calls_you = "k3s"`) gets `k3s/pod/tN` addresses. hc
   does not re-prefix addresses that already contain a `/`.
 

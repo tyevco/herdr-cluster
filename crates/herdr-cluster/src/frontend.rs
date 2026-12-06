@@ -818,6 +818,22 @@ async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> 
             put_piece(conn, method, params).await
         }
         "machine.exec" | "file.read" | "file.write" | "file.edit" => {
+            let mut params = params;
+            if !params.is_object() {
+                params = json!({});
+            }
+            let named = params
+                .get("on")
+                .and_then(Value::as_str)
+                .is_some_and(|on| !on.is_empty());
+            if !named {
+                match default_on(shared, conn.caller(), method, &params) {
+                    Ok(pod) => {
+                        params["on"] = Value::String(pod);
+                    }
+                    Err(r) => return r,
+                }
+            }
             on_pod(shared, method, params, false).await
         }
         "doc.get" | "doc.set" => on_pod(shared, method, params, true).await,
@@ -1503,6 +1519,133 @@ fn add_cluster_methods(mut raw: Value) -> Value {
             "result": {"name": "result", "schema": {"type": "object"}}}));
     }
     raw
+}
+
+/// The pod a `machine.exec`/`file.*` without `on` means. Clients that open a
+/// workspace view on the cluster (the herdr app) send only a `cwd` (and
+/// `file.*` a `path`), never a terminal, so:
+///
+/// 1. the pod of the caller's running terminal whose `cwd` holds the call's
+///    absolute `cwd` (`file.*` without one: its absolute `path`), longest
+///    match winning; matches on more than one pod are `ambiguous`, and a
+///    match on a pod the caller cannot pin to is refused (never routed
+///    elsewhere);
+/// 2. else the caller's only connected pod, when their pool has exactly one;
+/// 3. else `usage`, listing the workers.
+///
+/// Only terminals the caller sees count ([`visible_to`]), and the pod chosen
+/// is always one the caller could pin a run to ([`may_pin`]: an admin's own
+/// pool and unowned pods, an operator's every pod), so a default never
+/// reaches further than an explicit `on` would. Tailnet users and
+/// workloads never get here: their gates refuse or require `on` first.
+fn default_on(
+    shared: &Arc<Shared>,
+    caller: Caller<'_>,
+    method: &str,
+    params: &Value,
+) -> Result<String, Reply> {
+    let pool = pool_for(shared, run_owner(shared, caller).as_ref()).ok();
+    let targetable = |pod: &str| {
+        shared.registry.contains(pod)
+            && pool
+                .as_ref()
+                .is_some_and(|p| may_pin(shared, caller, p, pod))
+    };
+    let absolute = |k: &str| {
+        params
+            .get(k)
+            .and_then(Value::as_str)
+            .filter(|v| v.starts_with('/'))
+    };
+    let cwd = match params.get("cwd").and_then(Value::as_str) {
+        Some(c) if !c.is_empty() => absolute("cwd"),
+        _ if method.starts_with("file.") => absolute("path"),
+        _ => None,
+    };
+    if let Some(cwd) = cwd {
+        let visible = visible_to(shared, caller);
+        let mut best = 0;
+        let mut pods: Vec<String> = Vec::new();
+        for s in shared.store.list().unwrap_or_default() {
+            if s.state != SessionState::Running || !shared.registry.contains(&s.pod_name) {
+                continue;
+            }
+            if let Some(v) = &visible {
+                if !v(&Value::String(s.session_id.clone())) {
+                    continue;
+                }
+            }
+            let Some(len) = cwd_holds(&s.cwd, cwd) else {
+                continue;
+            };
+            if len > best {
+                best = len;
+                pods.clear();
+            }
+            if len == best && !pods.contains(&s.pod_name) {
+                pods.push(s.pod_name);
+            }
+        }
+        pods.sort();
+        match pods.len() {
+            0 => {}
+            // The terminal it is about is on a pod the caller could not pin
+            // to: say so rather than run it on a pod of their own.
+            1 if !targetable(&pods[0]) => {
+                return Err(err(
+                    "usage",
+                    format!(
+                        "{method} needs on: <pod>: {cwd} is in a terminal on {}, which is not \
+                         one of your workers; name the pod with on: to reach it",
+                        pods[0]
+                    ),
+                ))
+            }
+            1 => return Ok(pods.remove(0)),
+            _ => {
+                return Err(Reply::Err(json!({
+                    "code": -32000,
+                    "message": format!(
+                        "{method} needs on: <pod>: {cwd} is in terminals on more than one worker ({})",
+                        pods.join(", ")
+                    ),
+                    "data": {"kind": "ambiguous", "candidates": pods},
+                })))
+            }
+        }
+    }
+    let mine: Vec<String> = shared
+        .registry
+        .pod_names()
+        .into_iter()
+        .filter(|p| pool.as_ref().is_some_and(|pl| pool_has(shared, pl, p)))
+        .collect();
+    if let [only] = mine.as_slice() {
+        return Ok(only.clone());
+    }
+    let why = match cwd {
+        Some(c) => format!("no terminal of yours is in {c} or a folder above it"),
+        None => "no absolute cwd to match a terminal".to_string(),
+    };
+    Err(err(
+        "usage",
+        format!(
+            "{method} needs on: <pod> ({why}, and you have {} workers; workers: {})",
+            mine.len(),
+            shared.registry.pod_names().join(", ")
+        ),
+    ))
+}
+
+/// How long `dir` is when it holds `path` (is it or one of its parents).
+fn cwd_holds(dir: &str, path: &str) -> Option<usize> {
+    if !dir.starts_with('/') {
+        return None;
+    }
+    let dir = dir.trim_end_matches('/');
+    let path = path.trim_end_matches('/');
+    let under = dir.is_empty() || path == dir || path.strip_prefix(dir)?.starts_with('/');
+    under.then_some(dir.len())
 }
 
 /// Methods taking `on`: `pod` or `pod/machine` routes to that worker. Without

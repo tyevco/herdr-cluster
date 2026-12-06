@@ -751,6 +751,160 @@ async fn admins_do_not_pin_runs_to_someone_elses_pod() {
     assert!(ok(&r)["address"].as_str().unwrap().starts_with(B_POD));
 }
 
+/// Where an answer from a mock core came from.
+fn answered_by(r: &Value) -> &str {
+    ok(r)["mock"].as_str().unwrap_or("")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_without_on_goes_to_the_terminals_pod_or_the_callers_only_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup(&dir, 3).await;
+    let a = worker(&c, A_POD).await;
+    let _b = worker(&c, B_POD).await;
+    let l0 = worker(&c, L_POD).await;
+    for p in [A_POD, B_POD, L_POD] {
+        until_ready(&c, p).await;
+    }
+    let mut alice = person(&c, ALICE).await;
+    let mut bob = person(&c, BOB).await;
+    let mut carol = person(&c, CAROL).await;
+    let r = alice
+        .call("terminal.run", json!({"argv": ["bash"], "cwd": "/w/alice"}))
+        .await;
+    assert!(ok(&r)["address"].as_str().unwrap().starts_with(A_POD));
+
+    // Carol (admin) has one pod of her own (the legacy pool's): exec and
+    // file.* without `on` or a matching cwd go there.
+    let r = carol.call("machine.exec", json!({"argv": ["id"]})).await;
+    assert_eq!(answered_by(&r), l0.core.addr, "{r}");
+    let r = carol
+        .call("file.read", json!({"path": "relative.txt"}))
+        .await;
+    assert_eq!(answered_by(&r), l0.core.addr, "{r}");
+
+    // A cwd in someone else's terminal is never routed to that pod, nor
+    // silently to her own one.
+    let r = carol
+        .call("machine.exec", json!({"argv": ["id"], "cwd": "/w/alice"}))
+        .await;
+    assert_eq!(kind(&r), "usage", "{r}");
+    assert!(
+        r["error"]["message"].as_str().unwrap().contains(A_POD),
+        "{r}"
+    );
+    // Naming the pod still works for an admin.
+    let r = carol
+        .call(
+            "machine.exec",
+            json!({"argv": ["id"], "cwd": "/w/alice", "on": A_POD}),
+        )
+        .await;
+    assert_eq!(answered_by(&r), a.core.addr, "{r}");
+
+    // Users still cannot exec at all: no default widens that, not even
+    // through a cwd in their own terminal or someone else's.
+    for p in [
+        json!({"argv": ["id"]}),
+        json!({"argv": ["id"], "cwd": "/w/alice"}),
+    ] {
+        assert_eq!(
+            kind(&alice.call("machine.exec", p.clone()).await),
+            "forbidden",
+            "{p}"
+        );
+    }
+    let r = bob
+        .call(
+            "machine.exec",
+            json!({"argv": ["id"], "cwd": "/w/alice/src"}),
+        )
+        .await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    let r = bob
+        .call("file.read", json!({"path": "/w/alice/secret"}))
+        .await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+
+    // A second pod of hers: no single pod to fall back on any more.
+    const L1_POD: &str = "herdr-worker-1";
+    let l1 = worker(&c, L1_POD).await;
+    until_ready(&c, L1_POD).await;
+    let r = carol.call("machine.exec", json!({"argv": ["id"]})).await;
+    assert_eq!(kind(&r), "usage", "{r}");
+    let msg = r["error"]["message"].as_str().unwrap();
+    assert!(msg.contains(L_POD) && msg.contains(L1_POD), "{msg}");
+
+    // The terminal the call is about decides: a cwd (or a file.* path)
+    // under her terminal's cwd on L1 goes to L1.
+    let r = carol
+        .call(
+            "terminal.run",
+            json!({"argv": ["bash"], "cwd": "/w/repo", "on": L1_POD}),
+        )
+        .await;
+    assert!(ok(&r)["address"].as_str().unwrap().starts_with(L1_POD));
+    for p in [
+        json!({"argv": ["git", "status"], "cwd": "/w/repo"}),
+        json!({"argv": ["git", "status"], "cwd": "/w/repo/src/"}),
+    ] {
+        let r = carol.call("machine.exec", p.clone()).await;
+        assert_eq!(answered_by(&r), l1.core.addr, "{p}: {r}");
+    }
+    let r = carol
+        .call("file.read", json!({"path": "/w/repo/README.md"}))
+        .await;
+    assert_eq!(answered_by(&r), l1.core.addr, "{r}");
+    // A sibling folder is not under it.
+    let r = carol
+        .call(
+            "machine.exec",
+            json!({"argv": ["id"], "cwd": "/w/repository"}),
+        )
+        .await;
+    assert_eq!(kind(&r), "usage", "{r}");
+
+    // The same folder on two pods is ambiguous; a deeper one wins.
+    let r = carol
+        .call(
+            "terminal.run",
+            json!({"argv": ["bash"], "cwd": "/w/repo", "on": L_POD}),
+        )
+        .await;
+    ok(&r);
+    let r = carol
+        .call(
+            "machine.exec",
+            json!({"argv": ["id"], "cwd": "/w/repo/src"}),
+        )
+        .await;
+    assert_eq!(kind(&r), "ambiguous", "{r}");
+    let r = carol
+        .call(
+            "terminal.run",
+            json!({"argv": ["bash"], "cwd": "/w/repo/deep", "on": L_POD}),
+        )
+        .await;
+    ok(&r);
+    let r = carol
+        .call(
+            "machine.exec",
+            json!({"argv": ["id"], "cwd": "/w/repo/deep/x"}),
+        )
+        .await;
+    assert_eq!(answered_by(&r), l0.core.addr, "{r}");
+
+    // An operator pins anywhere, so a cwd in Alice's terminal reaches her pod.
+    let mut op = Client::connect(c.client_addr.unwrap()).await;
+    let r = op
+        .call(
+            "machine.exec",
+            json!({"argv": ["id"], "cwd": "/w/alice/src"}),
+        )
+        .await;
+    assert_eq!(answered_by(&r), a.core.addr, "{r}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resume_is_a_new_run_for_the_switch_and_the_quota() {
     let dir = tempfile::tempdir().unwrap();
