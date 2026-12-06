@@ -192,8 +192,8 @@ pub struct ServeArgs {
     #[arg(long, env = "HERDR_MAX_REPLICAS", default_value_t = 8)]
     pub max_replicas: i32,
 
-    /// Seconds an owner's pod may sit with no live sessions before it is
-    /// drained and its StatefulSet scaled to 0.
+    /// Seconds an owner's pod (or a lane 2 pool's) may sit with no live
+    /// sessions before it is drained and its StatefulSet scaled down.
     #[arg(long, env = "HERDR_OWNER_IDLE_SECS", default_value_t = 900)]
     pub owner_idle_secs: u64,
 

@@ -364,6 +364,15 @@ belong to their login, and it reaches nothing else:
   "workload"`, and `pool` (the pool of the pod reached, or its pools); refused
   connections log `cluster.authenticate` with `unauthenticated`. Never the token.
 
+**Scaling.** A pool starts at 0 replicas if you like. When a workload's run
+waits for room, the autoscaler adds one pod to its pool at a time, up to the
+set's `herdr.dev/max-replicas` (default 1), and only once every pod the set
+already has has connected (a pod that cannot start holds further growth; the
+run then fails with "cluster at capacity" after the admission timeout). A pool
+pod with no live sessions (and no run waiting for it) for
+`HERDR_OWNER_IDLE_SECS` is drained with the usual handshake, highest ordinal
+first, down to 0. People's sets and the legacy set scale as before.
+
 ## Build and test
 
 Linux is the target. On this Windows machine there is no MSVC linker, so build in WSL:

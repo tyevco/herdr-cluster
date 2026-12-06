@@ -151,6 +151,16 @@ struct Lane2 {
 }
 
 async fn setup(dir: &tempfile::TempDir) -> Lane2 {
+    setup_with(dir, None).await
+}
+
+async fn setup_with(
+    dir: &tempfile::TempDir,
+    scaler: Option<(
+        Arc<dyn herdr_cluster::k8s::Scaler>,
+        herdr_cluster::k8s::ScaleConfig,
+    )>,
+) -> Lane2 {
     let ts = StubLocalApi::start(dir.path()).await;
     ts.person("100.64.0.1", "alice@example.com", CAP, Some("user"));
     ts.person("100.64.0.3", "carol@example.com", CAP, Some("admin"));
@@ -192,7 +202,12 @@ async fn setup(dir: &tempfile::TempDir) -> Lane2 {
         WorkloadMap::parse("agents/runner-a=pool-a agents/runner-b=pool-b").unwrap();
     cfg.sched.max_sessions = 50;
     cfg.admission_timeout = std::time::Duration::from_secs(2);
-    let c = herdr_cluster::start_full(cfg, None, None, Some(Box::new(reviews.clone())))
+    let scaler = scaler.map(|(s, sc)| {
+        cfg.scale = Some(sc);
+        cfg.admission_timeout = std::time::Duration::from_secs(20);
+        s
+    });
+    let c = herdr_cluster::start_full(cfg, scaler, None, Some(Box::new(reviews.clone())))
         .await
         .unwrap();
     // What the StatefulSet watch would find: Alice's own set, two pools and
@@ -601,4 +616,113 @@ async fn quota_capacity_and_the_admission_switch_are_backpressure() {
     let mut wb = workload(c, "tok-b").await;
     let r = wb.call("terminal.run", run("j-5")).await;
     assert_eq!(kind(&r), "closed", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pool_grows_on_demand_to_its_max_and_drains_back_to_zero() {
+    use herdr_cluster::k8s::{self, MemScaler, ScaleConfig, Scaler};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let scaler = Arc::new(MemScaler::new(1));
+    for s in [
+        "herdr-worker-alice",
+        "herdr-worker-pool-a",
+        "herdr-worker-pool-b",
+        "herdr-worker-pool-z",
+    ] {
+        scaler.put(s, 0);
+    }
+    let sc = ScaleConfig {
+        namespace: "herdr".into(),
+        statefulset: "herdr-worker".into(),
+        min_replicas: 1,
+        max_replicas: 4,
+        cooldown: Duration::from_secs(30),
+        scale_down_every: Duration::from_secs(3600),
+        scale_down_mem: 0.35,
+        drain_grace: Duration::from_millis(200),
+        owner_idle: Duration::ZERO,
+    };
+    let l = setup_with(&dir, Some((scaler.clone() as Arc<dyn Scaler>, sc.clone()))).await;
+    let c = &l.c;
+    let wl = c.workload_addr.unwrap();
+    let pool_a = |n: i32| {
+        let s = scaler.clone();
+        async move { (s.get("herdr-worker-pool-a") == n).then_some(()) }
+    };
+
+    // pool-a is at 0: the run waits and the pool goes to 1, nothing else moves.
+    let first = tokio::spawn(async move {
+        let (mut w, _) = Client::connect_workload(wl, "tok-a").await;
+        let r = w.call("terminal.run", run("j-1")).await;
+        (w, r)
+    });
+    eventually(10, "pool-a at 1", || pool_a(1)).await;
+    let p0 = worker(c, PA_POD).await;
+    let (mut wa, r) = first.await.unwrap();
+    assert!(
+        ok(&r)["address"].as_str().unwrap().starts_with(PA_POD),
+        "{r}"
+    );
+    assert_eq!(scaler.get("herdr-worker-pool-b"), 0);
+    assert_eq!(scaler.get("herdr-worker-alice"), 0);
+    assert_eq!(scaler.get("herdr-worker"), 1);
+
+    // Its one slot is taken: the next run grows it to 2, its max.
+    let second = tokio::spawn(async move {
+        let r = wa.call("terminal.run", run("j-2")).await;
+        (wa, r)
+    });
+    eventually(10, "pool-a at 2", || pool_a(2)).await;
+    let p1 = worker(c, PA1_POD).await;
+    let (mut wa, r) = second.await.unwrap();
+    assert!(
+        ok(&r)["address"].as_str().unwrap().starts_with(PA1_POD),
+        "{r}"
+    );
+    // At its max (and its quota): no further.
+    assert_eq!(kind(&wa.call("terminal.run", run("j-3")).await), "quota");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(scaler.get("herdr-worker-pool-a"), 2);
+
+    // Jobs end: the highest pod drains first, then the other, down to 0.
+    let mut idle = std::collections::HashMap::new();
+    assert!(
+        k8s::scale_down_owners(&c.shared, scaler.as_ref(), &sc, &mut idle)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for w in [&p0, &p1] {
+        w.core.terminals.lock().unwrap()[0]["state"] = json!("finished");
+    }
+    for (pod, to) in [(PA1_POD, 1), (PA_POD, 0)] {
+        eventually(10, "the pod to report idle", || {
+            let s = c.shared.clone();
+            async move {
+                s.registry
+                    .views()
+                    .iter()
+                    .any(|v| {
+                        v.pod == pod
+                            && v.pending == 0
+                            && v.health.as_ref().is_some_and(|h| h.active_sessions == 0)
+                    })
+                    .then_some(())
+            }
+        })
+        .await;
+        let down = k8s::scale_down_owners(&c.shared, scaler.as_ref(), &sc, &mut idle)
+            .await
+            .unwrap();
+        assert_eq!(down, ["herdr-worker-pool-a"], "{pod}");
+        assert_eq!(scaler.get("herdr-worker-pool-a"), to);
+        // The drain handshake ran: the pod was told to drain.
+        assert!(c
+            .shared
+            .registry
+            .with_pod(pod, |p| p.drain
+                != herdr_cluster::registry::DrainState::Active)
+            .unwrap_or(true));
+    }
 }

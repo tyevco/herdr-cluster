@@ -456,13 +456,25 @@ pub async fn run_autoscaler(shared: Arc<Shared>, scaler: Arc<dyn Scaler>, cfg: S
 
 /// An owner's StatefulSet at 0 with runs waiting for it goes to 1 (runs
 /// wait in the admission queue until its pod connects with an account).
-/// Returns the sets scaled up.
+/// A lane 2 pool with runs waiting grows one pod at a time, up to its
+/// `herdr.dev/max-replicas` (default 1), once every pod it already has has
+/// connected. Returns the sets scaled up.
 pub async fn scale_up_owners(shared: &Shared, scaler: &dyn Scaler) -> anyhow::Result<Vec<String>> {
     let legacy = shared.registry.legacy_set();
+    let sets = shared.registry.worker_sets();
+    let is_pool = |name: &str| sets.iter().any(|s| s.name == name && s.is_pool());
     let mut wanted: Vec<String> = Vec::new();
+    let mut pools: Vec<Vec<String>> = Vec::new();
     for pool in shared.admission.waiting_pools() {
-        if let crate::scheduler::Pool::Sets(sets) = pool {
-            wanted.extend(sets.into_iter().filter(|s| *s != legacy));
+        if let crate::scheduler::Pool::Sets(names) = pool {
+            let mut names: Vec<String> = names.into_iter().filter(|s| *s != legacy).collect();
+            if names.iter().any(|n| is_pool(n)) {
+                names.retain(|n| is_pool(n));
+                names.sort();
+                pools.push(names);
+            } else {
+                wanted.extend(names);
+            }
         }
     }
     wanted.sort();
@@ -475,6 +487,36 @@ pub async fn scale_up_owners(shared: &Shared, scaler: &dyn Scaler) -> anyhow::Re
         scaler.set_replicas(&set, 1).await?;
         tracing::info!(%set, "a run is waiting: scaled owner StatefulSet 0 -> 1");
         up.push(set);
+    }
+    pools.sort();
+    pools.dedup();
+    'pools: for names in pools {
+        let mut room: Option<(String, i32)> = None;
+        for name in &names {
+            let max = sets
+                .iter()
+                .find(|s| &s.name == name)
+                .and_then(|s| s.max_replicas)
+                .unwrap_or(1);
+            let r = scaler.replicas(name).await?;
+            // A pod is still starting: the waiting runs get it first.
+            if (0..r).any(|i| !shared.registry.contains(&format!("{name}-{i}"))) {
+                continue 'pools;
+            }
+            if r < max && room.is_none() {
+                room = Some((name.clone(), r));
+            }
+        }
+        match room {
+            Some((set, r)) => {
+                scaler.set_replicas(&set, r + 1).await?;
+                tracing::info!(%set, from = r, to = r + 1, "runs are waiting: scaled pool StatefulSet up");
+                up.push(set);
+            }
+            None => {
+                tracing::debug!(sets = ?names, "runs are waiting but the pool is at its max replicas")
+            }
+        }
     }
     Ok(up)
 }
