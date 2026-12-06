@@ -1,6 +1,8 @@
 //! Talking to a worker's herdr-core through its agent (yamux `ProxyUds` streams).
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use futures::StreamExt;
@@ -81,6 +83,120 @@ pub async fn line_call(
     Ok((c, raw))
 }
 
+/// Idle line clients kept per pod.
+pub const POOL_PER_POD: usize = 4;
+/// How long a pooled line client may sit idle.
+pub const POOL_IDLE: Duration = Duration::from_secs(30);
+
+struct Idle {
+    conn_id: u64,
+    since: Instant,
+    client: LineClient<MuxStream>,
+}
+
+/// Line clients to the workers' cores, already past `hello`, kept between
+/// calls so a call costs no stream setup and no `hello`. A client carries
+/// no caller state: everything about a caller (`caller`, `parent`, ...) is
+/// in each request's params, and nothing that leaves state on a connection
+/// (subscriptions, transfers, timed-out calls) ever comes back here.
+#[derive(Default)]
+pub struct LinePool {
+    idle: Mutex<HashMap<String, Vec<Idle>>>,
+}
+
+impl LinePool {
+    /// An idle client to `pod` on its current agent link, if one is alive.
+    fn take(&self, pod: &str, conn_id: u64) -> Option<LineClient<MuxStream>> {
+        let mut idle = self.idle.lock().expect("line pool");
+        let list = idle.get_mut(pod)?;
+        while let Some(mut i) = list.pop() {
+            if i.conn_id == conn_id && i.since.elapsed() < POOL_IDLE && !i.client.is_stale() {
+                return Some(i.client);
+            }
+        }
+        None
+    }
+
+    /// Keep `client` (it just finished a call cleanly) unless the pod has
+    /// enough idle ones.
+    fn put(&self, pod: &str, conn_id: u64, client: LineClient<MuxStream>) {
+        let mut idle = self.idle.lock().expect("line pool");
+        let list = idle.entry(pod.to_string()).or_default();
+        list.retain(|i| i.conn_id == conn_id);
+        if list.len() < POOL_PER_POD {
+            list.push(Idle {
+                conn_id,
+                since: Instant::now(),
+                client,
+            });
+        }
+    }
+
+    /// Drop clients idle too long, or to pods no longer connected.
+    pub fn sweep(&self, current: impl Fn(&str) -> Option<u64>) {
+        let mut idle = self.idle.lock().expect("line pool");
+        idle.retain(|pod, list| {
+            let cid = current(pod);
+            list.retain(|i| Some(i.conn_id) == cid && i.since.elapsed() < POOL_IDLE);
+            !list.is_empty()
+        });
+    }
+
+    /// Idle clients held for `pod`.
+    pub fn idle_count(&self, pod: &str) -> usize {
+        self.idle
+            .lock()
+            .expect("line pool")
+            .get(pod)
+            .map_or(0, Vec::len)
+    }
+}
+
+/// Methods safe to send again on a fresh connection when a pooled one broke
+/// under them: they change nothing.
+fn retry_safe(method: &str) -> bool {
+    matches!(
+        method,
+        "terminal.list"
+            | "terminal.get"
+            | "terminal.read"
+            | "server.status"
+            | "machine.list"
+            | "templates.list"
+            | "rpc.discover"
+            | "file.read"
+    )
+}
+
+/// One call through a pooled client to `pod`, or a fresh one.
+async fn pooled_call(
+    shared: &Shared,
+    pod: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let conn_id = shared.registry.with_pod(pod, |p| p.conn_id);
+    if let Some(cid) = conn_id {
+        if let Some(mut c) = shared.lines.take(pod, cid) {
+            match c.call_raw(method, params.clone()).await {
+                Ok(raw) => {
+                    shared.lines.put(pod, cid, c);
+                    return Ok(raw);
+                }
+                Err(e) if !retry_safe(method) => return Err(e),
+                Err(e) => {
+                    tracing::debug!(%pod, %method, "pooled client broke ({e}); retrying fresh")
+                }
+            }
+        }
+    }
+    let (c, raw) = line_call(shared, pod, method, params).await?;
+    if let Some(cid) = conn_id {
+        shared.lines.put(pod, cid, c);
+    }
+    Ok(raw)
+}
+
 /// How long an ordinary call to a worker may take.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -123,11 +239,7 @@ pub async fn call_raw(
     params: Value,
 ) -> Result<Value, RpcError> {
     let limit = timeout_for(method, &params);
-    let call = async {
-        line_call(shared, pod, method, params)
-            .await
-            .map(|(_, raw)| raw)
-    };
+    let call = pooled_call(shared, pod, method, params);
     match limit {
         Some(d) => tokio::time::timeout(d, call)
             .await

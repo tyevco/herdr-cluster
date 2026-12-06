@@ -52,6 +52,8 @@ pub struct Shared {
     /// the owner's quota until the WAL has them.
     pub placing: Mutex<std::collections::HashMap<String, usize>>,
     pub audit: audit::Audit,
+    /// Idle line clients to the workers' cores.
+    pub lines: upstream::LinePool,
     scaler_status: Mutex<Value>,
 }
 
@@ -268,6 +270,7 @@ pub async fn start_full(
         } else {
             audit::Audit::Memory(Mutex::new(Vec::new()))
         },
+        lines: Default::default(),
         scaler_status: Mutex::new(json!({"enabled": scaler.is_some()})),
         cfg,
     });
@@ -281,6 +284,16 @@ pub async fn start_full(
     tracing::info!(%agent_addr, "agent listener");
     tasks.push(tokio::spawn(agents::serve(agent_l, shared.clone())));
     tasks.push(tokio::spawn(agents::reaper(shared.clone())));
+    {
+        let s = shared.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(upstream::POOL_IDLE / 2);
+            loop {
+                tick.tick().await;
+                s.lines.sweep(|pod| s.registry.with_pod(pod, |p| p.conn_id));
+            }
+        }));
+    }
 
     let client_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CLIENT_CONNS));
     let mut client_addr = None;

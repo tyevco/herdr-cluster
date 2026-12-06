@@ -90,3 +90,67 @@ async fn forwarded_calls_cost_one_round_trip() {
         );
     }
 }
+
+/// Calls reuse idle line clients: no new stream, no new core connection,
+/// no `hello` per call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_reuse_pooled_line_clients() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ClusterConfig::for_tests(dir.path().join("state.redb"));
+    let c = herdr_cluster::start(cfg, None).await.unwrap();
+    let core = MockCore::start().await;
+    core.terminals.lock().unwrap().push(json!({
+        "address": "t1", "argv": ["bash"], "cwd": "/w", "state": "live",
+        "created_ms": 1, "labels": {}, "exit_code": null,
+    }));
+    let ws = tempfile::tempdir().unwrap();
+    let cfg = agent_config(
+        &c.agent_addr.to_string(),
+        "herdr-worker-0",
+        &core,
+        ws.path(),
+        0.1,
+    );
+    tokio::spawn(herdr_agent::run(cfg));
+    let shared = c.shared.clone();
+    eventually(10, "worker ready", || {
+        let shared = shared.clone();
+        async move {
+            shared
+                .registry
+                .with_pod("herdr-worker-0", |p| p.health.is_some())
+                .filter(|ok| *ok)
+        }
+    })
+    .await;
+    let mut cl = Client::connect(c.client_addr.unwrap()).await;
+    let get = json!({"terminal": "herdr-worker-0/t1"});
+    cl.call("terminal.get", get.clone()).await;
+    let before = core.conns.load(Ordering::SeqCst);
+    let mut samples = Vec::new();
+    for _ in 0..200 {
+        let t = Instant::now();
+        let v = cl.call("terminal.get", get.clone()).await;
+        assert!(v.get("error").is_none(), "{v}");
+        samples.push(t.elapsed());
+    }
+    let after = core.conns.load(Ordering::SeqCst);
+    eprintln!("local terminal.get p50 {:?}", p50(&mut samples));
+    // The agent's own poller may open one; calls open none.
+    assert!(
+        after - before <= 1,
+        "{} new core connections for 200 calls",
+        after - before
+    );
+    assert!(c.shared.lines.idle_count("herdr-worker-0") >= 1);
+
+    // A core that hangs up after each answer: broken idle clients are
+    // dropped (or retried on a fresh one), never handed a call twice.
+    core.hangup.store(true, Ordering::SeqCst);
+    for _ in 0..5 {
+        let v = cl.call("terminal.get", get.clone()).await;
+        assert!(v.get("error").is_none(), "{v}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}

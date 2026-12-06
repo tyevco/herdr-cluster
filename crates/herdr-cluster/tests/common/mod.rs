@@ -21,6 +21,10 @@ pub struct MockCore {
     pub terminals: Arc<Mutex<Vec<Value>>>,
     /// The version it announces in `hello`.
     pub version: Arc<Mutex<String>>,
+    /// Connections accepted so far.
+    pub conns: Arc<std::sync::atomic::AtomicUsize>,
+    /// Hang up after answering each line-mode request.
+    pub hangup: Arc<std::sync::atomic::AtomicBool>,
     events: broadcast::Sender<Value>,
 }
 
@@ -31,11 +35,14 @@ impl MockCore {
             addr: l.local_addr().unwrap().to_string(),
             terminals: Arc::new(Mutex::new(Vec::new())),
             version: Arc::new(Mutex::new("0.1.23".into())),
+            conns: Default::default(),
+            hangup: Default::default(),
             events: broadcast::channel(64).0,
         };
         let c = core.clone();
         tokio::spawn(async move {
             while let Ok((s, _)) = l.accept().await {
+                c.conns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let c = c.clone();
                 tokio::spawn(async move { c.serve(s).await });
             }
@@ -167,6 +174,7 @@ impl MockCore {
                         m => {
                             let r = self.reply(id, m, &p);
                             if line.send(r).await.is_err() { return }
+                            if self.hangup.load(std::sync::atomic::Ordering::SeqCst) { return }
                         }
                     }
                 }

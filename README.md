@@ -89,7 +89,12 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
   with `pod/`, and appends WAL sessions whose pod was lost (`reason: "orphaned"`).
 * A call forwarded to a worker writes its core's `hello` and the request in
   one go, so it costs one round trip on the agent link, not two
-  (`tests/latency.rs` measures it across a delay relay).
+  (`tests/latency.rs` measures it across a delay relay). Ordinary calls then
+  reuse idle line clients (up to 4 per pod, 30 s idle): no new stream, core
+  connection or `hello`. A pooled client carries no caller state (`caller`,
+  `parent` are per request); subscriptions, chunked puts and calls that timed
+  out never return to the pool, and a client whose core hung up is dropped
+  (read-only calls retry on a fresh one).
 * `terminal.run`: `on: <pod>` (or label `herdr-cluster/on`) pins the pod.
   Otherwise the scheduler excludes pods that are draining, at ≥80% memory,
   at PSI avg10 ≥15, full, stale (>5 s since the last heartbeat), or waiting for

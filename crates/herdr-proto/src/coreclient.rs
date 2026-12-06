@@ -137,6 +137,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> LineClient<S> {
         serde_json::from_slice(&line).map_err(|e| RpcError::Bad(e.to_string()))
     }
 
+    /// Whether the peer closed the connection or sent something nobody asked
+    /// for: an idle client in that state must not be used again. Never waits.
+    pub fn is_stale(&mut self) -> bool {
+        use futures::FutureExt;
+        self.io.next().now_or_never().is_some()
+    }
+
     pub fn into_inner(self) -> S {
         self.io.into_inner()
     }
