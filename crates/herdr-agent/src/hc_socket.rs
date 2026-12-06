@@ -54,7 +54,10 @@ pub async fn serve(path: PathBuf, link: LinkWatch, core: CoreTarget) -> std::io:
                         tracing::debug!("hc client's terminal: {e}");
                         None
                     }
-                    Err(_) => None,
+                    Err(_) => {
+                        tracing::warn!("hc client's terminal: lookup timed out");
+                        None
+                    }
                 };
             if let Err(e) = forward(client, link, caller).await {
                 tracing::debug!("hc client: {e}");
@@ -104,9 +107,27 @@ async fn caller_terminal(
     let Some(pid) = client.peer_cred()?.pid() else {
         return Ok(None);
     };
-    let lineage = tokio::task::spawn_blocking(move || ancestry(pid as u32)).await?;
+    // The core's terminals first, so the walk up from the client can stop at
+    // the nearest one instead of reading every ancestor up to init.
     let pids = terminal_pids(core).await?;
-    Ok(lineage.iter().find_map(|p| pids.get(p).cloned()))
+    if pids.is_empty() {
+        return Ok(None);
+    }
+    Ok(tokio::task::spawn_blocking(move || nearest_in(pid as u32, &pids)).await?)
+}
+
+/// The value of the nearest of `pid` and its ancestors that is in `pids`.
+fn nearest_in(pid: u32, pids: &HashMap<u32, String>) -> Option<String> {
+    let mut seen = 0;
+    let mut p = pid;
+    while p > 1 && seen < 64 {
+        if let Some(t) = pids.get(&p) {
+            return Some(t.clone());
+        }
+        seen += 1;
+        p = parent_of(p)?;
+    }
+    None
 }
 
 /// The live terminals of the local core, by the pid each runs as.
@@ -128,27 +149,38 @@ async fn terminal_pids(core: &CoreTarget) -> anyhow::Result<HashMap<u32, String>
     Ok(out)
 }
 
-/// `pid` and its parents, nearest first, up to (not including) init.
-fn ancestry(pid: u32) -> Vec<u32> {
-    let mut out = Vec::new();
-    let mut p = pid;
-    while p > 1 && out.len() < 64 && !out.contains(&p) {
-        out.push(p);
-        match parent_of(p) {
-            Some(pp) => p = pp,
-            None => break,
-        }
-    }
-    out
-}
-
 #[cfg(target_os = "linux")]
 fn parent_of(pid: u32) -> Option<u32> {
     parse_stat_ppid(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
-/// Elsewhere (macOS dev machines) ask `ps`.
-#[cfg(not(target_os = "linux"))]
+/// macOS (dev machines) asks the kernel directly. This used to spawn `ps`
+/// once per ancestor, which under load (a full test run) could outlast
+/// [`CALLER_LOOKUP`] and drop the caller.
+#[cfg(target_os = "macos")]
+fn parent_of(pid: u32) -> Option<u32> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a writable buffer of exactly `size` bytes, and
+    // PROC_PIDTBSDINFO fills a `proc_bsdinfo`.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    // SAFETY: proc_pidinfo wrote the whole struct (n == size).
+    Some(unsafe { info.assume_init() }.pbi_ppid)
+}
+
+/// Other unixes ask `ps`.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn parent_of(pid: u32) -> Option<u32> {
     let out = std::process::Command::new("ps")
         .args(["-o", "ppid=", "-p", &pid.to_string()])
@@ -240,10 +272,27 @@ mod tests {
     }
 
     #[test]
-    fn ancestry_reaches_this_process() {
+    fn parent_of_this_process_is_its_parent() {
+        assert_eq!(
+            parent_of(std::process::id()),
+            Some(std::os::unix::process::parent_id())
+        );
+        assert_eq!(parent_of(u32::MAX >> 1), None);
+    }
+
+    #[test]
+    fn nearest_terminal_in_the_ancestry_wins() {
         let me = std::process::id();
-        let chain = ancestry(me);
-        assert_eq!(chain.first(), Some(&me));
-        assert!(chain.len() >= 2, "{chain:?}");
+        let parent = std::os::unix::process::parent_id();
+        let pids = |v: &[(u32, &str)]| -> HashMap<u32, String> {
+            v.iter().map(|(p, t)| (*p, t.to_string())).collect()
+        };
+        assert_eq!(
+            nearest_in(me, &pids(&[(me, "t1"), (parent, "t2")])),
+            Some("t1".into())
+        );
+        assert_eq!(nearest_in(me, &pids(&[(parent, "t2")])), Some("t2".into()));
+        // Not an ancestor: never matched, however the walk ends.
+        assert_eq!(nearest_in(me, &pids(&[(u32::MAX >> 1, "t9")])), None);
     }
 }

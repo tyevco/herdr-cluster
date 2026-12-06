@@ -658,6 +658,7 @@ dependencies = [
  "clap",
  "futures",
  "herdr-proto",
+ "libc",
  "notify",
  "rand",
  "serde",
