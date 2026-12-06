@@ -103,6 +103,21 @@ impl PodEntry {
     }
 }
 
+/// A lane 2 pool as its connected pods stand (`cluster.status` `pools`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PoolSummary {
+    pub name: String,
+    /// The oldest core version its connected pods announced; `None` until
+    /// one has been heard from.
+    pub core_version: Option<String>,
+    /// Connected pods.
+    pub pods: u32,
+    /// Slots taken across them (sessions, plus placements not counted yet).
+    pub slots_used: u32,
+    /// Slots across them (`herdr.dev/sessions-per-pod` each).
+    pub slots_total: u32,
+}
+
 /// A pending placement; dropping it leaves the slot counted for a short grace
 /// period so the pod's next heartbeat can pick the new session up.
 pub struct Reservation {
@@ -395,6 +410,52 @@ impl Registry {
         let pods = self.pods.read().expect("registry lock");
         pods.values()
             .filter_map(|p| p.core_version.clone())
+            .collect()
+    }
+
+    /// The core versions the connected pods of `pools` (lane 2) announced.
+    pub fn core_versions_of_pools(&self, pools: &[String]) -> Vec<String> {
+        let pods = self.pods.read().expect("registry lock");
+        let fleet = self.fleet.read().expect("fleet lock");
+        pods.values()
+            .filter(|p| {
+                fleet
+                    .set_of(&p.pod)
+                    .and_then(|s| s.pool.as_ref())
+                    .is_some_and(|pl| pools.contains(pl))
+            })
+            .filter_map(|p| p.core_version.clone())
+            .collect()
+    }
+
+    /// Each of `pools` as its connected pods stand: the oldest core version
+    /// they announced, how many are connected, and their slots.
+    pub fn pool_summaries(&self, pools: &[String]) -> Vec<PoolSummary> {
+        let now = Instant::now();
+        let pods = self.pods.read().expect("registry lock");
+        let accounts = self.accounts.read().expect("accounts lock");
+        let fleet = self.fleet.read().expect("fleet lock");
+        pools
+            .iter()
+            .map(|name| {
+                let mut sum = PoolSummary {
+                    name: name.clone(),
+                    ..Default::default()
+                };
+                let mut versions = Vec::new();
+                for p in pods.values() {
+                    let v = p.view(now, &accounts, &fleet);
+                    if v.pool.as_ref() != Some(name) {
+                        continue;
+                    }
+                    sum.pods += 1;
+                    sum.slots_used += v.sessions();
+                    sum.slots_total += v.slots.unwrap_or(1);
+                    versions.extend(p.core_version.clone());
+                }
+                sum.core_version = crate::oldest_version(versions);
+                sum
+            })
             .collect()
     }
 

@@ -63,10 +63,19 @@ impl Shared {
         if let Some(v) = &self.cfg.core_version {
             return v.clone();
         }
-        self.registry
-            .core_versions()
-            .into_iter()
-            .min_by_key(|v| version_key(v))
+        oldest_version(self.registry.core_versions())
+            .unwrap_or_else(|| HC_COMPAT_VERSION.to_string())
+    }
+
+    /// The herdr-core version a workload (lane 2) is told on `hello`: the
+    /// oldest its own pools' connected pods run, so a lane 1 pod on an older
+    /// core does not hold a pool back (nor a newer one push it forward).
+    /// `--core-version` still wins; with no pool pod heard from, hc 0.1.23's.
+    pub fn core_version_of_pools(&self, pools: &[String]) -> String {
+        if let Some(v) = &self.cfg.core_version {
+            return v.clone();
+        }
+        oldest_version(self.registry.core_versions_of_pools(pools))
             .unwrap_or_else(|| HC_COMPAT_VERSION.to_string())
     }
 
@@ -120,6 +129,11 @@ impl Drop for Running {
             t.abort();
         }
     }
+}
+
+/// The oldest of `versions` (by [`version_key`]).
+pub(crate) fn oldest_version(versions: impl IntoIterator<Item = String>) -> Option<String> {
+    versions.into_iter().min_by_key(|v| version_key(v))
 }
 
 /// `0.1.23` -> `[0, 1, 23]`; text that is not a number sorts last.

@@ -794,3 +794,80 @@ async fn the_bridge_serves_a_local_hc_socket_as_the_workload() {
         .unwrap_err();
     assert!(e.to_string().contains("not a workload"), "{e}");
 }
+
+/// Wait until the cluster has heard `pod`'s core announce `version` (it
+/// records it on the `hello` of each call it makes to the pod).
+async fn core_heard(c: &herdr_cluster::Running, pod: &str, version: &str) {
+    let shared = c.shared.clone();
+    eventually(10, "core version heard", || {
+        let shared = shared.clone();
+        async move {
+            (shared
+                .registry
+                .with_pod(pod, |e| e.core_version.clone())
+                .flatten()
+                .as_deref()
+                == Some(version))
+            .then_some(())
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workload_is_told_its_own_pools_core_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = setup(&dir).await;
+    let c = &l.c;
+    let pinned = herdr_cluster::HC_COMPAT_VERSION;
+
+    // No pool pod connected: the compiled-in pin, and an empty pool.
+    let mut wa = workload(c, "tok-a").await;
+    let h = ok(&wa.call("hello", json!({"generation": 1})).await).clone();
+    assert_eq!(h["version"], pinned, "{h}");
+    let st = ok(&wa.call("cluster.status", json!({})).await).clone();
+    assert_eq!(
+        st["pools"],
+        json!([{"name": "pool-a", "core_version": null, "pods": 0,
+                "slots_used": 0, "slots_total": 0}]),
+        "{st}"
+    );
+
+    // A lane 1 pod on an older core: the cluster-wide version drops, a
+    // workload's does not.
+    let legacy = worker(c, L_POD).await;
+    *legacy.core.version.lock().unwrap() = "0.1.9".into();
+    let mut carol = person(c, CAROL).await;
+    ok(&carol.call("terminal.list", json!({})).await);
+    core_heard(c, L_POD, "0.1.9").await;
+    let h = ok(&carol.call("hello", json!({"generation": 1})).await).clone();
+    assert_eq!(h["version"], "0.1.9", "{h}");
+    let h = ok(&wa.call("hello", json!({"generation": 1})).await).clone();
+    assert_eq!(h["version"], pinned, "{h}");
+
+    // Pool pods on mixed versions: the oldest of them (0.1.23 < 0.1.30,
+    // compared as numbers, not text).
+    let pa = worker(c, PA_POD).await;
+    let pa1 = worker(c, PA1_POD).await;
+    *pa.core.version.lock().unwrap() = "0.1.30".into();
+    *pa1.core.version.lock().unwrap() = "0.1.23".into();
+    ok(&wa.call("terminal.list", json!({})).await);
+    core_heard(c, PA_POD, "0.1.30").await;
+    core_heard(c, PA1_POD, "0.1.23").await;
+    let h = ok(&wa.call("hello", json!({"generation": 1})).await).clone();
+    assert_eq!(h["version"], "0.1.23", "{h}");
+    let st = ok(&wa.call("cluster.status", json!({})).await).clone();
+    assert_eq!(
+        st["pools"],
+        json!([{"name": "pool-a", "core_version": "0.1.23", "pods": 2,
+                "slots_used": 0, "slots_total": 2}]),
+        "{st}"
+    );
+    // Existing fields are kept.
+    assert_eq!(st["you"]["pools"], json!(["pool-a"]), "{st}");
+
+    // Another workload's pools are its own business: runner-b has no pod up.
+    let mut wb = workload(c, "tok-b").await;
+    let h = ok(&wb.call("hello", json!({"generation": 1})).await).clone();
+    assert_eq!(h["version"], pinned, "{h}");
+}

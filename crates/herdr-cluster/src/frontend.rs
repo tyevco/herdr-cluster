@@ -230,6 +230,20 @@ impl Conn {
         }
     }
 
+    /// `hello`'s result for this connection. A workload is told the oldest
+    /// core its own pools run, not the cluster's: lanes do not hold each
+    /// other back.
+    fn hello(&self, framed: bool) -> Value {
+        match self.caller() {
+            Caller::Workload(w) => hello_with_version(
+                &self.shared,
+                framed,
+                self.shared.core_version_of_pools(&w.pools),
+            ),
+            _ => hello_result(&self.shared, framed),
+        }
+    }
+
     /// `(login, role)` for the audit line.
     fn audit_who(&self) -> (String, &'static str) {
         match self.caller() {
@@ -588,7 +602,7 @@ async fn serve_line<S>(
                         conn.note_hello(&params);
                         conn.audit("hello", None, "ok");
                         let to_framed = params.get("framed").and_then(Value::as_bool).unwrap_or(false);
-                        let r = hello_result(&conn.shared, to_framed);
+                        let r = conn.hello(to_framed);
                         if line.send(response(id, r)).await.is_err() { conn.clear(); return }
                         if to_framed {
                             let parts = line.into_parts();
@@ -632,7 +646,7 @@ async fn framed_loop<S>(
                         Some(Rpc::Request { id, method, params }) if method == "hello" => {
                             conn.note_hello(&params);
                             conn.audit("hello", None, "ok");
-                            let r = hello_result(&conn.shared, true);
+                            let r = conn.hello(true);
                             if io.send(Frame::rpc(&response(id, r))).await.is_err() { return }
                         }
                         Some(Rpc::Request { id, method, params }) => spawn_dispatch(&conn, id, method, params),
@@ -776,6 +790,11 @@ fn error_kind(e: &Value) -> String {
 }
 
 pub fn hello_result(shared: &Shared, framed: bool) -> Value {
+    hello_with_version(shared, framed, shared.core_version())
+}
+
+/// `hello`'s result, claiming core `version`.
+fn hello_with_version(shared: &Shared, framed: bool, version: String) -> Value {
     json!({
         "core": {"id": shared.core_id, "name": shared.cfg.name},
         "features": shared.core_features(),
@@ -784,7 +803,7 @@ pub fn hello_result(shared: &Shared, framed: bool) -> Value {
         "keeps_running_after_logout": null,
         "logout_linger_user": null,
         "methods": METHODS,
-        "version": shared.core_version(),
+        "version": version,
     })
 }
 
@@ -1869,6 +1888,7 @@ fn workload_status(shared: &Shared, w: &WorkloadIdentity) -> Value {
             "sessions_per_pod": s.sessions_per_pod.unwrap_or(1),
         })).collect::<Vec<_>>(),
         "connected": shared.registry.pods_of_owner(me),
+        "pools": shared.registry.pool_summaries(&w.pools),
         "max_sessions": quota_for(shared, me),
         "admission": {"open": shared.admission_open.load(Ordering::SeqCst)},
     })
