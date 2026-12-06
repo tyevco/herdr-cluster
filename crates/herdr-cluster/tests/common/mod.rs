@@ -605,3 +605,63 @@ pub fn sa_review(ns: &str, sa: &str, audience: &str) -> herdr_cluster::auth::Rev
         error: None,
     }
 }
+
+/// A TCP relay to `target` that holds every chunk for `one_way` in each
+/// direction: a cross-node link on loopback. Returns its address.
+pub async fn delay_proxy(target: String, one_way: Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = l.accept().await {
+            let target = target.clone();
+            tokio::spawn(async move {
+                let Ok(outbound) = TcpStream::connect(&target).await else {
+                    return;
+                };
+                inbound.set_nodelay(true).ok();
+                outbound.set_nodelay(true).ok();
+                let (ir, iw) = inbound.into_split();
+                let (or, ow) = outbound.into_split();
+                async fn pipe(
+                    mut r: tokio::net::tcp::OwnedReadHalf,
+                    mut w: tokio::net::tcp::OwnedWriteHalf,
+                    one_way: Duration,
+                ) {
+                    let (tx, mut rx) =
+                        tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+                    let writer = tokio::spawn(async move {
+                        while let Some((at, buf)) = rx.recv().await {
+                            tokio::time::sleep_until(at).await;
+                            if w.write_all(&buf).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        match r.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let at = tokio::time::Instant::now() + one_way;
+                                if tx.send((at, buf[..n].to_vec())).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    drop(tx);
+                    let _ = writer.await;
+                }
+                tokio::join!(pipe(ir, ow, one_way), pipe(or, iw, one_way));
+            });
+        }
+    });
+    addr
+}
+
+/// Median of `samples`.
+pub fn p50(samples: &mut [Duration]) -> Duration {
+    samples.sort();
+    samples[samples.len() / 2]
+}

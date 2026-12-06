@@ -2835,10 +2835,9 @@ async fn open_subscription(
 ) -> Result<(Vec<Value>, LineClient<MuxStream>), RpcError> {
     let mut p = params.clone();
     localize_params(&mut p, pod);
-    let mut client = upstream::line_client(shared, pod).await?;
-    let raw = tokio::time::timeout(
+    let (client, raw) = tokio::time::timeout(
         upstream::CALL_TIMEOUT,
-        client.call_raw("events.subscribe", p),
+        upstream::line_call(shared, pod, "events.subscribe", p),
     )
     .await
     .unwrap_or_else(|_| Err(upstream::timed_out(pod, "events.subscribe")))?;

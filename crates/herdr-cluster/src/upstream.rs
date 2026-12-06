@@ -2,12 +2,13 @@
 
 use std::time::Duration;
 
-use futures::{SinkExt, StreamExt};
-use herdr_proto::coreclient::{hello_framed, LineClient, RpcError};
+use bytes::BytesMut;
+use futures::StreamExt;
+use herdr_proto::coreclient::{hello_framed_then, LineClient, RpcError};
 use herdr_proto::hcwire::{self, Frame, FrameCodec, RPC_CHANNEL};
 use herdr_proto::{MuxStream, StreamHeader};
 use serde_json::{json, Value};
-use tokio_util::codec::Framed;
+use tokio_util::codec::{Encoder, Framed};
 
 use crate::Shared;
 
@@ -29,18 +30,11 @@ pub async fn open(shared: &Shared, pod: &str) -> Result<MuxStream, RpcError> {
     Ok(opener.open_with(&StreamHeader::ProxyUds).await?)
 }
 
-/// A line-mode client to `pod`'s core, after `hello`.
-pub async fn line_client(shared: &Shared, pod: &str) -> Result<LineClient<MuxStream>, RpcError> {
-    let s = open(shared, pod).await?;
-    let mut c = LineClient::new(s);
-    let hello = tokio::time::timeout(Duration::from_secs(10), c.hello())
-        .await
-        .map_err(|_| {
-            RpcError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "hello timed out",
-            ))
-        })??;
+/// How long a core may take to answer `hello`.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Remember what `pod`'s core said about itself in `hello`.
+fn note_hello(shared: &Shared, pod: &str, hello: &Value) {
     let version = hello
         .get("version")
         .and_then(Value::as_str)
@@ -52,7 +46,39 @@ pub async fn line_client(shared: &Shared, pod: &str) -> Result<LineClient<MuxStr
             .collect()
     });
     shared.registry.note_core(pod, version, features);
+}
+
+/// A line-mode client to `pod`'s core, after `hello`.
+pub async fn line_client(shared: &Shared, pod: &str) -> Result<LineClient<MuxStream>, RpcError> {
+    let s = open(shared, pod).await?;
+    let mut c = LineClient::new(s);
+    let hello = tokio::time::timeout(HELLO_TIMEOUT, c.hello())
+        .await
+        .map_err(|_| {
+            RpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "hello timed out",
+            ))
+        })??;
+    note_hello(shared, pod, &hello);
     Ok(c)
+}
+
+/// A fresh line-mode client to `pod`'s core with `method` issued in the same
+/// write as `hello`: one round trip to the worker instead of two. Returns
+/// the client (still usable, e.g. to follow a subscription) and the raw
+/// response.
+pub async fn line_call(
+    shared: &Shared,
+    pod: &str,
+    method: &str,
+    params: Value,
+) -> Result<(LineClient<MuxStream>, Value), RpcError> {
+    let s = open(shared, pod).await?;
+    let mut c = LineClient::new(s);
+    let (hello, raw) = c.hello_then_raw(method, params, HELLO_TIMEOUT).await?;
+    note_hello(shared, pod, &hello);
+    Ok((c, raw))
 }
 
 /// How long an ordinary call to a worker may take.
@@ -98,8 +124,9 @@ pub async fn call_raw(
 ) -> Result<Value, RpcError> {
     let limit = timeout_for(method, &params);
     let call = async {
-        let mut c = line_client(shared, pod).await?;
-        c.call_raw(method, params).await
+        line_call(shared, pod, method, params)
+            .await
+            .map(|(_, raw)| raw)
     };
     match limit {
         Some(d) => tokio::time::timeout(d, call)
@@ -129,10 +156,11 @@ pub async fn framed_call(
 ) -> Result<(Framed<MuxStream, FrameCodec>, Value), RpcError> {
     let call = async {
         let mut s = open(shared, pod).await?;
-        hello_framed(&mut s, json!({})).await?;
+        // The request rides in the same write as `hello`.
+        let mut first = BytesMut::new();
+        FrameCodec.encode(Frame::rpc(&hcwire::request(1, method, params)), &mut first)?;
+        hello_framed_then(&mut s, json!({}), &first).await?;
         let mut f = Framed::new(s, FrameCodec);
-        f.send(Frame::rpc(&hcwire::request(1, method, params)))
-            .await?;
         loop {
             let fr = f.next().await.ok_or(RpcError::Closed)??;
             if fr.channel != RPC_CHANNEL {

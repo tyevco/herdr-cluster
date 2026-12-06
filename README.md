@@ -87,6 +87,9 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
 
 * `terminal.list`: fans out to every pod (2 s timeout each), prefixes addresses
   with `pod/`, and appends WAL sessions whose pod was lost (`reason: "orphaned"`).
+* A call forwarded to a worker writes its core's `hello` and the request in
+  one go, so it costs one round trip on the agent link, not two
+  (`tests/latency.rs` measures it across a delay relay).
 * `terminal.run`: `on: <pod>` (or label `herdr-cluster/on`) pins the pod.
   Otherwise the scheduler excludes pods that are draining, at ≥80% memory,
   at PSI avg10 ≥15, full, stale (>5 s since the last heartbeat), or waiting for
