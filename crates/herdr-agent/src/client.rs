@@ -7,6 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use herdr_proto::control::*;
+// What goes on the wire: `AgentToCluster`'s variants, with a heartbeat that
+// can carry the core's terminal list (see `AgentMessage`).
+use herdr_proto::control::AgentMessage as AgentToCluster;
 use herdr_proto::coreclient::LineClient;
 use herdr_proto::{read_msg, spawn_mux, write_msg, StreamHeader};
 use rand::Rng;
@@ -222,6 +225,8 @@ async fn heartbeat_loop(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut first = true;
     let mut ticks: u64 = 0;
+    // The list hash the cluster holds the list for.
+    let mut sent_hash: Option<u64> = None;
     loop {
         let force_sync = tokio::select! {
             _ = tick.tick() => false,
@@ -241,9 +246,25 @@ async fn heartbeat_loop(
             busy_sessions: Some(tracker.busy_count()),
             draining: draining.load(Ordering::SeqCst),
         };
+        let resync = first || force_sync || ticks.is_multiple_of(20);
+        let terminals = match (&poll, tracker.snapshot()) {
+            (Ok(()), Some((hash, raw, polled))) if raw.len() <= MAX_TERMINAL_SNAPSHOT => {
+                let send_list = resync || sent_hash != Some(hash);
+                sent_hash = Some(hash);
+                Some(TerminalSnapshot {
+                    hash,
+                    age_ms: polled.elapsed().as_millis().min(u32::MAX as u128) as u32,
+                    list: send_list.then(|| raw.to_string()),
+                })
+            }
+            _ => {
+                sent_hash = None;
+                None
+            }
+        };
         if poll.is_ok() {
             // A full sync on connect, on request, and every ~30 s as a safety net.
-            if first || force_sync || ticks.is_multiple_of(20) {
+            if resync {
                 if out
                     .send(AgentToCluster::SessionSync(tracker.sessions()))
                     .await
@@ -259,11 +280,19 @@ async fn heartbeat_loop(
                 }
             }
         }
-        if out.send(AgentToCluster::Heartbeat(health)).await.is_err() {
+        if out
+            .send(AgentToCluster::Heartbeat(Heartbeat { health, terminals }))
+            .await
+            .is_err()
+        {
             return;
         }
     }
 }
+
+/// Largest terminal list a heartbeat carries; past it the cluster asks the
+/// core itself.
+pub const MAX_TERMINAL_SNAPSHOT: usize = 4 * 1024 * 1024;
 
 /// Polls the local core's `terminal.list` and diffs it into session events.
 #[derive(Default)]
@@ -271,6 +300,9 @@ pub struct SessionTracker {
     client: Option<LineClient<CoreConn>>,
     known: BTreeMap<String, RemoteSession>,
     events: Vec<SessionEvent>,
+    /// The last good poll's `terminals` as JSON, its hash, and when that
+    /// poll started.
+    raw: Option<(u64, String, Instant)>,
 }
 
 impl SessionTracker {
@@ -281,6 +313,7 @@ impl SessionTracker {
             self.client = Some(c);
         }
         let c = self.client.as_mut().expect("client");
+        let started = Instant::now();
         let res = tokio::time::timeout(
             Duration::from_secs(5),
             c.call("terminal.list", json!({"all": true})),
@@ -290,13 +323,23 @@ impl SessionTracker {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 self.client = None;
+                self.raw = None;
                 return Err(e.into());
             }
             Err(_) => {
                 self.client = None;
+                self.raw = None;
                 anyhow::bail!("terminal.list timed out");
             }
         };
+        let raw = list["terminals"].to_string();
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            raw.hash(&mut h);
+            h.finish()
+        };
+        self.raw = Some((hash, raw, started));
         let now: BTreeMap<String, RemoteSession> = list["terminals"]
             .as_array()
             .map(|a| {
@@ -351,6 +394,11 @@ impl SessionTracker {
             .values()
             .filter(|s| s.state == "live" && !matches!(s.status.as_deref(), Some("done" | "idle")))
             .count() as u32
+    }
+
+    /// The last good poll's list: its hash, its JSON, when the poll started.
+    pub fn snapshot(&self) -> Option<(u64, &str, Instant)> {
+        self.raw.as_ref().map(|(h, r, t)| (*h, r.as_str(), *t))
     }
 
     pub fn sessions(&self) -> Vec<RemoteSession> {

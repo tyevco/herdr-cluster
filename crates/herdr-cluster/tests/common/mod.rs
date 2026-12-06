@@ -25,6 +25,8 @@ pub struct MockCore {
     pub conns: Arc<std::sync::atomic::AtomicUsize>,
     /// Hang up after answering each line-mode request.
     pub hangup: Arc<std::sync::atomic::AtomicBool>,
+    /// `terminal.list` requests other than the agent's poll (`all: true`).
+    pub client_lists: Arc<std::sync::atomic::AtomicUsize>,
     events: broadcast::Sender<Value>,
 }
 
@@ -37,6 +39,7 @@ impl MockCore {
             version: Arc::new(Mutex::new("0.1.23".into())),
             conns: Default::default(),
             hangup: Default::default(),
+            client_lists: Default::default(),
             events: broadcast::channel(64).0,
         };
         let c = core.clone();
@@ -63,6 +66,10 @@ impl MockCore {
         match method {
             "terminal.list" => {
                 let all = p["all"].as_bool().unwrap_or(false);
+                if !all {
+                    self.client_lists
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 let ts: Vec<Value> = self
                     .terminals
                     .lock()

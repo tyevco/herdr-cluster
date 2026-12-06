@@ -240,12 +240,18 @@ pub async fn call_raw(
 ) -> Result<Value, RpcError> {
     let limit = timeout_for(method, &params);
     let call = pooled_call(shared, pod, method, params);
-    match limit {
+    let r = match limit {
         Some(d) => tokio::time::timeout(d, call)
             .await
             .unwrap_or_else(|_| Err(timed_out(pod, method))),
         None => call.await,
+    };
+    if !retry_safe(method) {
+        // It may have changed the pod's terminals: a cached list from
+        // before now must not answer `terminal.list`.
+        shared.registry.mark_list_dirty(pod);
     }
+    r
 }
 
 /// One request; `Ok(result)` or the core's error.

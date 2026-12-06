@@ -85,8 +85,20 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
 
 ## How requests are routed
 
-* `terminal.list`: fans out to every pod (2 s timeout each), prefixes addresses
-  with `pod/`, and appends WAL sessions whose pod was lost (`reason: "orphaned"`).
+* `terminal.list`: answers from the terminal list each agent reports with its
+  heartbeat (the agent polls its core every 1.5 s anyway; the full list rides
+  along only when its hash changes, on connect and every ~30 s, else just the
+  hash). A pod is asked directly (fan-out, 2 s timeout each) when its report
+  is missing, older than 5 s, or polled before the last call through the
+  cluster that could change it (anything but `terminal.list/get/read` and
+  other reads: `terminal.run`, `kill`, `wait`, ...), when the cluster has not
+  yet heard its core's `hello`, and for parameters other than `all` and
+  `labels`. So a run shows in the next listing at once; a change the core
+  makes on its own (an agent finishing its turn) shows within a heartbeat.
+  Addresses are prefixed with `pod/`, WAL sessions whose pod was lost are
+  appended (`reason: "orphaned"`), and the caller's filter (own sessions, run
+  tree) applies as before. Agents and clusters of either age interoperate:
+  the list is an optional heartbeat field.
 * A call forwarded to a worker writes its core's `hello` and the request in
   one go, so it costs one round trip on the agent link, not two
   (`tests/latency.rs` measures it across a delay relay). Ordinary calls then

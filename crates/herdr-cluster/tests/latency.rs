@@ -154,3 +154,89 @@ async fn calls_reuse_pooled_line_clients() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 }
+
+/// `terminal.list` answers from the lists the agents report, without asking
+/// the pods, yet never misses what a call through the cluster just changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_list_answers_from_the_agents_reports() {
+    use std::sync::atomic::Ordering;
+    let s = slow_worker().await;
+    let mut cl = Client::connect(s.c.client_addr.unwrap()).await;
+    let shared = s.c.shared.clone();
+
+    // A run through the cluster shows at once (the pod is asked while its
+    // report predates the run).
+    let r = cl
+        .call(
+            "terminal.run",
+            json!({"argv": ["bash"], "on": "herdr-worker-0"}),
+        )
+        .await;
+    let addr = r["result"]["address"].as_str().unwrap().to_string();
+    let v = cl.call("terminal.list", json!({})).await;
+    assert!(
+        v["result"]["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["address"] == addr.as_str()),
+        "{v}"
+    );
+
+    // Once a report covers it, listing asks no pod.
+    eventually(10, "a fresh report", || {
+        let shared = shared.clone();
+        async move { shared.registry.cached_terminals("herdr-worker-0") }
+    })
+    .await;
+    let before = s.core.client_lists.load(Ordering::SeqCst);
+    let mut cached = Vec::new();
+    for _ in 0..SAMPLES {
+        let t = Instant::now();
+        let v = cl.call("terminal.list", json!({})).await;
+        cached.push(t.elapsed());
+        assert_eq!(v["result"]["terminals"][0]["address"], addr.as_str(), "{v}");
+        assert_eq!(v["result"]["machines"][0]["state"], "connected");
+    }
+    assert_eq!(
+        s.core.client_lists.load(Ordering::SeqCst),
+        before,
+        "no pod asked"
+    );
+
+    // Something the cluster did not do (the core alone) shows within a
+    // heartbeat or so.
+    s.core.terminals.lock().unwrap().push(json!({
+        "address": "t99", "argv": ["sh"], "cwd": "/", "state": "live",
+        "created_ms": 2, "labels": {"k": "v"}, "exit_code": null,
+    }));
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let v = cl
+            .call("terminal.list", json!({"labels": {"k": "v"}}))
+            .await;
+        if v["result"]["terminals"].as_array().unwrap().len() == 1 {
+            break;
+        }
+        assert!(Instant::now() < end, "the core's own change never showed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Requests the cache cannot answer go to the pod.
+    let before = s.core.client_lists.load(Ordering::SeqCst);
+    cl.call("terminal.list", json!({"unknown": 1})).await;
+    assert_eq!(s.core.client_lists.load(Ordering::SeqCst), before + 1);
+
+    let mut fanned = Vec::new();
+    for _ in 0..SAMPLES {
+        let t = Instant::now();
+        cl.call("terminal.list", json!({"unknown": 1})).await;
+        fanned.push(t.elapsed());
+    }
+    eprintln!(
+        "link rtt {:?}: terminal.list p50 asking the pod {:?}, from reports {:?}",
+        ONE_WAY * 2,
+        p50(&mut fanned),
+        p50(&mut cached)
+    );
+}
