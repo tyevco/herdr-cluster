@@ -10,4 +10,7 @@ pub mod hcwire;
 pub mod stream;
 
 pub use control::*;
-pub use stream::{read_msg, spawn_mux, write_msg, MuxOpener, MuxStream, StreamHeader};
+pub use stream::{
+    is_at_capacity, read_msg, spawn_mux, write_msg, AtCapacity, MuxOpener, MuxStream, StreamHeader,
+    MAX_STREAMS,
+};

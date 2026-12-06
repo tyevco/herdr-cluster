@@ -820,6 +820,7 @@ impl Registry {
                         "node": p.node,
                         "agent_version": p.agent_version,
                         "connected_ms": now.duration_since(p.connected_at).as_millis() as u64,
+                        "streams": p.opener.open_streams(),
                         "heartbeat_age_ms": v.heartbeat_age.map(|a| a.as_millis() as u64),
                         "drain": match p.drain { DrainState::Active => "active", DrainState::Requested(_) => "requested", DrainState::Acked(_) => "acked" },
                         "pending": v.pending,

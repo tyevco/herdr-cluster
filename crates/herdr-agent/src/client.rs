@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::cgroup::CgroupSampler;
 use crate::config::AgentConfig;
-use crate::proxy::{serve_stream, CoreConn};
+use crate::proxy::{serve_inbound, CoreConn};
 use crate::workspace;
 
 /// Run forever: connect, serve, and reconnect with exponential backoff.
@@ -95,7 +95,7 @@ async fn session(
         Some(HandshakeReply::Rejected(why)) => anyhow::bail!("cluster rejected handshake: {why}"),
         None => anyhow::bail!("cluster closed during handshake"),
     }
-    let (opener, mut inbound, mux_task) = spawn_mux(tcp, yamux::Mode::Client);
+    let (opener, inbound, mux_task) = spawn_mux(tcp, yamux::Mode::Client);
     // Every task of this session dies with it, however the session ends.
     let mut tasks = TaskSet::default();
     let mux_abort = mux_task.abort_handle();
@@ -124,22 +124,7 @@ async fn session(
 
     // Data streams opened by the cluster.
     let core = cfg.core.clone();
-    let acceptor = tokio::spawn(async move {
-        while let Some(mut s) = inbound.recv().await {
-            let core = core.clone();
-            tokio::spawn(async move {
-                match read_msg::<_, StreamHeader>(&mut s).await {
-                    Ok(Some(h)) => {
-                        if let Err(e) = serve_stream(s, h, &core).await {
-                            tracing::debug!("data stream ended: {e}");
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => tracing::warn!("bad stream header: {e}"),
-                }
-            });
-        }
-    });
+    let acceptor = tokio::spawn(serve_inbound(inbound, core));
 
     // Workspace snapshots: the current one now, then every change.
     let snap = repos_rx.borrow_and_update().clone();

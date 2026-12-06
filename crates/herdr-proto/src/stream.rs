@@ -6,11 +6,12 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 /// Largest control frame accepted (workspace snapshots can be big, PTY data never goes here).
@@ -106,39 +107,109 @@ where
     Ok(Some(decode(&body)?))
 }
 
+/// Yamux's own stream limit. Past it yamux does not refuse a stream: an
+/// inbound SYN beyond it ends the WHOLE connection (yamux 0.13
+/// `connection.rs`, "maximum number of streams reached").
+const YAMUX_MAX_STREAMS: usize = 256;
+
+/// Streams one side lets live at once on a connection, counting both
+/// directions. Below [`YAMUX_MAX_STREAMS`] with headroom, so a peer that frees
+/// streams a little later than we do never pushes yamux over its limit: a new
+/// stream past this is refused with `at_capacity` instead.
+pub const MAX_STREAMS: usize = 224;
+
 /// Yamux settings: streams may grow to at least 1 MiB windows so bulk output on
 /// one stream never starves keystrokes on another, while what one connection
 /// can make its peer buffer stays bounded (64 MiB across its streams).
 pub fn yamux_config() -> yamux::Config {
     let mut cfg = yamux::Config::default();
     // Streams first: the window must cover 256 KiB for each of them.
-    cfg.set_max_num_streams(256);
+    cfg.set_max_num_streams(YAMUX_MAX_STREAMS);
     cfg.set_max_connection_receive_window(Some(64 * 1024 * 1024));
     cfg
 }
 
-/// A yamux stream usable with tokio I/O traits.
-pub type MuxStream = Compat<yamux::Stream>;
+/// Opening a stream was refused: the connection already carries
+/// [`MAX_STREAMS`]. The link itself is fine.
+#[derive(Debug, thiserror::Error)]
+#[error("at_capacity: {0} streams already open on this link")]
+pub struct AtCapacity(pub usize);
 
-type OpenReq = oneshot::Sender<Result<MuxStream, yamux::ConnectionError>>;
+/// Whether `e` is an [`AtCapacity`] refusal.
+pub fn is_at_capacity(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<AtCapacity>())
+}
+
+fn at_capacity() -> std::io::Error {
+    std::io::Error::other(AtCapacity(MAX_STREAMS))
+}
+
+/// A yamux stream usable with tokio I/O traits. Holds one of its connection's
+/// stream slots until dropped.
+pub struct MuxStream {
+    inner: Compat<yamux::Stream>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl AsyncRead for MuxStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for MuxStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+type OpenReq = oneshot::Sender<Result<yamux::Stream, yamux::ConnectionError>>;
 
 /// Cloneable handle that opens outbound streams on a driven yamux connection.
 #[derive(Clone)]
 pub struct MuxOpener {
     tx: mpsc::Sender<OpenReq>,
+    slots: Arc<Semaphore>,
+    cap: usize,
 }
 
 impl MuxOpener {
+    /// Open a stream. Refused with [`AtCapacity`] (see [`is_at_capacity`])
+    /// while the connection carries its limit of streams.
     pub async fn open(&self) -> std::io::Result<MuxStream> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| at_capacity())?;
         let (tx, rx) = oneshot::channel();
         self.tx.send(tx).await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "yamux connection closed")
         })?;
-        rx.await
+        let s = rx
+            .await
             .map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::NotConnected, "yamux connection closed")
             })?
-            .map_err(|e| std::io::Error::other(e.to_string()))
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(MuxStream {
+            inner: s.compat(),
+            _slot: slot,
+        })
     }
 
     /// Open a stream and send its header.
@@ -152,6 +223,11 @@ impl MuxOpener {
 
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
+    }
+
+    /// Streams open on this connection now, both directions.
+    pub fn open_streams(&self) -> usize {
+        self.cap - self.slots.available_permits()
     }
 }
 
@@ -169,14 +245,31 @@ pub fn spawn_mux<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    spawn_mux_capped(io, mode, MAX_STREAMS)
+}
+
+fn spawn_mux_capped<T>(
+    io: T,
+    mode: yamux::Mode,
+    cap: usize,
+) -> (
+    MuxOpener,
+    mpsc::Receiver<MuxStream>,
+    tokio::task::JoinHandle<()>,
+)
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let conn = yamux::Connection::new(io.compat(), yamux_config(), mode);
     let (open_tx, open_rx) = mpsc::channel(64);
     let (in_tx, in_rx) = mpsc::channel(64);
+    let slots = Arc::new(Semaphore::new(cap));
     let driver = Driver {
         conn,
         open_rx,
         pending_open: None,
         in_tx,
+        slots: slots.clone(),
         closing: false,
     };
     let handle = tokio::spawn(async move {
@@ -184,7 +277,15 @@ where
             tracing::debug!("yamux connection ended: {e}");
         }
     });
-    (MuxOpener { tx: open_tx }, in_rx, handle)
+    (
+        MuxOpener {
+            tx: open_tx,
+            slots,
+            cap,
+        },
+        in_rx,
+        handle,
+    )
 }
 
 struct Driver<T> {
@@ -192,6 +293,7 @@ struct Driver<T> {
     open_rx: mpsc::Receiver<OpenReq>,
     pending_open: Option<OpenReq>,
     in_tx: mpsc::Sender<MuxStream>,
+    slots: Arc<Semaphore>,
     closing: bool,
 }
 
@@ -224,8 +326,11 @@ where
                 match this.conn.poll_new_outbound(cx) {
                     Poll::Ready(res) => {
                         let req = this.pending_open.take().expect("pending open");
+                        // Any failure here has already ended the connection: yamux
+                        // tears it down even for TooManyStreams, which is why
+                        // `MuxOpener::open` refuses at MAX_STREAMS first.
                         let failed = res.is_err();
-                        let _ = req.send(res.map(|s| s.compat()));
+                        let _ = req.send(res);
                         if failed {
                             return Poll::Ready(Ok(()));
                         }
@@ -238,8 +343,23 @@ where
             // Inbound streams; this also drives all I/O on the connection.
             match this.conn.poll_next_inbound(cx) {
                 Poll::Ready(Some(Ok(s))) => {
-                    if this.in_tx.try_send(s.compat()).is_err() {
-                        tracing::warn!("dropping inbound yamux stream: receiver full or gone");
+                    // Dropping a stream resets it: the peer's opener sees it end
+                    // at once, and the connection lives on.
+                    match this.slots.clone().try_acquire_owned() {
+                        Ok(slot) => {
+                            let s = MuxStream {
+                                inner: s.compat(),
+                                _slot: slot,
+                            };
+                            if this.in_tx.try_send(s).is_err() {
+                                tracing::warn!(
+                                    "dropping inbound yamux stream: receiver full or gone"
+                                );
+                            }
+                        }
+                        Err(_) => tracing::warn!(
+                            "refusing inbound yamux stream: at_capacity ({MAX_STREAMS} open)"
+                        ),
                     }
                     progressed = true;
                 }
@@ -379,5 +499,97 @@ mod tests {
         accepted.flush().await.unwrap();
         s.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"pong");
+    }
+
+    /// Accept every inbound stream and keep it open; returns how many arrived.
+    fn hold_inbound(
+        mut inbound: mpsc::Receiver<MuxStream>,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<MuxStream>>> {
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let h = held.clone();
+        tokio::spawn(async move {
+            while let Some(s) = inbound.recv().await {
+                h.lock().unwrap().push(s);
+            }
+        });
+        held
+    }
+
+    async fn link_works(opener: &MuxOpener, held: &std::sync::Mutex<Vec<MuxStream>>) {
+        let n = held.lock().unwrap().len();
+        let mut s = opener.open().await.expect("link still opens streams");
+        s.write_all(b"x").await.unwrap();
+        s.flush().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while held.lock().unwrap().len() == n {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("peer accepted the new stream");
+    }
+
+    /// Past MAX_STREAMS a new stream is refused with `at_capacity`; the link
+    /// stays up and opens streams again once one is freed.
+    #[tokio::test]
+    async fn guard_refuses_stream_past_capacity_without_dropping_link() {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (opener, _ain, ha) = spawn_mux(a, yamux::Mode::Client);
+        let (_bo, bin, hb) = spawn_mux(b, yamux::Mode::Server);
+        let held = hold_inbound(bin);
+        let mut mine = Vec::new();
+        for _ in 0..MAX_STREAMS {
+            let mut s = opener.open().await.unwrap();
+            s.write_all(b"x").await.unwrap();
+            mine.push(s);
+        }
+        assert_eq!(opener.open_streams(), MAX_STREAMS);
+        let err = opener.open().await.err().expect("stream N+1 is refused");
+        assert!(is_at_capacity(&err), "{err}");
+        assert!(err.to_string().contains("at_capacity"), "{err}");
+        assert!(!ha.is_finished() && !hb.is_finished(), "link survived");
+        mine.pop();
+        link_works(&opener, &held).await;
+        assert!(!ha.is_finished() && !hb.is_finished());
+    }
+
+    /// A peer that opens more streams than we allow (but fewer than yamux's
+    /// own 256) gets the extra ones reset, and the connection lives on.
+    #[tokio::test]
+    async fn over_eager_peer_is_refused_not_disconnected() {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let peer_cap = MAX_STREAMS + 16;
+        assert!(peer_cap < YAMUX_MAX_STREAMS);
+        let (opener, _ain, ha) = spawn_mux_capped(a, yamux::Mode::Client, peer_cap);
+        let (_bo, bin, hb) = spawn_mux(b, yamux::Mode::Server);
+        let held = hold_inbound(bin);
+        let mut mine = Vec::new();
+        for _ in 0..peer_cap {
+            let mut s = opener.open().await.unwrap();
+            s.write_all(b"x").await.unwrap();
+            s.flush().await.unwrap();
+            mine.push(s);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            held.lock().unwrap().len(),
+            MAX_STREAMS,
+            "the rest were reset"
+        );
+        // A stream past our capacity was reset: it reads EOF.
+        let mut buf = [0u8; 1];
+        let last = mine.last_mut().unwrap();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), last.read(&mut buf))
+            .await
+            .expect("reset stream ends")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        assert!(!ha.is_finished() && !hb.is_finished(), "link survived");
+        // Free some on both sides and the link carries new streams.
+        mine.truncate(100);
+        held.lock().unwrap().truncate(100);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        link_works(&opener, &held).await;
+        assert!(!ha.is_finished() && !hb.is_finished());
     }
 }
