@@ -890,6 +890,31 @@ impl Registry {
             .unwrap_or(false)
     }
 
+    /// The named pods as `cluster.whoami` shows them: account health,
+    /// drain state, heartbeat age and sessions. Pods not connected are left
+    /// out.
+    pub fn brief(&self, names: &[String]) -> Vec<serde_json::Value> {
+        let now = Instant::now();
+        let pods = self.pods.read().expect("registry lock");
+        let accounts = self.accounts.read().expect("accounts lock");
+        let fleet = self.fleet.read().expect("fleet lock");
+        names
+            .iter()
+            .filter_map(|n| pods.get(n))
+            .map(|p| {
+                let v = p.view(now, &accounts, &fleet);
+                serde_json::json!({
+                    "pod": p.pod,
+                    "account_healthy": v.account_healthy,
+                    "drain": match p.drain { DrainState::Active => "active", DrainState::Requested(_) => "requested", DrainState::Acked(_) => "acked" },
+                    "heartbeat_age_ms": v.heartbeat_age.map(|a| a.as_millis() as u64),
+                    "live_sessions": p.health.as_ref().map(|h| h.active_sessions),
+                    "busy_sessions": p.health.as_ref().and_then(|h| h.busy_sessions),
+                })
+            })
+            .collect()
+    }
+
     pub fn summary(&self) -> serde_json::Value {
         let now = Instant::now();
         let pods = self.pods.read().expect("registry lock");

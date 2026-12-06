@@ -1144,3 +1144,42 @@ async fn an_owners_pod_waits_for_its_account() {
         "{r}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoami_shows_a_person_their_own_pods() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup(&dir, 3).await;
+    let _wa = worker(&c, A_POD).await;
+    let _wb = worker(&c, B_POD).await;
+    for p in [A_POD, B_POD] {
+        until_ready(&c, p).await;
+    }
+    // Bob's seat is gone: his pod waits for an account.
+    c.shared.registry.set_account(
+        B_POD,
+        Some(herdr_cluster::registry::AccountState {
+            healthy: false,
+            account: None,
+        }),
+    );
+    let mut alice = person(&c, ALICE).await;
+    let w = ok(&alice.call("cluster.whoami", json!({})).await).clone();
+    assert_eq!(w["you"]["kind"], "person", "{w}");
+    assert_eq!(w["you"]["login"], "alice@example.com");
+    assert_eq!(w["you"]["role"], "user");
+    let pods = w["pods"].as_array().unwrap();
+    assert_eq!(pods.len(), 1, "only her own: {w}");
+    assert_eq!(pods[0]["pod"], A_POD);
+    assert_eq!(pods[0]["account_healthy"], true);
+    assert_eq!(pods[0]["drain"], "active");
+    assert!(pods[0]["heartbeat_age_ms"].as_u64().unwrap() < 5_000);
+    assert_eq!(w["max_sessions"], 3);
+    let mut bob = person(&c, BOB).await;
+    let w = ok(&bob.call("cluster.whoami", json!({})).await).clone();
+    assert_eq!(w["pods"][0]["account_healthy"], false, "{w}");
+    // An admin is still shown as themselves, with their own pods.
+    let mut carol = person(&c, CAROL).await;
+    let w = ok(&carol.call("cluster.whoami", json!({})).await).clone();
+    assert_eq!(w["you"]["role"], "admin", "{w}");
+    assert_eq!(w["pods"], json!([]));
+}

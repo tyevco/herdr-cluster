@@ -17,5 +17,5 @@ path = "src/main.rs"
 # Linux and Windows. No kube, redb or TLS here; the server binary
 # (herdr-cluster) keeps those and calls this crate for its `bridge` subcommand.
 [dependencies]
-tokio = { version = "1", features = ["rt", "net", "io-std", "io-util", "macros"] }
+tokio = { version = "1", features = ["rt", "net", "io-std", "io-util", "macros", "time"] }
 serde_json.workspace = true

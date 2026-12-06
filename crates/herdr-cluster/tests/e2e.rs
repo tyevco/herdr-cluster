@@ -744,3 +744,43 @@ async fn oversized_requests_close_the_connection() {
         .unwrap_or(0);
     assert_eq!(n, 0, "connection closed without an answer");
 }
+
+/// `herdr-bridge doctor` against a live cluster: connects, names the caller,
+/// shows the pods, times calls; it starts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bridge_doctor_checks_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cluster(&dir).await;
+    let w0 = worker(&c, "herdr-worker-0", None, 0.10).await;
+    until_ready(&c, "herdr-worker-0", 0).await;
+    let addr = c.client_addr.unwrap().to_string();
+    let report = herdr_bridge::doctor::doctor(&addr, None, false).await;
+    let text = report.render(&addr);
+    assert!(!report.failed(), "{text}");
+    let names: Vec<&str> = report.checks.iter().map(|c| c.name).collect();
+    assert_eq!(
+        names,
+        ["connect", "hello", "identity", "pod", "latency"],
+        "{text}"
+    );
+    assert!(text.contains("operator"), "{text}");
+    assert!(
+        text.contains("herdr-worker-0: account healthy, active"),
+        "{text}"
+    );
+    assert!(
+        w0.core.terminals.lock().unwrap().is_empty(),
+        "doctor ran something"
+    );
+    // Its hello names it in the audit log.
+    let lines = c.shared.audit.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["method"] == "cluster.whoami" && l["client"]["name"] == "herdr-bridge"),
+        "{lines:?}"
+    );
+    // Nothing listening: a failed report, not a hang.
+    let gone = herdr_bridge::doctor::doctor("127.0.0.1:1", None, false).await;
+    assert!(gone.failed());
+}

@@ -919,6 +919,7 @@ async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> 
                 None => cluster_status(shared),
             },
         }),
+        "cluster.whoami" => Reply::Ok(whoami(conn)),
         "cluster.resume" => resume(shared, params).await,
         "cluster.admission" => cluster_admission(shared, conn.caller(), &params),
         m if ADDRESS_METHODS.contains(&m) => address_call(shared, m, params).await,
@@ -1037,7 +1038,7 @@ async fn gate(
     };
     match method {
         "hello" | "server.status" | "machine.list" | "templates.list" | "rpc.discover"
-        | "terminal.list" => Ok(()),
+        | "terminal.list" | "cluster.whoami" => Ok(()),
         // Bound to a transfer this connection began (checked at put_begin).
         "terminal.put_chunk" | "terminal.put_finish" | "terminal.put_abort" => Ok(()),
         "terminal.run" => {
@@ -1227,7 +1228,7 @@ async fn gate_user(
     };
     match method {
         "hello" | "server.status" | "machine.list" | "templates.list" | "rpc.discover"
-        | "cluster.status" => Ok(()),
+        | "cluster.status" | "cluster.whoami" => Ok(()),
         // Bound to a transfer this connection began (checked at put_begin).
         "terminal.put_chunk" | "terminal.put_finish" | "terminal.put_abort" => Ok(()),
         "terminal.list" | "events.subscribe" | "terminal.run" => {
@@ -1314,7 +1315,7 @@ async fn gate_workload(
     };
     match method {
         "hello" | "server.status" | "machine.list" | "templates.list" | "rpc.discover"
-        | "cluster.status" => Ok(()),
+        | "cluster.status" | "cluster.whoami" => Ok(()),
         "terminal.list" | "events.subscribe" | "terminal.run" => {
             for key in ["terminal", "children_of", "parent"] {
                 if method == "terminal.run" && key != "parent" {
@@ -1594,6 +1595,7 @@ fn add_cluster_methods(mut raw: Value) -> Value {
         ms.push(json!({"name": "cluster.resume", "summary": "herdr-cluster: bring back a session from the WAL, on its pod or (allow_relocate) elsewhere.",
             "params": [{"name": "terminal", "required": true, "schema": {"type": "string"}}, {"name": "allow_relocate", "required": false, "schema": {"type": "boolean"}}],
             "result": {"name": "result", "schema": {"type": "object"}}}));
+        ms.push(json!({"name": "cluster.whoami", "summary": "herdr-cluster: who the cluster takes you for, and your pods' account health, drain state and heartbeat age.", "params": [], "result": {"name": "result", "schema": {"type": "object"}}}));
     }
     raw
 }
@@ -1885,6 +1887,53 @@ fn cluster_status(shared: &Shared) -> Value {
         },
         "repo_affinity": affinity,
         "scaler": shared.scaler_status(),
+        "admission": {"open": shared.admission_open.load(Ordering::SeqCst)},
+    })
+}
+
+/// `cluster.whoami`: who the cluster takes this connection for, and the
+/// state of the pods that are its own (all pods for an operator). Cheap:
+/// answered from memory, it takes no session slot and asks no pod.
+fn whoami(conn: &Conn) -> Value {
+    let shared = &conn.shared;
+    let (you, pods) = match conn.caller() {
+        Caller::Operator => (
+            json!({"kind": "operator", "login": null, "role": "admin"}),
+            shared.registry.pod_names(),
+        ),
+        Caller::Person(id) => (
+            json!({"kind": "person", "login": id.login, "display_name": id.display_name,
+                   "node": id.node, "role": id.role.as_str()}),
+            shared.registry.pods_of_owner(&id.login),
+        ),
+        Caller::Workload(w) => (
+            json!({"kind": "workload", "login": w.service_account, "role": "workload",
+                   "pools": w.pools}),
+            shared.registry.pods_of_owner(&w.service_account),
+        ),
+        Caller::Pod(o) => (
+            json!({"kind": "pod", "login": null, "role": "pod", "pod": o.pod,
+                   "terminal": o.root()}),
+            vec![o.pod.clone()],
+        ),
+    };
+    let scope = conn.caller().scope().map(String::from);
+    let running = shared
+        .store
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.state == SessionState::Running)
+        .filter(|s| scope.is_none() || s.owner == scope)
+        .count();
+    json!({
+        "cluster": shared.cfg.name,
+        "version": shared.core_version(),
+        "you": you,
+        "connection": conn.id,
+        "pods": shared.registry.brief(&pods),
+        "sessions": {"running": running},
+        "max_sessions": scope.as_deref().map(|l| quota_for(shared, l)),
         "admission": {"open": shared.admission_open.load(Ordering::SeqCst)},
     })
 }
