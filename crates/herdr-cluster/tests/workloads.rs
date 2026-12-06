@@ -21,6 +21,9 @@ const ALICE: &str = "100.64.0.1:40001";
 const CAROL: &str = "100.64.0.3:40003";
 const A_POD: &str = "herdr-worker-alice-0";
 const PA_POD: &str = "herdr-worker-pool-a-0";
+const PA1_POD: &str = "herdr-worker-pool-a-1";
+const PB_POD: &str = "herdr-worker-pool-b-0";
+const RUNNER_A: &str = "system:serviceaccount:agents:runner-a";
 /// The legacy set's (the admin's pool).
 const L_POD: &str = "herdr-worker-0";
 
@@ -105,6 +108,26 @@ fn ok(v: &Value) -> &Value {
     &v["result"]
 }
 
+fn addresses(ls: &Value) -> Vec<String> {
+    ok(ls)["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["address"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn workload(c: &herdr_cluster::Running, token: &str) -> Client {
+    let (cl, a) = Client::connect_workload(c.workload_addr.unwrap(), token).await;
+    assert!(a.get("result").is_some(), "{a}");
+    cl
+}
+
+fn run(name: &str) -> Value {
+    json!({"argv": ["claude"], "name": name, "cwd": "/workspace/job", "no_parent": true,
+           "labels": {"job": name}})
+}
+
 async fn person(c: &herdr_cluster::Running, src: &str) -> Client {
     let (cl, h) = Client::connect_tailnet(c.ts_addr.unwrap(), src.parse().unwrap()).await;
     assert!(h.get("result").is_some(), "{h}");
@@ -174,9 +197,11 @@ async fn setup(dir: &tempfile::TempDir) -> Lane2 {
         .unwrap();
     // What the StatefulSet watch would find: Alice's own set, two pools and
     // a pool no workload is given (pool-z).
+    let mut pa = pool_set("pool-a", 2);
+    pa.max_replicas = Some(2);
     c.shared.registry.set_worker_sets(vec![
         owner_set("alice", "alice@example.com"),
-        pool_set("pool-a", 1),
+        pa,
         pool_set("pool-b", 1),
         pool_set("pool-z", 1),
     ]);
@@ -356,4 +381,224 @@ async fn pools_are_brokered_and_never_for_people() {
     );
     assert!(pa.core.terminals.lock().unwrap().is_empty());
     assert!(pz.core.terminals.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workloads_reach_only_their_own_pools() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = setup(&dir).await;
+    let c = &l.c;
+    let pa = worker(c, PA_POD).await;
+    let _pb = worker(c, PB_POD).await;
+    let _a = worker(c, A_POD).await;
+    let _lg = worker(c, L_POD).await;
+    let mut wa = workload(c, "tok-a").await;
+    let mut wb = workload(c, "tok-b").await;
+    let mut alice = person(c, ALICE).await;
+    let mut carol = person(c, CAROL).await;
+
+    // Runs go to the workload's own pool; started-by is the workload,
+    // whatever it sends.
+    let mut p = run("j-1");
+    p["labels"]["started-by"] = json!("Mallory <mallory@example.com>");
+    p["env"] = json!({"HERDR_STARTED_BY": "Mallory <mallory@example.com>"});
+    let r = wa.call("terminal.run", p).await;
+    let ja = ok(&r)["address"].as_str().unwrap().to_string();
+    assert!(ja.starts_with(&format!("{PA_POD}/")), "{r}");
+    let t = pa.core.terminals.lock().unwrap()[0].clone();
+    let who = "agents/runner-a <system:serviceaccount:agents:runner-a>";
+    assert_eq!(t["labels"]["started-by"], who, "{t}");
+    assert_eq!(t["env"]["HERDR_STARTED_BY"], who, "{t}");
+    let jb = ok(&wb.call("terminal.run", run("j-2")).await)["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(jb.starts_with(&format!("{PB_POD}/")));
+    let mine = ok(&alice.call("terminal.run", json!({"argv": ["bash"]})).await)["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Pins outside its pools: another pool, a person's pod, the legacy pool.
+    for pod in [PB_POD, A_POD, L_POD, "herdr-worker-pool-z-0"] {
+        let r = wa
+            .call("terminal.run", json!({"argv": ["bash"], "on": pod}))
+            .await;
+        assert_eq!(kind(&r), "forbidden", "{pod}: {r}");
+    }
+    let r = wa
+        .call(
+            "terminal.run",
+            json!({"argv": ["bash"], "on": PA_POD, "name": "pinned"}),
+        )
+        .await;
+    ok(&r);
+
+    // It sees and reaches only its own sessions.
+    let ls = addresses(&wa.call("terminal.list", json!({"all": true})).await);
+    assert!(
+        ls.contains(&ja) && !ls.contains(&jb) && !ls.contains(&mine),
+        "{ls:?}"
+    );
+    for other in [&jb, &mine] {
+        for m in [
+            "terminal.get",
+            "terminal.read",
+            "terminal.send",
+            "terminal.kill",
+            "terminal.rm",
+            "terminal.wait",
+        ] {
+            let r = wa.call(m, json!({"terminal": other, "text": "x"})).await;
+            assert_eq!(kind(&r), "forbidden", "{m} {other}: {r}");
+        }
+    }
+    // A bare name means its own session, never someone else's.
+    assert_eq!(
+        kind(&wa.call("terminal.get", json!({"terminal": "j-2"})).await),
+        "not_found"
+    );
+    ok(&wa.call("terminal.get", json!({"terminal": "j-1"})).await);
+    ok(&wa
+        .call("terminal.read", json!({"terminal": ja, "lines": 10}))
+        .await);
+    ok(&wa.call("terminal.kill", json!({"terminal": ja})).await);
+
+    // People: a user never sees or reaches a workload's session; an admin does.
+    let ls = addresses(&alice.call("terminal.list", json!({"all": true})).await);
+    assert_eq!(ls, std::slice::from_ref(&mine));
+    assert_eq!(
+        kind(&alice.call("terminal.get", json!({"terminal": ja})).await),
+        "forbidden"
+    );
+    let ls = addresses(&carol.call("terminal.list", json!({"all": true})).await);
+    assert!(
+        ls.contains(&ja) && ls.contains(&jb) && ls.contains(&mine),
+        "{ls:?}"
+    );
+
+    // machine.exec and file.* only on its pools' pods, and always with `on`.
+    ok(&wa
+        .call("machine.exec", json!({"argv": ["true"], "on": PA_POD}))
+        .await);
+    for p in [
+        json!({"argv": ["true"], "on": PB_POD}),
+        json!({"argv": ["true"], "on": A_POD}),
+        json!({"argv": ["true"]}),
+    ] {
+        assert_eq!(
+            kind(&wa.call("machine.exec", p.clone()).await),
+            "forbidden",
+            "{p}"
+        );
+    }
+    assert_eq!(
+        kind(
+            &wa.call("file.read", json!({"path": "/etc/hostname", "on": PB_POD}))
+                .await
+        ),
+        "forbidden"
+    );
+
+    // Never: documents, the admission switch, relocation, attach, puts, keep.
+    let denied = [
+        ("doc.get", json!({"name": "x"})),
+        ("doc.set", json!({"name": "x", "value": 1})),
+        ("cluster.admission", json!({"open": false})),
+        (
+            "cluster.resume",
+            json!({"terminal": ja, "allow_relocate": true}),
+        ),
+        ("terminal.attach", json!({"terminal": ja})),
+        (
+            "terminal.put_begin",
+            json!({"terminal": ja, "transfer": "x"}),
+        ),
+        ("terminal.keep", json!({"terminal": ja})),
+        ("machine.add", json!({})),
+        ("server.stop", json!({})),
+    ];
+    for (m, p) in denied {
+        assert_eq!(kind(&wa.call(m, p).await), "forbidden", "{m}");
+    }
+
+    // Its own view of the cluster: its pools and quota, nobody else's.
+    let st = ok(&wa.call("cluster.status", json!({})).await).clone();
+    assert_eq!(st["you"]["service_account"], RUNNER_A);
+    assert_eq!(st["max_sessions"], 2, "{st}");
+    assert!(st.get("pods").is_none(), "{st}");
+    let ms = ok(&wa.call("machine.list", json!({})).await).clone();
+    let names: Vec<&str> = ms["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, [PA_POD]);
+
+    // Events: only its own sessions.
+    let r = wb.call("events.subscribe", json!({})).await;
+    let snap: Vec<&str> = ok(&r)["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(snap, [jb.as_str()]);
+
+    // Audit: the workload, its pool, never the payload.
+    let lines = c.shared.audit.lines();
+    let run_line = lines
+        .iter()
+        .find(|a| a["login"] == RUNNER_A && a["method"] == "terminal.run" && a["outcome"] == "ok")
+        .unwrap();
+    assert_eq!(run_line["role"], "workload");
+    assert_eq!(run_line["pool"], "pool-a");
+    assert!(lines.iter().any(|a| a["login"] == RUNNER_A
+        && a["method"] == "machine.exec"
+        && a["target"] == PB_POD
+        && a["pool"] == "pool-b"
+        && a["outcome"] == "forbidden"));
+    assert!(!lines.iter().any(|a| a.to_string().contains("Mallory")));
+    // Lane 1 lines are as they were.
+    assert!(lines
+        .iter()
+        .filter(|a| a["role"] == "user")
+        .all(|a| a.get("pool").is_none()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quota_capacity_and_the_admission_switch_are_backpressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = setup(&dir).await;
+    let c = &l.c;
+    // pool-a: 2 replicas x 1 slot, so a quota of 2; one pod up for now.
+    let _pa = worker(c, PA_POD).await;
+    let mut wa = workload(c, "tok-a").await;
+    ok(&wa.call("terminal.run", run("j-1")).await);
+
+    // The pod's one slot is taken (an idle agent holds it too): the run
+    // waits for room, then says so in a way a runner can requeue on.
+    let r = wa.call("terminal.run", run("j-2")).await;
+    assert_eq!(kind(&r), "unavailable", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "capacity", "{r}");
+
+    // A second pod: room for one more; then the pool's quota is spent.
+    let _pa1 = worker(c, PA1_POD).await;
+    let r = wa.call("terminal.run", run("j-3")).await;
+    assert!(
+        ok(&r)["address"].as_str().unwrap().starts_with(PA1_POD),
+        "{r}"
+    );
+    let r = wa.call("terminal.run", run("j-4")).await;
+    assert_eq!(kind(&r), "quota", "{r}");
+
+    // An operator's admission switch stops workloads too.
+    let mut carol = person(c, CAROL).await;
+    ok(&carol
+        .call("cluster.admission", json!({"open": false}))
+        .await);
+    let mut wb = workload(c, "tok-b").await;
+    let r = wb.call("terminal.run", run("j-5")).await;
+    assert_eq!(kind(&r), "closed", "{r}");
 }

@@ -1,4 +1,5 @@
-//! One JSON line per client RPC: `{ts, login, role, method, target, outcome}`.
+//! One JSON line per client RPC: `{ts, login, role, method, target, outcome}`
+//! (and `pool` for a workload's).
 //! Never arguments or payloads (argv, prompts, keys, file contents).
 
 use std::sync::Mutex;
@@ -24,7 +25,20 @@ impl Audit {
         target: Option<&str>,
         outcome: &str,
     ) {
-        let line = json!({
+        self.record_pool(login, role, method, target, outcome, None)
+    }
+
+    /// [`Audit::record`], plus the lane 2 pool a workload's call reached.
+    pub fn record_pool(
+        &self,
+        login: &str,
+        role: &str,
+        method: &str,
+        target: Option<&str>,
+        outcome: &str,
+        pool: Option<&str>,
+    ) {
+        let mut line = json!({
             "ts": crate::store::now_ms(),
             "login": login,
             "role": role,
@@ -32,6 +46,9 @@ impl Audit {
             "target": target,
             "outcome": outcome,
         });
+        if let Some(p) = pool {
+            line["pool"] = json!(p);
+        }
         match self {
             Audit::Stdout => {
                 use std::io::Write;

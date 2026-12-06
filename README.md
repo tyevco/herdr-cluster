@@ -201,8 +201,9 @@ set).
   (an owner's pod without `cluster-swap.dev/account-healthy` takes no runs;
   other pods count as healthy until it says `"false"`). If the pod cannot start
   (Pending, no room), the run fails after the admission timeout
-  (`HERDR_ADMISSION_TIMEOUT`) with "cluster at capacity". Raise the timeout to
-  cover a pod's start.
+  (`HERDR_ADMISSION_TIMEOUT`) with "cluster at capacity" (`data.kind:
+  "unavailable"`, `data.reason: "capacity"`). Raise the timeout to cover a
+  pod's start.
 * **Idle:** an owner's pod with no live sessions (and no run waiting for it)
   for `HERDR_OWNER_IDLE_SECS` (default 900) is drained with the usual
   handshake and its set scaled to 0; a run that queues for it during the
@@ -329,6 +330,39 @@ ignored. So:
   account. The legacy set cannot be a pool.
 * Until the worker sets are listed, in-pod `hc` is refused with `data.kind:
   "unavailable"` (whether the pod is a pool's is not known yet).
+
+**What a workload may do.** Its sessions belong to its ServiceAccount
+(`PersistedSession.owner = system:serviceaccount:<ns>:<sa>`), like a user's
+belong to their login, and it reaches nothing else:
+
+| | |
+|---|---|
+| allowed, own sessions only | `terminal.run` (placed within its pools), `terminal.get/read/send/keys/wait/interrupt/kill/rm/label`, `terminal.list`, `events.subscribe`, `cluster.resume` (same pod, no `allow_relocate`) |
+| allowed, its pools' pods only | `machine.exec`, `file.read/write/edit`, with `on: <pod>` (required) |
+| views of its own | `hello`, `server.status`, `machine.list`, `cluster.status` (its pools, sessions, queue, quota), `templates.list`, `rpc.discover` |
+| refused (`forbidden`) | `terminal.attach` (no human steering), `terminal.keep`, `terminal.put*`, `doc.*`, `cluster.admission`, relocation, `machine.add/rm/...`, `server.stop/restart`, anything of another owner's |
+
+* **Placement:** within its pools only; a pin (`on`, `herdr-cluster/on`) to any
+  other pod (another pool, a person's, the legacy set) is `forbidden`. A pin
+  inside its pools skips the scheduler's filters, as for everyone.
+* **Slots:** a pool pod holds at most `herdr.dev/sessions-per-pod` (default 1)
+  live sessions, an idle agent included (one job per slot), not the
+  cluster-wide `HERDR_MAX_SESSIONS_PER_POD`.
+* **Quota:** live + starting + queued sessions of a workload are capped at its
+  pools' slots, the sum over its sets of `herdr.dev/max-replicas` x
+  `herdr.dev/sessions-per-pod` (default 1 x 1); past that `data.kind:
+  "quota"`. Raise `sessions-per-pod` for helpers.
+* **started-by** is always the workload (`ns/sa <system:serviceaccount:ns:sa>`,
+  also `HERDR_STARTED_BY`); a label or variable it sends is dropped. Who asked
+  for a job is the runner's own audit.
+* **Backpressure:** no room within `HERDR_ADMISSION_TIMEOUT` answers
+  `data.kind: "unavailable"` with `data.reason: "capacity"` ("cluster at
+  capacity"), so a runner can tell it from a worker being offline and requeue;
+  `quota`, `closed` (an admin's `cluster.admission {"open": false}` stops
+  workloads too) and `unavailable` are backpressure as well.
+* **Audit:** its lines carry `login` = the ServiceAccount, `role:
+  "workload"`, and `pool` (the pool of the pod reached, or its pools); refused
+  connections log `cluster.authenticate` with `unauthenticated`. Never the token.
 
 ## Build and test
 

@@ -86,6 +86,9 @@ impl PodEntry {
             owner: set.and_then(|s| s.owner.clone()),
             set: set.map(|s| s.name.clone()),
             pool: set.and_then(|s| s.pool.clone()),
+            slots: set
+                .filter(|s| s.is_pool())
+                .map(|s| s.sessions_per_pod.unwrap_or(1)),
             account_healthy: match accounts.get(&self.pod) {
                 Some(a) => a.healthy,
                 None => !owner_pod,
