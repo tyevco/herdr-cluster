@@ -18,3 +18,4 @@ path = "src/main.rs"
 # (herdr-cluster) keeps those and calls this crate for its `bridge` subcommand.
 [dependencies]
 tokio = { version = "1", features = ["rt", "net", "io-std", "io-util", "macros"] }
+serde_json.workspace = true

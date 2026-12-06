@@ -373,6 +373,25 @@ pod with no live sessions (and no run waiting for it) for
 `HERDR_OWNER_IDLE_SECS` is drained with the usual handshake, highest ordinal
 first, down to 0. People's sets and the legacy set scale as before.
 
+**Connecting a runner.** `herdr-bridge` (or `herdr-cluster bridge`) does the
+authentication for hc clients: with `--token-file` it reads the token (again
+for every connection) and sends `cluster.authenticate` first; with `--listen`
+it serves a local unix socket (mode 0600) for `HC_SOCKET`, one authenticated
+connection to the cluster per client:
+
+```sh
+herdr-bridge --addr herdr-cluster.herdr:9480 \
+  --token-file /var/run/secrets/herdr/herdr-cluster-workload/token \
+  --listen /run/herdr/hc.sock &
+HC_SOCKET=/run/herdr/hc.sock hc run --bg --json --no-parent --name j-ab12 -- claude ...
+```
+
+`HERDR_WORKLOAD_TOKEN_FILE` stands for `--token-file`. The runner's pod needs
+a projected token with the workload audience (`expirationSeconds` up to 3600),
+a NetworkPolicy allowing it to reach the workload port, and nothing else from
+this repo. The cluster's hc version (`hello.version`) is the oldest of its
+workers' cores; a runner pinned to a version checks it there.
+
 ## Build and test
 
 Linux is the target. On this Windows machine there is no MSVC linker, so build in WSL:

@@ -726,3 +726,71 @@ async fn a_pool_grows_on_demand_to_its_max_and_drains_back_to_zero() {
             .unwrap_or(true));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bridge_serves_a_local_hc_socket_as_the_workload() {
+    use futures::{SinkExt, StreamExt};
+    use herdr_proto::hcwire::{self, LineCodec};
+    let dir = tempfile::tempdir().unwrap();
+    let l = setup(&dir).await;
+    let c = &l.c;
+    let _pa = worker(c, PA_POD).await;
+    let addr = c.workload_addr.unwrap().to_string();
+
+    // What a runner pod runs: the token file the kubelet keeps fresh, and a
+    // socket for HC_SOCKET.
+    let token = dir.path().join("token");
+    std::fs::write(&token, "tok-a\n").unwrap();
+    let sock = dir.path().join("run/hc.sock");
+    let (s2, a2, t2) = (sock.clone(), addr.clone(), token.clone());
+    tokio::spawn(async move { herdr_bridge::serve_unix(&s2, &a2, &t2).await });
+    use std::os::unix::fs::PermissionsExt;
+    let mode = eventually(10, "bridge socket", || {
+        let sock = sock.clone();
+        async move {
+            std::fs::metadata(&sock)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o777)
+        }
+    })
+    .await;
+    assert_eq!(mode, 0o600);
+
+    let connect = || async {
+        let s = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        tokio_util::codec::Framed::new(s, LineCodec::default())
+    };
+    let mut hc = connect().await;
+    let req = hcwire::request(1, "hello", json!({"generation": 1}));
+    hc.send(req).await.unwrap();
+    let h: Value = serde_json::from_slice(&hc.next().await.unwrap().unwrap()).unwrap();
+    assert_eq!(h["result"]["generation"], 1, "{h}");
+    let req = hcwire::request(2, "terminal.run", run("j-1"));
+    hc.send(req).await.unwrap();
+    let r: Value = serde_json::from_slice(&hc.next().await.unwrap().unwrap()).unwrap();
+    assert!(
+        ok(&r)["address"].as_str().unwrap().starts_with(PA_POD),
+        "{r}"
+    );
+    assert!(c
+        .shared
+        .audit
+        .lines()
+        .iter()
+        .any(|a| a["login"] == RUNNER_A && a["method"] == "terminal.run" && a["outcome"] == "ok"));
+
+    // The token is read again for every connection: a token the cluster does
+    // not accept closes the next one without an answer.
+    std::fs::write(&token, "tok-stranger").unwrap();
+    let mut hc = connect().await;
+    let req = hcwire::request(1, "hello", json!({"generation": 1}));
+    let _ = hc.send(req).await;
+    assert!(hc.next().await.is_none());
+
+    // And the one-shot form: an error answer is an error.
+    let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let e = herdr_bridge::authenticate(&mut s, &token)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("not a workload"), "{e}");
+}

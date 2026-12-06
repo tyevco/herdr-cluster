@@ -11,10 +11,12 @@ async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
     let args = match cli.cmd {
-        Some(Command::Bridge { addr, .. }) => {
+        Some(Command::Bridge {
+            addr, token_file, ..
+        }) => {
             // Exit rather than return: dropping the runtime would wait for
             // the blocking stdin read, which cannot be cancelled.
-            let code = match bridge(&addr).await {
+            let code = match bridge(&addr, token_file.as_deref()).await {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("herdr-cluster bridge: {e:#}");
@@ -115,8 +117,8 @@ async fn make_scaler(cfg: &ClusterConfig) -> Option<Arc<dyn herdr_cluster::k8s::
 /// stdin/stdout <-> the cluster's client listener, so hc can dial the cluster
 /// like any machine. The same code as the portable `herdr-bridge` binary that
 /// teammates install (crates/herdr-bridge).
-async fn bridge(addr: &str) -> anyhow::Result<()> {
-    herdr_bridge::run(addr)
+async fn bridge(addr: &str, token_file: Option<&std::path::Path>) -> anyhow::Result<()> {
+    herdr_bridge::run_with(addr, token_file)
         .await
         .map_err(|e| anyhow::anyhow!("{addr}: {e}"))
 }

@@ -28,6 +28,10 @@ pub enum Command {
         /// `host:port` of the client TCP listener, or a unix socket path.
         #[arg(long, env = "HERDR_CLUSTER_CLIENT_ADDR")]
         addr: String,
+        /// A workload's projected ServiceAccount token (re-read per
+        /// connection), presented with `cluster.authenticate` first.
+        #[arg(long, env = "HERDR_WORKLOAD_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
         /// Ignored: the remote shell line hc appends when dialing a machine.
         #[arg(trailing_var_arg = true, hide = true)]
         rest: Vec<String>,
