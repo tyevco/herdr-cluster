@@ -55,18 +55,22 @@ pub struct PodView {
     /// A pool pod's slots (`herdr.dev/sessions-per-pod`): it holds at most
     /// this many live sessions, idle agents included (one job per slot).
     pub slots: Option<u32>,
+    /// Lane 2 holder sessions the pod's heartbeat already counts: they take
+    /// no slot.
+    pub holders: u32,
 }
 
 impl PodView {
     /// Sessions that take a slot: busy ones (an agent idle after its turn
-    /// takes none) plus runs placed but not counted yet.
+    /// takes none; on a pool pod every live one except holders) plus runs
+    /// placed but not counted yet.
     pub fn sessions(&self) -> u32 {
         let pool = self.slots.is_some();
         self.health
             .as_ref()
             .map(|h| {
                 if pool {
-                    h.active_sessions
+                    h.active_sessions.saturating_sub(self.holders)
                 } else {
                     h.busy_sessions.unwrap_or(h.active_sessions)
                 }
@@ -92,6 +96,9 @@ pub struct RunRequest {
     pub owner: Option<String>,
     /// Which pods may take it.
     pub pool: Pool,
+    /// Pods it must not go to (a workload's holder: pods that already hold
+    /// one of its holders).
+    pub avoid: Vec<String>,
 }
 
 /// The pods a run may go to.
@@ -187,7 +194,7 @@ pub fn score(v: &PodView, req: &RunRequest) -> i32 {
 pub fn select_pod(views: &[PodView], req: &RunRequest, cfg: &SchedConfig) -> Option<String> {
     views
         .iter()
-        .filter(|v| req.pool.admits(v) && eligible(v, cfg))
+        .filter(|v| req.pool.admits(v) && !req.avoid.contains(&v.pod) && eligible(v, cfg))
         .max_by(|a, b| {
             score(a, req)
                 .cmp(&score(b, req))
@@ -394,6 +401,7 @@ mod tests {
             owner: None,
             pool: None,
             slots: None,
+            holders: 0,
         }
     }
 
@@ -524,6 +532,7 @@ mod tests {
                 cwd: None,
                 owner: None,
                 pool: Pool::Any,
+                avoid: vec![],
                 repo: Some("app".into())
             }
         ));
@@ -533,6 +542,7 @@ mod tests {
                 cwd: None,
                 owner: None,
                 pool: Pool::Any,
+                avoid: vec![],
                 repo: Some("git@gh:o/app.git".into())
             }
         ));
@@ -542,6 +552,7 @@ mod tests {
                 cwd: None,
                 owner: None,
                 pool: Pool::Any,
+                avoid: vec![],
                 repo: Some("https://github.com/o/app".into())
             }
         ));

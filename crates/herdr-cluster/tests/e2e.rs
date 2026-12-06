@@ -434,6 +434,7 @@ async fn a_reused_name_resolves_to_the_running_terminal() {
             core_created_ms: 0,
             owner: None,
             owner_admin: false,
+            holder: false,
         })
         .unwrap();
     let mut cl = Client::connect(c.client_addr.unwrap()).await;

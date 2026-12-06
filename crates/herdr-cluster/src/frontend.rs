@@ -337,6 +337,28 @@ fn at_capacity(msg: String) -> Reply {
     )
 }
 
+/// A named pod is gone or not connected: `unavailable` with
+/// `data.reason: "offline"`, so a client can tell it from a full cluster
+/// (`"capacity"`) and take the work over elsewhere.
+fn offline(msg: impl Into<String>) -> Reply {
+    Reply::Err(
+        json!({"code": -32000, "message": msg.into(), "data": {"kind": "unavailable", "reason": "offline"}}),
+    )
+}
+
+/// `on` named a pod that is not connected: offline when it is one the
+/// cluster knows (a pod of a known worker StatefulSet, or one with sessions
+/// on record), else `machine_unknown`.
+fn not_connected(shared: &Shared, pod: &str) -> Reply {
+    let known = shared.registry.set_of(pod).is_some()
+        || !shared.store.list_pod(pod).unwrap_or_default().is_empty();
+    if known {
+        offline(format!("worker {pod} is offline"))
+    } else {
+        err("machine_unknown", format!("no worker named {pod}"))
+    }
+}
+
 /// An in-pod client asked for something outside its run tree.
 fn forbidden(msg: impl Into<String>) -> Reply {
     err("forbidden", msg)
@@ -1399,10 +1421,9 @@ async fn resolve(shared: &Shared, addr: &str) -> Result<(String, String), Reply>
         if shared.store.get(addr).ok().flatten().is_some()
             || !shared.store.list_pod(pod).unwrap_or_default().is_empty()
         {
-            return Err(err(
-                "unavailable",
-                format!("worker {pod} is offline; its sessions are orphaned (cluster.resume recovers them)"),
-            ));
+            return Err(offline(format!(
+                "worker {pod} is offline; its sessions are orphaned (cluster.resume recovers them)"
+            )));
         }
         return Err(err("machine_unknown", format!("no worker named {pod}")));
     }
@@ -1504,10 +1525,13 @@ async fn address_call(shared: &Shared, method: &str, mut params: Value) -> Reply
         params["terminal"] = Value::String(local.clone());
     }
     let reply = forward(shared, &pod, method, params).await;
-    if method == "terminal.rm" {
+    if method == "terminal.rm" || method == "terminal.kill" {
         if let Reply::Raw(raw) = &reply {
             if raw.get("error").is_none() {
-                let _ = shared.store.remove(&hcwire::qualify(&pod, &local));
+                shared.registry.holder_gone(&pod, &local);
+                if method == "terminal.rm" {
+                    let _ = shared.store.remove(&hcwire::qualify(&pod, &local));
+                }
             }
         }
     }
@@ -1678,7 +1702,7 @@ async fn on_pod(shared: &Shared, method: &str, mut params: Value, local_docs: bo
                 None => (on.clone(), None),
             };
             if !shared.registry.contains(&pod) {
-                return err("machine_unknown", format!("no worker named {pod}"));
+                return not_connected(shared, &pod);
             }
             let obj = params.as_object_mut().expect("object");
             match rest {
@@ -2021,6 +2045,7 @@ fn run_request(params: &Value) -> RunRequest {
             .map(String::from),
         owner: None,
         pool: Pool::Any,
+        avoid: Vec::new(),
     }
 }
 
@@ -2078,6 +2103,7 @@ fn pool_has(shared: &Shared, pool: &Pool, pod: &str) -> bool {
         owner: set.as_ref().and_then(|s| s.owner.clone()),
         pool: set.as_ref().and_then(|s| s.pool.clone()),
         slots: None,
+        holders: 0,
         set: set.map(|s| s.name),
     };
     pool.admits(&view)
@@ -2325,6 +2351,13 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
         Ok(p) => p,
         Err(r) => return r,
     };
+    // A workload's holder session takes no slot and no quota; anyone else's
+    // label is just a label.
+    let holder_of = match caller {
+        Caller::Workload(w) if is_holder(&params) => Some(w.service_account.as_str()),
+        _ => None,
+    };
+    let user_run = user_run.filter(|_| holder_of.is_none());
     let _placing = match user_run {
         Some(o) => match Placing::claim(shared, &o.login) {
             Ok(p) => Some(p),
@@ -2337,6 +2370,7 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
         parent: from.and_then(Origin::root),
         started_by: who,
         owner: owner.clone(),
+        holder: holder_of.is_some(),
     };
     let origin = from.map(|o| o.pod.as_str());
     // `on` pins a pod. hc's CLI cannot pass a nested `--on k3s/herdr-worker-1`
@@ -2351,6 +2385,7 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
                 .and_then(Value::as_str)
                 .map(String::from)
         });
+    let pinned = on.is_some();
     let reservation = match on {
         Some(on) => {
             let (pod, rest) = match split_address(&on) {
@@ -2361,7 +2396,7 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
                 return forbidden(format!("{pod} is not one of your workers"));
             }
             let Some(r) = shared.registry.reserve_on(&pod) else {
-                return err("machine_unknown", format!("no worker named {pod}"));
+                return not_connected(shared, &pod);
             };
             let obj = params.as_object_mut().expect("object");
             match rest {
@@ -2385,6 +2420,11 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
                     .admit(&RunRequest {
                         owner: owner.as_ref().map(|o| o.login.clone()),
                         pool: pool.clone(),
+                        // A second holder of the workload's goes to a pod
+                        // that has none of its holders yet.
+                        avoid: holder_of
+                            .map(|o| shared.registry.holder_pods(o))
+                            .unwrap_or_default(),
                         ..run_request(&params)
                     })
                     .await
@@ -2396,10 +2436,61 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
         }
     };
     let pod = reservation.pod.clone();
+    if let Some(o) = holder_of {
+        if !shared.registry.claim_holder(&pod, o) {
+            return err(
+                "usage",
+                format!("you already have a holder on {pod}; at most one per pod"),
+            );
+        }
+    }
     // The program, not its arguments: those can hold prompts and secrets.
-    tracing::info!(%pod, program = ?params.pointer("/argv/0"), "placing terminal.run");
+    tracing::info!(%pod, program = ?params.pointer("/argv/0"), holder = holder_of.is_some(), "placing terminal.run");
     tracing::debug!(%pod, argv = ?params.get("argv"), "terminal.run argv");
-    run_on(shared, &pod, params, lineage).await
+    let reply = run_on(shared, &pod, params, lineage).await;
+    let started = match &reply {
+        Reply::Raw(raw) if raw.get("error").is_none() => raw
+            .pointer("/result/address")
+            .and_then(Value::as_str)
+            .map(|a| split_address(a).map_or(a, |(_, l)| l).to_string()),
+        _ => None,
+    };
+    match (holder_of, caller) {
+        (Some(o), _) => {
+            match &started {
+                Some(local) => shared.registry.holder_started(&pod, o, local),
+                None => {
+                    shared.registry.take_holder(&pod, o);
+                }
+            }
+            // A holder takes no slot once it runs.
+            reservation.release();
+        }
+        // The workload's next run pinned to a pod it holds has started: the
+        // holder's work is done.
+        (None, Caller::Workload(w)) if pinned && started.is_some() => {
+            if let Some(h) = shared.registry.take_holder(&pod, &w.service_account) {
+                match upstream::call(shared, &pod, "terminal.kill", json!({"terminal": h})).await {
+                    Ok(_) => tracing::info!(%pod, holder = %h, "pinned run started; holder killed"),
+                    Err(e) => tracing::warn!(%pod, holder = %h, "killing the holder: {e}"),
+                }
+            }
+        }
+        _ => {}
+    }
+    reply
+}
+
+/// The label that marks a workload's holder session.
+pub const HOLDER_LABEL: &str = "herdr.dev/holder";
+
+/// Whether a `terminal.run` asks for a holder (`labels: {"herdr.dev/holder": "true"}`).
+fn is_holder(params: &Value) -> bool {
+    match params.get("labels").and_then(|l| l.get(HOLDER_LABEL)) {
+        Some(Value::String(v)) => v == "true",
+        Some(Value::Bool(b)) => *b,
+        _ => false,
+    }
 }
 
 /// What the cluster records about a new terminal's origin.
@@ -2409,6 +2500,8 @@ struct Lineage {
     parent: Option<String>,
     started_by: Option<String>,
     owner: Option<Owner>,
+    /// A workload's holder session.
+    holder: bool,
 }
 
 /// `terminal.run` on a chosen pod; records the session in the WAL.
@@ -2426,11 +2519,20 @@ async fn run_on(shared: &Shared, pod: &str, mut params: Value, lineage: Lineage)
                 .with_pod(pod, |p| p.repos.clone())
                 .unwrap_or_default();
             let id = hcwire::qualify(pod, &rs.address);
-            let res = agents::record(shared, pod, &rs, &repos).and_then(|_| {
-                shared
-                    .store
-                    .set_lineage(&id, lineage.parent, lineage.started_by, lineage.owner)
-            });
+            let holder = lineage.holder;
+            let res = agents::record(shared, pod, &rs, &repos)
+                .and_then(|_| {
+                    shared
+                        .store
+                        .set_lineage(&id, lineage.parent, lineage.started_by, lineage.owner)
+                })
+                .and_then(|_| {
+                    if holder {
+                        shared.store.set_holder(&id)
+                    } else {
+                        Ok(())
+                    }
+                });
             if let Err(e) = res {
                 tracing::error!("store: {e}");
             }
@@ -3037,19 +3139,17 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
             repo: s.repo_remote.clone(),
             owner: owner.as_ref().map(|o| o.login.clone()),
             pool,
+            avoid: Vec::new(),
         };
         match shared.admission.admit(&req).await {
             Ok(r) => r.pod.clone(),
             Err(e) => return at_capacity(format!("no worker to relocate to: {e}")),
         }
     } else {
-        return err(
-            "unavailable",
-            format!(
-                "worker {} is offline; wait for it to return, or pass allow_relocate: true",
-                s.pod_name
-            ),
-        );
+        return offline(format!(
+            "worker {} is offline; wait for it to return, or pass allow_relocate: true",
+            s.pod_name
+        ));
     };
 
     let relocated = pod != s.pod_name;
@@ -3096,6 +3196,8 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
         parent: s.parent.clone(),
         started_by: s.started_by.clone(),
         owner,
+        // A resumed session is an ordinary one, holder or not before.
+        holder: false,
     };
     let mut reply = run_on(shared, &pod, run.clone(), lineage.clone()).await;
     if let Reply::Raw(raw) = &reply {
@@ -3189,6 +3291,7 @@ mod tests {
             core_created_ms: 0,
             owner: None,
             owner_admin: false,
+            holder: false,
         };
         let t = orphan_terminal(&s);
         for k in [

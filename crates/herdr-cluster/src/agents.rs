@@ -266,9 +266,34 @@ async fn on_message(shared: &Arc<Shared>, pod: &str, conn_id: u64, msg: AgentToC
                 Err(e) => tracing::error!("store task: {e}"),
                 Ok(Ok(())) => {}
             }
+            // Holders: keep those still live; take up any the WAL knows of
+            // (the cluster restarted, or the pod reconnected).
+            let live: Vec<String> = list
+                .iter()
+                .filter(|s| s.state != "finished")
+                .map(|s| s.address.clone())
+                .collect();
+            reg.retain_holders(pod, &live);
+            for row in shared.store.list_pod(pod).unwrap_or_default() {
+                let local = row.session_id.rsplit('/').next().unwrap_or("");
+                if row.holder
+                    && row.state == SessionState::Running
+                    && live.iter().any(|a| a == local)
+                {
+                    if let Some(owner) = &row.owner {
+                        reg.restore_holder(pod, owner, local);
+                    }
+                }
+            }
             reg.update(pod, conn_id, |p| p.sessions = list);
         }
         AgentToCluster::SessionEvent(ev) => {
+            match &ev {
+                SessionEvent::Finished { address, .. } | SessionEvent::Removed { address } => {
+                    reg.holder_gone(pod, address)
+                }
+                SessionEvent::Created(_) => {}
+            }
             let repos = reg.with_pod(pod, |p| p.repos.clone()).unwrap_or_default();
             let owner = reg.owner_of_pod(pod);
             let (shared, pod) = (shared.clone(), pod.to_string());
@@ -405,6 +430,7 @@ pub fn record_in(
             None => default_owner.map(String::from),
         },
         owner_admin: existing.as_ref().is_some_and(|e| e.owner_admin),
+        holder: existing.as_ref().is_some_and(|e| e.holder),
     };
     if existing.as_ref() != Some(&p) {
         b.put(&p)?;
