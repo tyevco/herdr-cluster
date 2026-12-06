@@ -2801,8 +2801,14 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
     let seq = Arc::new(AtomicU64::new(0));
     let mut terminals = Vec::new();
     let mut clients = Vec::new();
-    for pod in &pods {
-        match open_subscription(&shared, pod, &params).await {
+    // Every pod at once: the slowest one sets the wait, not their sum.
+    let opened = futures::future::join_all(pods.iter().map(|pod| {
+        let (shared, params) = (&shared, &params);
+        async move { (pod, open_subscription(shared, pod, params).await) }
+    }))
+    .await;
+    for (pod, r) in opened {
+        match r {
             Ok((mut snapshot, client)) => {
                 if let Some(v) = &visible {
                     snapshot.retain(|t| v(&t["address"]));
