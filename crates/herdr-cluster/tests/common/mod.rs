@@ -19,6 +19,8 @@ use tokio_util::codec::{Framed, FramedParts};
 pub struct MockCore {
     pub addr: String,
     pub terminals: Arc<Mutex<Vec<Value>>>,
+    /// The version it announces in `hello`.
+    pub version: Arc<Mutex<String>>,
     events: broadcast::Sender<Value>,
 }
 
@@ -28,6 +30,7 @@ impl MockCore {
         let core = MockCore {
             addr: l.local_addr().unwrap().to_string(),
             terminals: Arc::new(Mutex::new(Vec::new())),
+            version: Arc::new(Mutex::new("0.1.23".into())),
             events: broadcast::channel(64).0,
         };
         let c = core.clone();
@@ -145,8 +148,9 @@ impl MockCore {
                     match method.as_str() {
                         "hello" => {
                             let framed = p["framed"].as_bool().unwrap_or(false);
+                            let version = self.version.lock().unwrap().clone();
                             let r = json!({"core": {"id": "mock", "name": "mock"}, "features": ["framed"], "framed": framed,
-                                           "generation": 1, "methods": [], "version": "0.1.23"});
+                                           "generation": 1, "methods": [], "version": version});
                             line.send(hcwire::response(id, r)).await.unwrap();
                             if framed {
                                 let parts = line.into_parts();

@@ -357,6 +357,12 @@ belong to their login, and it reaches nothing else:
 | allowed, own sessions only | `terminal.run` (placed within its pools), `terminal.get/read/send/keys/wait/interrupt/kill/rm/label`, `terminal.list`, `events.subscribe`, `cluster.resume` (same pod, no `allow_relocate`) |
 | allowed, its pools' pods only | `machine.exec`, `file.read/write/edit`, with `on: <pod>` (required) |
 | views of its own | `hello`, `server.status`, `machine.list`, `cluster.status` (its pools, sessions, queue, quota), `templates.list`, `rpc.discover` |
+
+`cluster.status` for a workload also lists each of its pools as its connected
+pods stand: `pools: [{"name", "core_version", "pods", "slots_used",
+"slots_total"}]`, where `core_version` is the oldest core among the pool's
+connected pods (`null` until one has been heard from), and the slots are their
+`sessions-per-pod` summed (used: sessions plus placements not counted yet).
 | refused (`forbidden`) | `terminal.attach` (no human steering), `terminal.keep`, `terminal.put*`, `doc.*`, `cluster.admission`, relocation, `machine.add/rm/...`, `server.stop/restart`, anything of another owner's |
 
 * **Placement:** within its pools only; a pin (`on`, `herdr-cluster/on`) to any
@@ -406,8 +412,11 @@ HC_SOCKET=/run/herdr/hc.sock hc run --bg --json --no-parent --name j-ab12 -- cla
 `HERDR_WORKLOAD_TOKEN_FILE` stands for `--token-file`. The runner's pod needs
 a projected token with the workload audience (`expirationSeconds` up to 3600),
 a NetworkPolicy allowing it to reach the workload port, and nothing else from
-this repo. The cluster's hc version (`hello.version`) is the oldest of its
-workers' cores; a runner pinned to a version checks it there.
+this repo. A workload's `hello.version` is the oldest core among **its own
+pools'** connected pods (hc 0.1.23's while none is; `--core-version` still
+wins), not the cluster-wide oldest, so a lane 1 pod on an older core never
+blocks a pinned runner; a runner pinned to a version checks it there, or per
+pool in `cluster.status` `pools[].core_version`.
 
 ## Build and test
 
@@ -535,7 +544,8 @@ old link timed out. The scheduler trusts telemetry only from verified pods.
 
 **Version and features** reported to clients come from the workers' cores:
 the oldest version among them (or `--core-version`, env `HERDR_CORE_VERSION`),
-and only the features every one of them announces.
+and only the features every one of them announces. A workload (lane 2) is told
+the oldest among its own pools' pods instead.
 
 **Limits** (so one client or pod cannot exhaust the control plane):
 
