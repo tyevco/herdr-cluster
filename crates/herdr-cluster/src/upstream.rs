@@ -11,11 +11,13 @@ use tokio_util::codec::Framed;
 
 use crate::Shared;
 
+/// `pod` is not connected: `unavailable`, reason `offline`.
 fn unavailable(pod: &str) -> RpcError {
+    let message = format!("worker {pod} is not connected");
     RpcError::Remote {
         kind: "unavailable".into(),
-        message: format!("worker {pod} is not connected"),
-        error: Value::Null,
+        error: json!({"code": -32000, "message": message, "data": {"kind": "unavailable", "reason": "offline"}}),
+        message,
     }
 }
 

@@ -24,6 +24,7 @@ const PA_POD: &str = "herdr-worker-pool-a-0";
 const PA1_POD: &str = "herdr-worker-pool-a-1";
 const PB_POD: &str = "herdr-worker-pool-b-0";
 const RUNNER_A: &str = "system:serviceaccount:agents:runner-a";
+const RUNNER_B: &str = "system:serviceaccount:agents:runner-b";
 /// The legacy set's (the admin's pool).
 const L_POD: &str = "herdr-worker-0";
 
@@ -870,4 +871,283 @@ async fn a_workload_is_told_its_own_pools_core_version() {
     let mut wb = workload(c, "tok-b").await;
     let h = ok(&wb.call("hello", json!({"generation": 1})).await).clone();
     assert_eq!(h["version"], pinned, "{h}");
+}
+
+/// A holder session: a run with `herdr.dev/holder=true`.
+fn holder(name: &str) -> Value {
+    let mut p = run(name);
+    p["labels"]["herdr.dev/holder"] = json!("true");
+    p
+}
+
+/// `addr`'s state on its mock core (`live` / `finished`).
+fn core_state(w: &Worker, addr: &str) -> String {
+    let local = addr.rsplit('/').next().unwrap();
+    w.core
+        .terminals
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t["address"] == local)
+        .map(|t| t["state"].as_str().unwrap().to_string())
+        .unwrap_or_default()
+}
+
+/// Wait until `pod`'s heartbeat counts `n` holders (so they take no slot).
+async fn holders_counted(c: &herdr_cluster::Running, pod: &str, n: u32) {
+    let shared = c.shared.clone();
+    eventually(10, "holders counted", || {
+        let shared = shared.clone();
+        async move {
+            shared
+                .registry
+                .views()
+                .iter()
+                .any(|v| v.pod == pod && v.holders == n)
+                .then_some(())
+        }
+    })
+    .await;
+}
+
+async fn holder_finished(w: &Worker, addr: &str) {
+    eventually(10, "holder killed", || async {
+        (core_state(w, addr) == "finished").then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holder_takes_no_quota_and_goes_when_its_pinned_run_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = setup(&dir).await;
+    let c = &l.c;
+    // pool-b: 1 replica x 1 slot, so a quota of 1.
+    let pb = worker(c, PB_POD).await;
+    let mut wb = workload(c, "tok-b").await;
+
+    let r = wb.call("terminal.run", holder("h-1")).await;
+    let h1 = ok(&r)["address"].as_str().unwrap().to_string();
+    assert!(h1.starts_with(&format!("{PB_POD}/")), "{r}");
+    assert!(c.shared.store.get(&h1).unwrap().unwrap().holder);
+
+    // One holder per pod per workload.
+    let mut second = holder("h-2");
+    second["on"] = json!(PB_POD);
+    let r = wb.call("terminal.run", second.clone()).await;
+    assert_eq!(kind(&r), "usage", "{r}");
+
+    // The holder took none of the quota: the pinned run starts, and the
+    // cluster kills the holder.
+    let mut job = run("j-1");
+    job["on"] = json!(PB_POD);
+    let r = wb.call("terminal.run", job).await;
+    let j1 = ok(&r)["address"].as_str().unwrap().to_string();
+    assert!(j1.starts_with(&format!("{PB_POD}/")), "{r}");
+    holder_finished(&pb, &h1).await;
+    assert_eq!(core_state(&pb, &j1), "live");
+    assert!(c.shared.registry.holder_pods(RUNNER_B).is_empty());
+
+    // Its holder gone, the workload may hold the pod again; the runner may
+    // also end a holder itself, which frees the pod for the next one.
+    let r = wb.call("terminal.run", second.clone()).await;
+    let h2 = ok(&r)["address"].as_str().unwrap().to_string();
+    assert_eq!(c.shared.registry.holder_pods(RUNNER_B), [PB_POD]);
+    ok(&wb.call("terminal.kill", json!({"terminal": h2})).await);
+    assert!(c.shared.registry.holder_pods(RUNNER_B).is_empty());
+    second["name"] = json!("h-3");
+    ok(&wb.call("terminal.run", second).await);
+
+    // The pinned job holds the quota; the new holder does not.
+    let r = wb.call("terminal.run", run("j-2")).await;
+    assert_eq!(kind(&r), "quota", "{r}");
+    assert_eq!(c.shared.registry.holder_pods(RUNNER_B), [PB_POD]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holder_takes_no_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = setup(&dir).await;
+    let c = &l.c;
+    // pool-a: 1 slot a pod, one pod up.
+    let pa = worker(c, PA_POD).await;
+    let mut wa = workload(c, "tok-a").await;
+    let r = wa.call("terminal.run", holder("h-1")).await;
+    let h1 = ok(&r)["address"].as_str().unwrap().to_string();
+    assert!(h1.starts_with(&format!("{PA_POD}/")), "{r}");
+    holders_counted(c, PA_POD, 1).await;
+
+    // The pod's one slot is still free: a scheduled run lands there, and
+    // (not pinned) leaves the holder running.
+    let r = wa.call("terminal.run", run("j-1")).await;
+    assert!(
+        ok(&r)["address"].as_str().unwrap().starts_with(PA_POD),
+        "{r}"
+    );
+    assert_eq!(core_state(&pa, &h1), "live");
+    // Now the slot is taken.
+    let r = wa.call("terminal.run", run("j-2")).await;
+    assert_eq!(kind(&r), "unavailable", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "capacity", "{r}");
+    // Once the placement grace is over, the job is the only slot used.
+    let shared = c.shared.clone();
+    eventually(10, "one slot used", || {
+        let shared = shared.clone();
+        async move {
+            shared
+                .registry
+                .views()
+                .iter()
+                .any(|v| v.pod == PA_POD && v.pending == 0 && v.sessions() == 1)
+                .then_some(())
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_holder_label_from_people_is_only_a_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = setup(&dir).await;
+    let c = &l.c;
+    let a = worker(c, A_POD).await;
+    let _lg = worker(c, L_POD).await;
+    let mut alice = person(c, ALICE).await;
+    let mut carol = person(c, CAROL).await;
+    for (cl, pod, who) in [
+        (&mut alice, A_POD, "alice@example.com"),
+        (&mut carol, L_POD, "carol@example.com"),
+    ] {
+        let r = cl
+            .call(
+                "terminal.run",
+                json!({"argv": ["bash"], "labels": {"herdr.dev/holder": "true"}}),
+            )
+            .await;
+        let h = ok(&r)["address"].as_str().unwrap().to_string();
+        assert!(h.starts_with(&format!("{pod}/")), "{r}");
+        assert!(!c.shared.store.get(&h).unwrap().unwrap().holder, "{who}");
+        assert!(c.shared.registry.holder_pods(who).is_empty(), "{who}");
+        // It counts like any session.
+        if who == "alice@example.com" {
+            assert_eq!(c.shared.store.live_owned(who).unwrap(), 1);
+        }
+        // A pinned run of theirs kills nothing.
+        let r = cl
+            .call("terminal.run", json!({"argv": ["bash"], "on": pod}))
+            .await;
+        ok(&r);
+        if who == "alice@example.com" {
+            assert_eq!(core_state(&a, &h), "live");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holder_starts_a_pool_from_zero() {
+    use herdr_cluster::k8s::{MemScaler, ScaleConfig, Scaler};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let scaler = Arc::new(MemScaler::new(1));
+    for s in [
+        "herdr-worker-alice",
+        "herdr-worker-pool-a",
+        "herdr-worker-pool-b",
+        "herdr-worker-pool-z",
+    ] {
+        scaler.put(s, 0);
+    }
+    let sc = ScaleConfig {
+        namespace: "herdr".into(),
+        statefulset: "herdr-worker".into(),
+        min_replicas: 1,
+        max_replicas: 4,
+        cooldown: Duration::from_secs(30),
+        scale_down_every: Duration::from_secs(3600),
+        scale_down_mem: 0.35,
+        drain_grace: Duration::from_millis(200),
+        owner_idle: Duration::ZERO,
+    };
+    let l = setup_with(&dir, Some((scaler.clone() as Arc<dyn Scaler>, sc))).await;
+    let c = &l.c;
+    let wl = c.workload_addr.unwrap();
+
+    // No pod yet: the holder waits while the pool grows to 1.
+    let first = tokio::spawn(async move {
+        let (mut w, _) = Client::connect_workload(wl, "tok-a").await;
+        let r = w.call("terminal.run", holder("h-1")).await;
+        (w, r)
+    });
+    let s = scaler.clone();
+    eventually(10, "pool-a at 1", || {
+        let s = s.clone();
+        async move { (s.get("herdr-worker-pool-a") == 1).then_some(()) }
+    })
+    .await;
+    let pa = worker(c, PA_POD).await;
+    let (mut wa, r) = first.await.unwrap();
+    let h1 = ok(&r)["address"].as_str().unwrap().to_string();
+    assert!(h1.starts_with(&format!("{PA_POD}/")), "{r}");
+
+    // The prepared job goes onto the pod the holder kept; the holder goes.
+    let mut job = run("j-1");
+    job["on"] = json!(PA_POD);
+    ok(&wa.call("terminal.run", job).await);
+    holder_finished(&pa, &h1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gone_pod_is_offline_and_a_full_pool_is_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = setup(&dir).await;
+    let c = &l.c;
+    let pa = worker(c, PA_POD).await;
+    let mut wa = workload(c, "tok-a").await;
+    let j1 = ok(&wa.call("terminal.run", run("j-1")).await)["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The pod goes away.
+    pa._task.abort();
+    let shared = c.shared.clone();
+    eventually(10, "pod gone", || {
+        let shared = shared.clone();
+        async move { (!shared.registry.contains(PA_POD)).then_some(()) }
+    })
+    .await;
+
+    let offline = |r: &Value| {
+        assert_eq!(kind(r), "unavailable", "{r}");
+        assert_eq!(r["error"]["data"]["reason"], "offline", "{r}");
+    };
+    // The pod that went, and a pool pod never connected, by name.
+    for pod in [PA_POD, PA1_POD] {
+        offline(
+            &wa.call("machine.exec", json!({"argv": ["true"], "on": pod}))
+                .await,
+        );
+        offline(
+            &wa.call("file.read", json!({"path": "/etc/hostname", "on": pod}))
+                .await,
+        );
+        offline(
+            &wa.call("terminal.run", json!({"argv": ["bash"], "on": pod}))
+                .await,
+        );
+    }
+    // Calls on a terminal whose pod is gone, by address and by name.
+    for t in [j1.as_str(), "j-1"] {
+        offline(&wa.call("terminal.read", json!({"terminal": t})).await);
+        offline(
+            &wa.call("terminal.send", json!({"terminal": t, "text": "x"}))
+                .await,
+        );
+    }
+    offline(&wa.call("cluster.resume", json!({"terminal": j1})).await);
+
+    // No pod has room (none is up): capacity, not offline.
+    let r = wa.call("terminal.run", run("j-2")).await;
+    assert_eq!(kind(&r), "unavailable", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "capacity", "{r}");
 }

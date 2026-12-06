@@ -53,6 +53,10 @@ pub struct PersistedSession {
     /// stopped by a closed admission).
     #[serde(default)]
     pub owner_admin: bool,
+    /// A lane 2 holder session (`herdr.dev/holder=true` from its workload):
+    /// it takes no quota.
+    #[serde(default)]
+    pub holder: bool,
 }
 
 /// Whose a new session is.
@@ -327,13 +331,33 @@ impl Store {
         Ok(out)
     }
 
-    /// Running sessions owned by `login`.
+    /// Running sessions owned by `login`, holders not counted.
     pub fn live_owned(&self, login: &str) -> Result<usize> {
         Ok(self
             .list()?
             .into_iter()
-            .filter(|s| s.state == SessionState::Running && s.owner.as_deref() == Some(login))
+            .filter(|s| {
+                s.state == SessionState::Running && !s.holder && s.owner.as_deref() == Some(login)
+            })
             .count())
+    }
+
+    /// Mark `id` as a holder session.
+    pub fn set_holder(&self, id: &str) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(SESSIONS)?;
+            let cur: Option<PersistedSession> = match t.get(id)? {
+                Some(v) => Some(rmp_serde::from_slice(v.value())?),
+                None => None,
+            };
+            if let Some(mut s) = cur {
+                s.holder = true;
+                t.insert(id, rmp_serde::to_vec_named(&s)?.as_slice())?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn list_pod(&self, pod: &str) -> Result<Vec<PersistedSession>> {
@@ -512,6 +536,7 @@ mod tests {
             core_created_ms: 0,
             owner: None,
             owner_admin: false,
+            holder: false,
         }
     }
 

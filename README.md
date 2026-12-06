@@ -130,6 +130,17 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
   `__herdr_cluster/` are the cluster's own and refused to `doc.set`.
 * A core dialing in (`hello.calls_you = "k3s"`) gets `k3s/pod/tN` addresses. hc
   does not re-prefix addresses that already contain a `/`.
+* **Why `unavailable`:** `data.reason` says, where the cluster knows:
+  * `"offline"`: a pod the call names is gone or not connected. That is
+    `on: <pod>` for `machine.exec`, `file.*` and a pinned `terminal.run`
+    (a pod of a known worker StatefulSet, or one with sessions on record;
+    any other name stays `machine_unknown`), a terminal call or
+    `cluster.resume` (without `allow_relocate`) on a terminal whose pod is
+    gone, and a pod that drops while a call is being routed to it.
+  * `"capacity"`: no eligible pod within the admission timeout.
+  * no `reason`: the worker StatefulSets are not listed yet (starting, or no
+    Kubernetes), a connected pod did not answer a lookup in time, or no worker
+    is connected at all (`templates.list`, `rpc.discover`).
 
 Sessions on a lost pod (connection drop or 6 s without a heartbeat) are marked
 `Orphaned`. When the pod's agent returns, the next sync marks the sessions still
@@ -375,6 +386,21 @@ connected pods (`null` until one has been heard from), and the slots are their
   pools' slots, the sum over its sets of `herdr.dev/max-replicas` x
   `herdr.dev/sessions-per-pod` (default 1 x 1); past that `data.kind:
   "quota"`. Raise `sessions-per-pod` for helpers.
+* **Holders:** a workload may start a terminal with the label
+  `herdr.dev/holder: "true"` at `terminal.run` to get a pool pod before its
+  job is ready (for example, to prepare a checkout there). A holder takes no
+  slot and no quota, and is placed like any run (so it can grow a pool from
+  0). A workload has at most one live holder per pod: a second on the same
+  pod (pinned there) is `usage`, and a scheduled one goes to a pod without
+  one. When the same workload's next non-holder `terminal.run` pinned (`on`)
+  to that pod starts, the cluster kills the holder; the runner may also kill
+  it itself. The label from a person (user or admin) is only a label: their
+  terminal counts as any other. Holders obey every other workload rule (own
+  pools only). A live holder keeps its pod from scaling down. The cluster
+  remembers holders in the WAL (`PersistedSession.holder`) across restarts.
+  Until the pod's next heartbeat after a holder starts, the holder is not yet
+  in the pod's count, so nothing is subtracted for it.
+  A resumed holder (`cluster.resume`) comes back as an ordinary session.
 * **started-by** is always the workload (`ns/sa <system:serviceaccount:ns:sa>`,
   also `HERDR_STARTED_BY`); a label or variable it sends is dropped. Who asked
   for a job is the runner's own audit.
@@ -382,7 +408,10 @@ connected pods (`null` until one has been heard from), and the slots are their
   `data.kind: "unavailable"` with `data.reason: "capacity"` ("cluster at
   capacity"), so a runner can tell it from a worker being offline and requeue;
   `quota`, `closed` (an admin's `cluster.admission {"open": false}` stops
-  workloads too) and `unavailable` are backpressure as well.
+  workloads too) and `unavailable` are backpressure as well. A pod the call
+  names that is gone answers `unavailable` with `data.reason: "offline"`
+  (see "Why `unavailable`" above): take the job over elsewhere rather than
+  requeue for that pod.
 * **Audit:** its lines carry `login` = the ServiceAccount, `role:
   "workload"`, and `pool` (the pool of the pod reached, or its pools); refused
   connections log `cluster.authenticate` with `unauthenticated`. Never the token.

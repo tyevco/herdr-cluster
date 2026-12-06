@@ -37,6 +37,9 @@ pub struct PodEntry {
     pub core_features: Option<Vec<String>>,
     /// Expiry instants of pending placements.
     pending: Vec<Instant>,
+    /// Lane 2 holder sessions on this pod, by workload (ServiceAccount
+    /// username): at most one each. They take no slot.
+    holders: BTreeMap<String, Holder>,
     /// Aborts the connection task.
     pub abort: Option<tokio::task::AbortHandle>,
 }
@@ -66,8 +69,21 @@ impl PodEntry {
             core_version: None,
             core_features: None,
             pending: Vec::new(),
+            holders: BTreeMap::new(),
             abort: None,
         }
+    }
+
+    /// Holders the pod's heartbeat counts by now: those started before its
+    /// last heartbeat (an earlier one cannot have seen them yet).
+    fn counted_holders(&self) -> u32 {
+        let Some(beat) = self.last_heartbeat else {
+            return 0;
+        };
+        self.holders
+            .values()
+            .filter(|h| h.address.is_some() && h.since < beat)
+            .count() as u32
     }
 
     fn view(
@@ -99,8 +115,19 @@ impl PodEntry {
             repos: self.repos.clone(),
             draining: self.drain != DrainState::Active,
             pending: self.pending.iter().filter(|e| **e > now).count() as u32,
+            holders: self.counted_holders(),
         }
     }
+}
+
+/// A workload's holder session on a pod (label `herdr.dev/holder=true` at
+/// `terminal.run`): keeps the pod for the workload without taking a slot or
+/// quota, until its next pinned run there starts.
+#[derive(Debug, Clone)]
+struct Holder {
+    /// Its local address (`t3`); `None` while it is being started.
+    address: Option<String>,
+    since: Instant,
 }
 
 /// A lane 2 pool as its connected pods stand (`cluster.status` `pools`).
@@ -124,6 +151,20 @@ pub struct Reservation {
     pub pod: String,
     registry: Arc<Registry>,
     slot: Instant,
+}
+
+impl Reservation {
+    /// Give the slot back at once, with no grace: for a holder, which takes
+    /// no slot once it runs.
+    pub fn release(self) {
+        let mut pods = self.registry.pods.write().expect("registry lock");
+        if let Some(p) = pods.get_mut(&self.pod) {
+            p.pending.retain(|e| *e != self.slot);
+        }
+        drop(pods);
+        self.registry.bump();
+        // Drop finds no entry left to extend.
+    }
 }
 
 impl Drop for Reservation {
@@ -635,6 +676,107 @@ impl Registry {
             registry: self.me.upgrade()?,
             slot,
         })
+    }
+
+    /// Claim `pod`'s holder for `owner` while one is started there; false
+    /// when the workload already has one on that pod (or the pod is gone).
+    pub fn claim_holder(&self, pod: &str, owner: &str) -> bool {
+        let mut pods = self.pods.write().expect("registry lock");
+        let Some(p) = pods.get_mut(pod) else {
+            return false;
+        };
+        if p.holders.contains_key(owner) {
+            return false;
+        }
+        p.holders.insert(
+            owner.to_string(),
+            Holder {
+                address: None,
+                since: Instant::now(),
+            },
+        );
+        true
+    }
+
+    /// The claimed holder started as `address` (`t3`).
+    pub fn holder_started(&self, pod: &str, owner: &str, address: &str) {
+        if let Some(h) = self
+            .pods
+            .write()
+            .expect("registry lock")
+            .get_mut(pod)
+            .and_then(|p| p.holders.get_mut(owner))
+        {
+            h.address = Some(address.to_string());
+            h.since = Instant::now();
+        }
+    }
+
+    /// Record a holder found on record (the cluster restarted, or the pod
+    /// reconnected).
+    pub fn restore_holder(&self, pod: &str, owner: &str, address: &str) {
+        if let Some(p) = self.pods.write().expect("registry lock").get_mut(pod) {
+            p.holders
+                .entry(owner.to_string())
+                .or_insert_with(|| Holder {
+                    address: Some(address.to_string()),
+                    since: Instant::now(),
+                });
+        }
+    }
+
+    /// Forget `owner`'s holder on `pod`; returns its address if it had started.
+    pub fn take_holder(&self, pod: &str, owner: &str) -> Option<String> {
+        let h = self
+            .pods
+            .write()
+            .expect("registry lock")
+            .get_mut(pod)?
+            .holders
+            .remove(owner);
+        self.bump();
+        h?.address
+    }
+
+    /// The terminal `pod/address` ended or was removed: if it was a holder,
+    /// forget it.
+    pub fn holder_gone(&self, pod: &str, address: &str) {
+        let removed = self
+            .pods
+            .write()
+            .expect("registry lock")
+            .get_mut(pod)
+            .map(|p| {
+                let n = p.holders.len();
+                p.holders
+                    .retain(|_, h| h.address.as_deref() != Some(address));
+                n != p.holders.len()
+            })
+            .unwrap_or(false);
+        if removed {
+            self.bump();
+        }
+    }
+
+    /// Keep only the holders on `pod` whose terminal is in `live`.
+    pub fn retain_holders(&self, pod: &str, live: &[String]) {
+        if let Some(p) = self.pods.write().expect("registry lock").get_mut(pod) {
+            p.holders.retain(|_, h| match &h.address {
+                Some(a) => live.contains(a),
+                None => true,
+            });
+        }
+    }
+
+    /// Pods where `owner` has a holder.
+    pub fn holder_pods(&self, owner: &str) -> Vec<String> {
+        self.pods
+            .read()
+            .expect("registry lock")
+            .values()
+            .filter(|p| p.holders.contains_key(owner))
+            .map(|p| p.pod.clone())
+            .collect()
     }
 
     /// Pods silent for longer than `after` (connected but no heartbeat counts from connect time).
