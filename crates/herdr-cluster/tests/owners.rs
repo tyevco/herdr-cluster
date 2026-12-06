@@ -312,11 +312,29 @@ async fn users_reach_only_their_own_sessions() {
     assert!(lines.iter().any(|l| l["login"] == "carol@example.com"
         && l["role"] == "admin"
         && l["outcome"] == "ok"));
-    let text = serde_json::to_string(&lines).unwrap();
-    assert!(
-        !text.contains("Mallory") && !text.contains("claude"),
-        "{text}"
+    // What tells polling sources apart: the connection, and the request's
+    // shape (argv[0] only, parameter names, never their values).
+    let run = lines
+        .iter()
+        .find(|l| l["login"] == "alice@example.com" && l["method"] == "terminal.run")
+        .unwrap();
+    assert_eq!(run["shape"]["argv0"], "claude", "{run}");
+    assert_eq!(
+        run["shape"]["keys"],
+        json!(["argv", "env", "labels", "name"]),
+        "{run}"
     );
+    let conn_of = |login: &str| {
+        lines
+            .iter()
+            .find(|l| l["login"] == login)
+            .map(|l| l["conn"].clone())
+            .unwrap()
+    };
+    assert!(conn_of("alice@example.com").is_u64());
+    assert_ne!(conn_of("alice@example.com"), conn_of("bob@example.com"));
+    let text = serde_json::to_string(&lines).unwrap();
+    assert!(!text.contains("Mallory"), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
