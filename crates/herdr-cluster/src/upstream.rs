@@ -1,13 +1,16 @@
 //! Talking to a worker's herdr-core through its agent (yamux `ProxyUds` streams).
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use futures::{SinkExt, StreamExt};
-use herdr_proto::coreclient::{hello_framed, LineClient, RpcError};
+use bytes::BytesMut;
+use futures::StreamExt;
+use herdr_proto::coreclient::{hello_framed_then, LineClient, RpcError};
 use herdr_proto::hcwire::{self, Frame, FrameCodec, RPC_CHANNEL};
 use herdr_proto::{MuxStream, StreamHeader};
 use serde_json::{json, Value};
-use tokio_util::codec::Framed;
+use tokio_util::codec::{Encoder, Framed};
 
 use crate::Shared;
 
@@ -29,18 +32,11 @@ pub async fn open(shared: &Shared, pod: &str) -> Result<MuxStream, RpcError> {
     Ok(opener.open_with(&StreamHeader::ProxyUds).await?)
 }
 
-/// A line-mode client to `pod`'s core, after `hello`.
-pub async fn line_client(shared: &Shared, pod: &str) -> Result<LineClient<MuxStream>, RpcError> {
-    let s = open(shared, pod).await?;
-    let mut c = LineClient::new(s);
-    let hello = tokio::time::timeout(Duration::from_secs(10), c.hello())
-        .await
-        .map_err(|_| {
-            RpcError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "hello timed out",
-            ))
-        })??;
+/// How long a core may take to answer `hello`.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Remember what `pod`'s core said about itself in `hello`.
+fn note_hello(shared: &Shared, pod: &str, hello: &Value) {
     let version = hello
         .get("version")
         .and_then(Value::as_str)
@@ -52,7 +48,153 @@ pub async fn line_client(shared: &Shared, pod: &str) -> Result<LineClient<MuxStr
             .collect()
     });
     shared.registry.note_core(pod, version, features);
+}
+
+/// A line-mode client to `pod`'s core, after `hello`.
+pub async fn line_client(shared: &Shared, pod: &str) -> Result<LineClient<MuxStream>, RpcError> {
+    let s = open(shared, pod).await?;
+    let mut c = LineClient::new(s);
+    let hello = tokio::time::timeout(HELLO_TIMEOUT, c.hello())
+        .await
+        .map_err(|_| {
+            RpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "hello timed out",
+            ))
+        })??;
+    note_hello(shared, pod, &hello);
     Ok(c)
+}
+
+/// A fresh line-mode client to `pod`'s core with `method` issued in the same
+/// write as `hello`: one round trip to the worker instead of two. Returns
+/// the client (still usable, e.g. to follow a subscription) and the raw
+/// response.
+pub async fn line_call(
+    shared: &Shared,
+    pod: &str,
+    method: &str,
+    params: Value,
+) -> Result<(LineClient<MuxStream>, Value), RpcError> {
+    let s = open(shared, pod).await?;
+    let mut c = LineClient::new(s);
+    let (hello, raw) = c.hello_then_raw(method, params, HELLO_TIMEOUT).await?;
+    note_hello(shared, pod, &hello);
+    Ok((c, raw))
+}
+
+/// Idle line clients kept per pod.
+pub const POOL_PER_POD: usize = 4;
+/// How long a pooled line client may sit idle.
+pub const POOL_IDLE: Duration = Duration::from_secs(30);
+
+struct Idle {
+    conn_id: u64,
+    since: Instant,
+    client: LineClient<MuxStream>,
+}
+
+/// Line clients to the workers' cores, already past `hello`, kept between
+/// calls so a call costs no stream setup and no `hello`. A client carries
+/// no caller state: everything about a caller (`caller`, `parent`, ...) is
+/// in each request's params, and nothing that leaves state on a connection
+/// (subscriptions, transfers, timed-out calls) ever comes back here.
+#[derive(Default)]
+pub struct LinePool {
+    idle: Mutex<HashMap<String, Vec<Idle>>>,
+}
+
+impl LinePool {
+    /// An idle client to `pod` on its current agent link, if one is alive.
+    fn take(&self, pod: &str, conn_id: u64) -> Option<LineClient<MuxStream>> {
+        let mut idle = self.idle.lock().expect("line pool");
+        let list = idle.get_mut(pod)?;
+        while let Some(mut i) = list.pop() {
+            if i.conn_id == conn_id && i.since.elapsed() < POOL_IDLE && !i.client.is_stale() {
+                return Some(i.client);
+            }
+        }
+        None
+    }
+
+    /// Keep `client` (it just finished a call cleanly) unless the pod has
+    /// enough idle ones.
+    fn put(&self, pod: &str, conn_id: u64, client: LineClient<MuxStream>) {
+        let mut idle = self.idle.lock().expect("line pool");
+        let list = idle.entry(pod.to_string()).or_default();
+        list.retain(|i| i.conn_id == conn_id);
+        if list.len() < POOL_PER_POD {
+            list.push(Idle {
+                conn_id,
+                since: Instant::now(),
+                client,
+            });
+        }
+    }
+
+    /// Drop clients idle too long, or to pods no longer connected.
+    pub fn sweep(&self, current: impl Fn(&str) -> Option<u64>) {
+        let mut idle = self.idle.lock().expect("line pool");
+        idle.retain(|pod, list| {
+            let cid = current(pod);
+            list.retain(|i| Some(i.conn_id) == cid && i.since.elapsed() < POOL_IDLE);
+            !list.is_empty()
+        });
+    }
+
+    /// Idle clients held for `pod`.
+    pub fn idle_count(&self, pod: &str) -> usize {
+        self.idle
+            .lock()
+            .expect("line pool")
+            .get(pod)
+            .map_or(0, Vec::len)
+    }
+}
+
+/// Methods safe to send again on a fresh connection when a pooled one broke
+/// under them: they change nothing.
+fn retry_safe(method: &str) -> bool {
+    matches!(
+        method,
+        "terminal.list"
+            | "terminal.get"
+            | "terminal.read"
+            | "server.status"
+            | "machine.list"
+            | "templates.list"
+            | "rpc.discover"
+            | "file.read"
+    )
+}
+
+/// One call through a pooled client to `pod`, or a fresh one.
+async fn pooled_call(
+    shared: &Shared,
+    pod: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let conn_id = shared.registry.with_pod(pod, |p| p.conn_id);
+    if let Some(cid) = conn_id {
+        if let Some(mut c) = shared.lines.take(pod, cid) {
+            match c.call_raw(method, params.clone()).await {
+                Ok(raw) => {
+                    shared.lines.put(pod, cid, c);
+                    return Ok(raw);
+                }
+                Err(e) if !retry_safe(method) => return Err(e),
+                Err(e) => {
+                    tracing::debug!(%pod, %method, "pooled client broke ({e}); retrying fresh")
+                }
+            }
+        }
+    }
+    let (c, raw) = line_call(shared, pod, method, params).await?;
+    if let Some(cid) = conn_id {
+        shared.lines.put(pod, cid, c);
+    }
+    Ok(raw)
 }
 
 /// How long an ordinary call to a worker may take.
@@ -97,16 +239,19 @@ pub async fn call_raw(
     params: Value,
 ) -> Result<Value, RpcError> {
     let limit = timeout_for(method, &params);
-    let call = async {
-        let mut c = line_client(shared, pod).await?;
-        c.call_raw(method, params).await
-    };
-    match limit {
+    let call = pooled_call(shared, pod, method, params);
+    let r = match limit {
         Some(d) => tokio::time::timeout(d, call)
             .await
             .unwrap_or_else(|_| Err(timed_out(pod, method))),
         None => call.await,
+    };
+    if !retry_safe(method) {
+        // It may have changed the pod's terminals: a cached list from
+        // before now must not answer `terminal.list`.
+        shared.registry.mark_list_dirty(pod);
     }
+    r
 }
 
 /// One request; `Ok(result)` or the core's error.
@@ -129,10 +274,11 @@ pub async fn framed_call(
 ) -> Result<(Framed<MuxStream, FrameCodec>, Value), RpcError> {
     let call = async {
         let mut s = open(shared, pod).await?;
-        hello_framed(&mut s, json!({})).await?;
+        // The request rides in the same write as `hello`.
+        let mut first = BytesMut::new();
+        FrameCodec.encode(Frame::rpc(&hcwire::request(1, method, params)), &mut first)?;
+        hello_framed_then(&mut s, json!({}), &first).await?;
         let mut f = Framed::new(s, FrameCodec);
-        f.send(Frame::rpc(&hcwire::request(1, method, params)))
-            .await?;
         loop {
             let fr = f.next().await.ok_or(RpcError::Closed)??;
             if fr.channel != RPC_CHANNEL {

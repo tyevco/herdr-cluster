@@ -10,6 +10,23 @@ use tokio::sync::{mpsc, watch};
 
 use crate::scheduler::{select_pod, PodView, RunRequest, SchedConfig};
 
+/// A pod's terminal list (`terminal.list {all: true}` on its core) as its
+/// agent's heartbeats report it.
+#[derive(Debug, Clone)]
+pub struct TerminalCache {
+    pub hash: u64,
+    pub list: Arc<Vec<serde_json::Value>>,
+    /// When the poll behind the newest heartbeat vouching for it started.
+    pub polled_at: Instant,
+}
+
+/// How old a cached terminal list may be before `terminal.list` asks the
+/// pod itself.
+pub const TERMINAL_CACHE_MAX_AGE: Duration = Duration::from_secs(5);
+/// Margin between a call that changed a pod's list and a poll trusted to
+/// have seen it.
+const DIRTY_MARGIN: Duration = Duration::from_millis(50);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrainState {
     Active,
@@ -31,6 +48,11 @@ pub struct PodEntry {
     pub last_heartbeat: Option<Instant>,
     pub repos: Vec<RepoInfo>,
     pub sessions: Vec<RemoteSession>,
+    /// The core's terminal list as the agent last reported it.
+    pub terminals: Option<TerminalCache>,
+    /// When a call that may change the list last finished on this pod: a
+    /// cached list polled before then is not trusted.
+    pub list_dirty: Option<Instant>,
     pub drain: DrainState,
     /// What this pod's core said in `hello`.
     pub core_version: Option<String>,
@@ -65,6 +87,8 @@ impl PodEntry {
             last_heartbeat: None,
             repos: Vec::new(),
             sessions: Vec::new(),
+            terminals: None,
+            list_dirty: None,
             drain: DrainState::Active,
             core_version: None,
             core_features: None,
@@ -576,6 +600,67 @@ impl Registry {
         };
         self.bump();
         Some(r)
+    }
+
+    /// Take in what a heartbeat says about the pod's terminal list. `parsed`
+    /// is its list when the heartbeat carried one.
+    pub fn note_terminals(
+        &self,
+        pod: &str,
+        conn_id: u64,
+        snap: Option<&herdr_proto::control::TerminalSnapshot>,
+        parsed: Option<Vec<serde_json::Value>>,
+    ) {
+        let mut pods = self.pods.write().expect("registry lock");
+        let Some(p) = pods.get_mut(pod).filter(|p| p.conn_id == conn_id) else {
+            return;
+        };
+        let Some(snap) = snap else {
+            p.terminals = None;
+            return;
+        };
+        let polled_at = Instant::now()
+            .checked_sub(Duration::from_millis(snap.age_ms.into()))
+            .unwrap_or_else(Instant::now);
+        p.terminals = match (parsed, p.terminals.take()) {
+            (Some(list), _) => Some(TerminalCache {
+                hash: snap.hash,
+                list: Arc::new(list),
+                polled_at,
+            }),
+            (None, Some(mut c)) if c.hash == snap.hash => {
+                c.polled_at = polled_at;
+                Some(c)
+            }
+            // A hash for a list we do not hold: ask the pod until the next resync.
+            (None, _) => None,
+        };
+    }
+
+    /// A call that may have changed `pod`'s terminal list just finished.
+    pub fn mark_list_dirty(&self, pod: &str) {
+        if let Some(p) = self.pods.write().expect("registry lock").get_mut(pod) {
+            p.list_dirty = Some(Instant::now());
+        }
+    }
+
+    /// `pod`'s cached terminal list, if fresh enough to answer from: polled
+    /// within [`TERMINAL_CACHE_MAX_AGE`] and after the last call that could
+    /// have changed it. Not before the cluster has heard the pod's core say
+    /// `hello` (its version is learnt from the calls a cache would save).
+    pub fn cached_terminals(&self, pod: &str) -> Option<Arc<Vec<serde_json::Value>>> {
+        self.with_pod(pod, |p| {
+            p.core_version.as_ref()?;
+            let c = p.terminals.as_ref()?;
+            if c.polled_at.elapsed() > TERMINAL_CACHE_MAX_AGE {
+                return None;
+            }
+            if p.list_dirty.is_some_and(|d| c.polled_at < d + DIRTY_MARGIN) {
+                return None;
+            }
+            Some(c.list.clone())
+        })
+        .flatten()
     }
 
     pub fn with_pod<R>(&self, pod: &str, f: impl FnOnce(&PodEntry) -> R) -> Option<R> {

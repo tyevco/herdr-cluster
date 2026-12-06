@@ -1951,6 +1951,9 @@ async fn terminal_list(
     let calls = pods.iter().map(|pod| {
         let params = params.clone();
         async move {
+            if let Some(v) = list_from_cache(shared, pod, &params) {
+                return (pod.clone(), Ok(Ok(v)));
+            }
             let r = tokio::time::timeout(
                 shared.cfg.ls_timeout,
                 upstream::call(shared, pod, "terminal.list", params),
@@ -2006,6 +2009,102 @@ async fn terminal_list(
         terminals.retain(|t| v(&t["address"]));
     }
     Reply::Ok(json!({"terminals": terminals, "hidden_finished": hidden, "machines": machines}))
+}
+
+/// `pod`'s answer to `terminal.list` from the list its agent reported, when
+/// that list is fresh and the request is one the core's own filtering can
+/// be reproduced for (`all`, `labels`); else `None` and the pod is asked.
+fn list_from_cache(shared: &Shared, pod: &str, params: &Value) -> Option<Value> {
+    let p = match params {
+        Value::Null => &serde_json::Map::new(),
+        Value::Object(p) => p,
+        _ => return None,
+    };
+    if p.keys()
+        .any(|k| !matches!(k.as_str(), "all" | "labels" | "caller"))
+    {
+        return None;
+    }
+    let all = match p.get("all") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        _ => return None,
+    };
+    let labels = match p.get("labels") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(m)) if m.values().all(Value::is_string) => m.clone(),
+        _ => return None,
+    };
+    let cached = shared.registry.cached_terminals(pod)?;
+    Some(filter_terminals(&cached, all, &labels))
+}
+
+/// What herdr-core's `terminal.list` answers from its full list: terminals
+/// carrying every label asked for, finished ones only with `all` (the rest
+/// counted in `hidden_finished`), in the core's order.
+pub fn filter_terminals(
+    list: &[Value],
+    all: bool,
+    labels: &serde_json::Map<String, Value>,
+) -> Value {
+    let mut hidden = 0u64;
+    let terminals: Vec<Value> = list
+        .iter()
+        .filter(|t| {
+            labels
+                .iter()
+                .all(|(k, v)| t.get("labels").and_then(|l| l.get(k)) == Some(v))
+        })
+        .filter(|t| {
+            let finished = t.get("state").and_then(Value::as_str) == Some("finished");
+            if finished && !all {
+                hidden += 1;
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    json!({"terminals": terminals, "hidden_finished": hidden, "machines": []})
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    /// The answers hc 0.1.23's core gives for the same list.
+    #[test]
+    fn cached_lists_filter_like_the_core() {
+        let list = vec![
+            json!({"address": "t1", "state": "live", "labels": {"where": "a"}}),
+            json!({"address": "t2", "state": "finished", "labels": {"where": "a"}}),
+            json!({"address": "t3", "state": "finished", "labels": {}}),
+            json!({"address": "t4", "state": "live"}),
+        ];
+        let none = serde_json::Map::new();
+        let a: serde_json::Map<String, Value> =
+            serde_json::from_value(json!({"where": "a"})).unwrap();
+        let addrs = |v: &Value| -> Vec<String> {
+            v["terminals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["address"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let v = filter_terminals(&list, false, &none);
+        assert_eq!(addrs(&v), ["t1", "t4"]);
+        assert_eq!(v["hidden_finished"], 2);
+        let v = filter_terminals(&list, true, &none);
+        assert_eq!(addrs(&v), ["t1", "t2", "t3", "t4"]);
+        assert_eq!(v["hidden_finished"], 0);
+        // Labels first: only matching finished terminals count as hidden.
+        let v = filter_terminals(&list, false, &a);
+        assert_eq!(addrs(&v), ["t1"]);
+        assert_eq!(v["hidden_finished"], 1);
+        let v = filter_terminals(&list, true, &a);
+        assert_eq!(addrs(&v), ["t1", "t2"]);
+    }
 }
 
 /// A WAL entry dressed as a herdr-core `Terminal`.
@@ -2835,10 +2934,9 @@ async fn open_subscription(
 ) -> Result<(Vec<Value>, LineClient<MuxStream>), RpcError> {
     let mut p = params.clone();
     localize_params(&mut p, pod);
-    let mut client = upstream::line_client(shared, pod).await?;
-    let raw = tokio::time::timeout(
+    let (client, raw) = tokio::time::timeout(
         upstream::CALL_TIMEOUT,
-        client.call_raw("events.subscribe", p),
+        upstream::line_call(shared, pod, "events.subscribe", p),
     )
     .await
     .unwrap_or_else(|_| Err(upstream::timed_out(pod, "events.subscribe")))?;

@@ -146,7 +146,7 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
     let pod2 = pod.clone();
     let reader = tokio::spawn(async move {
         loop {
-            match read_msg::<_, AgentToCluster>(&mut rd).await {
+            match read_msg::<_, AgentMessage>(&mut rd).await {
                 Ok(Some(msg)) => on_message(&s2, &pod2, conn_id, msg).await,
                 Ok(None) => break,
                 Err(e) => {
@@ -229,20 +229,39 @@ pub fn disconnected(shared: &Shared, pod: &str, conn_id: u64, why: &str) {
     }
 }
 
-async fn on_message(shared: &Arc<Shared>, pod: &str, conn_id: u64, msg: AgentToCluster) {
+async fn on_message(shared: &Arc<Shared>, pod: &str, conn_id: u64, msg: AgentMessage) {
     let reg = &shared.registry;
     match msg {
-        AgentToCluster::Heartbeat(h) => {
+        AgentMessage::Heartbeat(Heartbeat {
+            health: h,
+            terminals,
+        }) => {
+            let parsed = terminals
+                .as_ref()
+                .and_then(|t| t.list.as_deref())
+                .and_then(
+                    |l| match serde_json::from_str::<Vec<serde_json::Value>>(l) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            tracing::warn!(%pod, "unreadable terminal list in heartbeat: {e}");
+                            None
+                        }
+                    },
+                );
+            let usable = terminals
+                .as_ref()
+                .filter(|t| t.list.is_none() || parsed.is_some());
+            reg.note_terminals(pod, conn_id, usable, parsed);
             reg.update(pod, conn_id, |p| {
                 p.health = Some(h);
                 p.last_heartbeat = Some(std::time::Instant::now());
             });
         }
-        AgentToCluster::WorkspaceSnapshot(repos) => {
+        AgentMessage::WorkspaceSnapshot(repos) => {
             tracing::debug!(%pod, repos = repos.len(), "workspace snapshot");
             reg.update(pod, conn_id, |p| p.repos = repos);
         }
-        AgentToCluster::DrainAck(d) => {
+        AgentMessage::DrainAck(d) => {
             reg.update(pod, conn_id, |p| {
                 p.drain = if d {
                     DrainState::Acked(std::time::Instant::now())
@@ -251,7 +270,7 @@ async fn on_message(shared: &Arc<Shared>, pod: &str, conn_id: u64, msg: AgentToC
                 };
             });
         }
-        AgentToCluster::SessionSync(mut list) => {
+        AgentMessage::SessionSync(mut list) => {
             let cap = shared.cfg.wal_sessions_per_pod;
             if list.len() > cap {
                 tracing::warn!(%pod, sessions = list.len(), cap, "session list over the cap; keeping the first {cap}");
@@ -287,7 +306,7 @@ async fn on_message(shared: &Arc<Shared>, pod: &str, conn_id: u64, msg: AgentToC
             }
             reg.update(pod, conn_id, |p| p.sessions = list);
         }
-        AgentToCluster::SessionEvent(ev) => {
+        AgentMessage::SessionEvent(ev) => {
             match &ev {
                 SessionEvent::Finished { address, .. } | SessionEvent::Removed { address } => {
                     reg.holder_gone(pod, address)

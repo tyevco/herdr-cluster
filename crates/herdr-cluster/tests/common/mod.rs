@@ -21,6 +21,12 @@ pub struct MockCore {
     pub terminals: Arc<Mutex<Vec<Value>>>,
     /// The version it announces in `hello`.
     pub version: Arc<Mutex<String>>,
+    /// Connections accepted so far.
+    pub conns: Arc<std::sync::atomic::AtomicUsize>,
+    /// Hang up after answering each line-mode request.
+    pub hangup: Arc<std::sync::atomic::AtomicBool>,
+    /// `terminal.list` requests other than the agent's poll (`all: true`).
+    pub client_lists: Arc<std::sync::atomic::AtomicUsize>,
     events: broadcast::Sender<Value>,
 }
 
@@ -31,11 +37,15 @@ impl MockCore {
             addr: l.local_addr().unwrap().to_string(),
             terminals: Arc::new(Mutex::new(Vec::new())),
             version: Arc::new(Mutex::new("0.1.23".into())),
+            conns: Default::default(),
+            hangup: Default::default(),
+            client_lists: Default::default(),
             events: broadcast::channel(64).0,
         };
         let c = core.clone();
         tokio::spawn(async move {
             while let Ok((s, _)) = l.accept().await {
+                c.conns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let c = c.clone();
                 tokio::spawn(async move { c.serve(s).await });
             }
@@ -56,6 +66,10 @@ impl MockCore {
         match method {
             "terminal.list" => {
                 let all = p["all"].as_bool().unwrap_or(false);
+                if !all {
+                    self.client_lists
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 let ts: Vec<Value> = self
                     .terminals
                     .lock()
@@ -167,6 +181,7 @@ impl MockCore {
                         m => {
                             let r = self.reply(id, m, &p);
                             if line.send(r).await.is_err() { return }
+                            if self.hangup.load(std::sync::atomic::Ordering::SeqCst) { return }
                         }
                     }
                 }
@@ -604,4 +619,64 @@ pub fn sa_review(ns: &str, sa: &str, audience: &str) -> herdr_cluster::auth::Rev
         pod_name: Some(format!("{sa}-5f7c9")),
         error: None,
     }
+}
+
+/// A TCP relay to `target` that holds every chunk for `one_way` in each
+/// direction: a cross-node link on loopback. Returns its address.
+pub async fn delay_proxy(target: String, one_way: Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = l.accept().await {
+            let target = target.clone();
+            tokio::spawn(async move {
+                let Ok(outbound) = TcpStream::connect(&target).await else {
+                    return;
+                };
+                inbound.set_nodelay(true).ok();
+                outbound.set_nodelay(true).ok();
+                let (ir, iw) = inbound.into_split();
+                let (or, ow) = outbound.into_split();
+                async fn pipe(
+                    mut r: tokio::net::tcp::OwnedReadHalf,
+                    mut w: tokio::net::tcp::OwnedWriteHalf,
+                    one_way: Duration,
+                ) {
+                    let (tx, mut rx) =
+                        tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+                    let writer = tokio::spawn(async move {
+                        while let Some((at, buf)) = rx.recv().await {
+                            tokio::time::sleep_until(at).await;
+                            if w.write_all(&buf).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        match r.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let at = tokio::time::Instant::now() + one_way;
+                                if tx.send((at, buf[..n].to_vec())).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    drop(tx);
+                    let _ = writer.await;
+                }
+                tokio::join!(pipe(ir, ow, one_way), pipe(or, iw, one_way));
+            });
+        }
+    });
+    addr
+}
+
+/// Median of `samples`.
+pub fn p50(samples: &mut [Duration]) -> Duration {
+    samples.sort();
+    samples[samples.len() / 2]
 }

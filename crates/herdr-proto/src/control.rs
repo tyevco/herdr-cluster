@@ -119,9 +119,117 @@ pub enum AgentToCluster {
     DrainAck(bool),
 }
 
+/// [`AgentToCluster`] as agents send it now: the same variants, with a
+/// heartbeat that may carry the core's terminal list. It encodes exactly
+/// like `AgentToCluster` plus one optional map key in the heartbeat, which
+/// an older cluster ignores; an older agent's heartbeat decodes with
+/// `terminals: None`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AgentMessage {
+    Heartbeat(Heartbeat),
+    WorkspaceSnapshot(Vec<RepoInfo>),
+    SessionSync(Vec<RemoteSession>),
+    SessionEvent(SessionEvent),
+    DrainAck(bool),
+}
+
+/// A heartbeat: telemetry, and what the core's terminal list looks like.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Heartbeat {
+    #[serde(flatten)]
+    pub health: NodeHealth,
+    /// The core's `terminal.list {all: true}` as of this heartbeat, so the
+    /// cluster can answer `terminal.list` without asking every pod. `None`
+    /// when the agent's last poll failed, and from older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminals: Option<TerminalSnapshot>,
+}
+
+/// What a heartbeat says about the core's terminal list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalSnapshot {
+    /// Hash of the list's JSON: equal hashes, same list.
+    pub hash: u64,
+    /// How long before the heartbeat was sent its poll started.
+    pub age_ms: u32,
+    /// The core's `terminals` array as JSON. Sent when the hash changed, on
+    /// connect and at every resync; otherwise left out (the hash vouches for
+    /// the list the cluster already holds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<String>,
+}
+
+impl From<AgentToCluster> for AgentMessage {
+    fn from(m: AgentToCluster) -> Self {
+        match m {
+            AgentToCluster::Heartbeat(health) => AgentMessage::Heartbeat(Heartbeat {
+                health,
+                terminals: None,
+            }),
+            AgentToCluster::WorkspaceSnapshot(r) => AgentMessage::WorkspaceSnapshot(r),
+            AgentToCluster::SessionSync(s) => AgentMessage::SessionSync(s),
+            AgentToCluster::SessionEvent(e) => AgentMessage::SessionEvent(e),
+            AgentToCluster::DrainAck(d) => AgentMessage::DrainAck(d),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClusterToAgent {
     Ack,
     SetDrain(bool),
     RequestSync,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::{decode, encode};
+
+    fn health() -> NodeHealth {
+        NodeHealth {
+            pod_name: "herdr-worker-0".into(),
+            node_name: "n1".into(),
+            mem_used_bytes: 1 << 30,
+            mem_limit_bytes: 4 << 30,
+            mem_psi_avg10: 1.5,
+            cpu_usage_ratio: 0.25,
+            active_sessions: 3,
+            busy_sessions: Some(1),
+            draining: false,
+        }
+    }
+
+    #[test]
+    fn heartbeats_cross_versions() {
+        let snap = TerminalSnapshot {
+            hash: 7,
+            age_ms: 3,
+            list: Some(r#"[{"address":"t1"}]"#.into()),
+        };
+        let new = AgentMessage::Heartbeat(Heartbeat {
+            health: health(),
+            terminals: Some(snap),
+        });
+        let bytes = encode(&new).unwrap();
+        // A new cluster reads it whole.
+        assert_eq!(decode::<AgentMessage>(&bytes[4..]).unwrap(), new);
+        // An older cluster reads the telemetry and skips the list.
+        assert_eq!(
+            decode::<AgentToCluster>(&bytes[4..]).unwrap(),
+            AgentToCluster::Heartbeat(health())
+        );
+        // An older agent's heartbeat reads with no list.
+        let old = encode(&AgentToCluster::Heartbeat(health())).unwrap();
+        assert_eq!(
+            decode::<AgentMessage>(&old[4..]).unwrap(),
+            AgentToCluster::Heartbeat(health()).into()
+        );
+        // The other messages are byte for byte the same.
+        let sync = AgentToCluster::DrainAck(true);
+        assert_eq!(
+            encode(&sync).unwrap(),
+            encode(&AgentMessage::from(sync)).unwrap()
+        );
+    }
 }
