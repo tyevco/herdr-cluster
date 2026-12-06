@@ -175,6 +175,19 @@ async fn handle(mut sock: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> 
             tokio::spawn(async move {
                 let _slot = slot;
                 match read_msg::<_, StreamHeader>(&mut s).await {
+                    Ok(Some(StreamHeader::ClientRpc { .. }))
+                        if shared.registry.pool_of_pod(&pod).is_some() =>
+                    {
+                        tracing::warn!(%pod, "in-pod hc refused: the pod belongs to a brokered pool");
+                        shared.audit.record(
+                            &format!("pod:{pod}"),
+                            "pod",
+                            "hc",
+                            Some(&pod),
+                            "forbidden",
+                        );
+                        crate::frontend::refuse_in_pod(s, &pod).await;
+                    }
                     Ok(Some(StreamHeader::ClientRpc { caller_terminal })) => {
                         let origin = crate::frontend::Origin {
                             pod,

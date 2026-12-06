@@ -47,19 +47,38 @@ pub struct PodView {
     pub account_healthy: bool,
     /// The worker StatefulSet the pod belongs to, when known.
     pub set: Option<String>,
-    /// Whose pod it is (its StatefulSet's `herdr.dev/owner`).
+    /// Whose pod it is (its StatefulSet's `herdr.dev/owner`, or a pool's
+    /// workload).
     pub owner: Option<String>,
+    /// The lane 2 pool it belongs to (`herdr.dev/pool`).
+    pub pool: Option<String>,
+    /// A pool pod's slots (`herdr.dev/sessions-per-pod`): it holds at most
+    /// this many live sessions, idle agents included (one job per slot).
+    pub slots: Option<u32>,
 }
 
 impl PodView {
     /// Sessions that take a slot: busy ones (an agent idle after its turn
     /// takes none) plus runs placed but not counted yet.
     pub fn sessions(&self) -> u32 {
+        let pool = self.slots.is_some();
         self.health
             .as_ref()
-            .map(|h| h.busy_sessions.unwrap_or(h.active_sessions))
+            .map(|h| {
+                if pool {
+                    h.active_sessions
+                } else {
+                    h.busy_sessions.unwrap_or(h.active_sessions)
+                }
+            })
             .unwrap_or(0)
             + self.pending
+    }
+
+    /// Sessions it may hold: a pool pod's slots, else the cluster's limit.
+    pub fn capacity(&self, cfg: &SchedConfig) -> u32 {
+        self.slots
+            .map_or(cfg.max_sessions, |n| n.min(cfg.max_sessions))
     }
 }
 
@@ -84,7 +103,7 @@ pub enum Pool {
     /// Pods of these StatefulSets: an owner's own.
     Sets(Vec<String>),
     /// Operators' runs: the legacy StatefulSet's pods (the admin's own pool,
-    /// owned or not) and pods nobody owns.
+    /// owned or not) and pods nobody owns. Never a lane 2 pool's.
     Admin { legacy: String },
 }
 
@@ -93,7 +112,9 @@ impl Pool {
         match self {
             Pool::Any => true,
             Pool::Sets(sets) => v.set.as_ref().is_some_and(|s| sets.contains(s)),
-            Pool::Admin { legacy } => v.owner.is_none() || v.set.as_deref() == Some(legacy),
+            Pool::Admin { legacy } => {
+                v.pool.is_none() && (v.owner.is_none() || v.set.as_deref() == Some(legacy))
+            }
         }
     }
 }
@@ -109,7 +130,7 @@ pub fn eligible(v: &PodView, cfg: &SchedConfig) -> bool {
         && !h.draining
         && h.mem_ratio() < cfg.mem_ceiling
         && h.mem_psi_avg10 < cfg.psi_max
-        && v.sessions() < cfg.max_sessions
+        && v.sessions() < v.capacity(cfg)
         && v.account_healthy
 }
 
@@ -371,6 +392,8 @@ mod tests {
             account_healthy: true,
             set: None,
             owner: None,
+            pool: None,
+            slots: None,
         }
     }
 
@@ -381,6 +404,21 @@ mod tests {
             branch: None,
             has_warm_cache: warm,
         }
+    }
+
+    #[test]
+    fn a_pool_pod_holds_its_slots_idle_agents_included() {
+        let cfg = SchedConfig::default();
+        let mut h = health(10, 100, 0.0, 1);
+        h.busy_sessions = Some(0);
+        let mut v = view("p", h);
+        // A person's pod: an idle agent takes no slot.
+        assert!(eligible(&v, &cfg));
+        // A pool pod with one slot: the idle agent still holds it.
+        v.slots = Some(1);
+        assert!(!eligible(&v, &cfg));
+        v.slots = Some(2);
+        assert!(eligible(&v, &cfg));
     }
 
     #[test]

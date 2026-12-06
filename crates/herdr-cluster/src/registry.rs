@@ -78,11 +78,17 @@ impl PodEntry {
     ) -> PodView {
         let set = fleet.set_of(&self.pod);
         // A person's own pod waits for cluster-swap to lease it one of their
-        // accounts (the annotation); others count as healthy until told not.
-        let owner_pod = set.is_some_and(|s| s.owner.is_some() && s.name != fleet.legacy);
+        // accounts (the annotation); others (pools too: their credential is
+        // not a person's seat) count as healthy until told not.
+        let owner_pod =
+            set.is_some_and(|s| s.owner.is_some() && s.name != fleet.legacy && !s.is_pool());
         PodView {
             owner: set.and_then(|s| s.owner.clone()),
             set: set.map(|s| s.name.clone()),
+            pool: set.and_then(|s| s.pool.clone()),
+            slots: set
+                .filter(|s| s.is_pool())
+                .map(|s| s.sessions_per_pod.unwrap_or(1)),
             account_healthy: match accounts.get(&self.pod) {
                 Some(a) => a.healthy,
                 None => !owner_pod,
@@ -126,17 +132,36 @@ pub struct AccountState {
     pub account: Option<String>,
 }
 
-/// A worker StatefulSet (label `app=herdr-worker`): the legacy pool, or one
-/// person's own (`herdr-worker-<slug>`).
+/// A worker StatefulSet (label `app=herdr-worker`): the legacy pool, one
+/// person's own (`herdr-worker-<slug>`), or a workload's pool (lane 2).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkerSet {
     pub name: String,
-    /// `herdr.dev/owner` (the tailnet login); `None`: nobody's.
+    /// `herdr.dev/owner` (the tailnet login); `None`: nobody's. For a pool,
+    /// the workload `HERDR_WORKLOAD_POOLS` gives it to (its ServiceAccount
+    /// username), set by the registry; a person's annotation never counts.
     pub owner: Option<String>,
     /// `herdr.dev/owner-slug`.
     pub slug: Option<String>,
     /// `spec.replicas` as last seen.
     pub replicas: Option<i32>,
+    /// `herdr.dev/pool`: a lane 2 pool. Never placed for people (users or
+    /// admins), never given to another workload, no in-pod `hc`.
+    pub pool: Option<String>,
+    /// `herdr.dev/brokered` is not `"false"`. Pools are brokered only: one
+    /// that says otherwise is used by nobody.
+    pub brokered: bool,
+    /// `herdr.dev/max-replicas`: how far a pool scales on demand (default 1).
+    pub max_replicas: Option<i32>,
+    /// `herdr.dev/sessions-per-pod`: live sessions a pool pod holds (default 1).
+    pub sessions_per_pod: Option<u32>,
+}
+
+impl WorkerSet {
+    /// A lane 2 pool's set.
+    pub fn is_pool(&self) -> bool {
+        self.pool.is_some()
+    }
 }
 
 /// The worker StatefulSets the cluster knows.
@@ -145,6 +170,9 @@ pub struct Fleet {
     /// `--statefulset`: the admin's own pool, always known.
     legacy: String,
     sets: BTreeMap<String, WorkerSet>,
+    /// Pool -> the workload (ServiceAccount username) it belongs to
+    /// (`HERDR_WORKLOAD_POOLS`).
+    pool_owners: BTreeMap<String, String>,
 }
 
 impl Fleet {
@@ -213,11 +241,34 @@ impl Registry {
         self.bump();
     }
 
-    /// Replace the known worker StatefulSets (the legacy one stays).
+    /// Which workload each pool belongs to (`HERDR_WORKLOAD_POOLS`).
+    pub fn set_pool_owners(&self, owners: BTreeMap<String, String>) {
+        let mut f = self.fleet.write().expect("fleet lock");
+        f.pool_owners = owners;
+        let sets: Vec<WorkerSet> = f.sets.values().cloned().collect();
+        drop(f);
+        if self.fleet_loaded() {
+            self.set_worker_sets(sets);
+        }
+    }
+
+    /// Replace the known worker StatefulSets (the legacy one stays). A
+    /// pool's owner is the workload it is given to, whatever else the set
+    /// says; a person's owner never names a workload.
     pub fn set_worker_sets(&self, sets: Vec<WorkerSet>) {
         let mut f = self.fleet.write().expect("fleet lock");
-        let mut new: BTreeMap<String, WorkerSet> =
-            sets.into_iter().map(|s| (s.name.clone(), s)).collect();
+        let mut new: BTreeMap<String, WorkerSet> = BTreeMap::new();
+        for mut s in sets {
+            s.owner = match &s.pool {
+                Some(pool) if s.brokered && s.name != f.legacy => f.pool_owners.get(pool).cloned(),
+                Some(_) => None,
+                None => s.owner.filter(|o| !crate::workload::is_workload_owner(o)),
+            };
+            if s.name == f.legacy && s.pool.is_some() {
+                tracing::warn!(set = %s.name, "the legacy worker StatefulSet cannot be a pool; nobody's runs go to it as one");
+            }
+            new.insert(s.name.clone(), s);
+        }
         if !f.legacy.is_empty() {
             let legacy = f.legacy.clone();
             new.entry(legacy.clone()).or_insert_with(|| WorkerSet {
@@ -268,6 +319,11 @@ impl Registry {
     /// Whose pod it is.
     pub fn owner_of_pod(&self, pod: &str) -> Option<String> {
         self.set_of(pod).and_then(|s| s.owner)
+    }
+
+    /// The pool `pod` belongs to (lane 2), if any.
+    pub fn pool_of_pod(&self, pod: &str) -> Option<String> {
+        self.set_of(pod).and_then(|s| s.pool)
     }
 
     /// `login`'s own StatefulSets.
@@ -566,6 +622,7 @@ impl Registry {
                         "pending": v.pending,
                         "set": v.set,
                         "owner": v.owner,
+                        "pool": v.pool,
                         "slots_used": v.sessions(),
                         "account": account.map(|a| serde_json::json!({"healthy": a.healthy, "slot": a.account})),
                         "health": p.health.as_ref().map(|h| serde_json::json!({

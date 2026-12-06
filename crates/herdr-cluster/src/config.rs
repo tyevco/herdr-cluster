@@ -28,6 +28,10 @@ pub enum Command {
         /// `host:port` of the client TCP listener, or a unix socket path.
         #[arg(long, env = "HERDR_CLUSTER_CLIENT_ADDR")]
         addr: String,
+        /// A workload's projected ServiceAccount token (re-read per
+        /// connection), presented with `cluster.authenticate` first.
+        #[arg(long, env = "HERDR_WORKLOAD_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
         /// Ignored: the remote shell line hc appends when dialing a machine.
         #[arg(trailing_var_arg = true, hide = true)]
         rest: Vec<String>,
@@ -124,8 +128,9 @@ pub struct ServeArgs {
     #[arg(long, env = "AUTH_MODE", value_enum)]
     pub auth: Option<crate::auth::AuthMode>,
 
-    /// The ServiceAccount worker pods run as: a name in `--namespace`, or a
-    /// full `system:serviceaccount:<ns>:<name>`.
+    /// The ServiceAccounts worker pods run as, comma-separated: a name in
+    /// `--namespace`, `ns/name`, or a full `system:serviceaccount:<ns>:<name>`.
+    /// Lane 2 pools' workers have their own (e.g. `herdr-worker,pool-a-worker`).
     #[arg(long, env = "WORKER_SERVICE_ACCOUNT", default_value = "herdr-worker")]
     pub worker_service_account: String,
 
@@ -191,10 +196,28 @@ pub struct ServeArgs {
     #[arg(long, env = "HERDR_MAX_REPLICAS", default_value_t = 8)]
     pub max_replicas: i32,
 
-    /// Seconds an owner's pod may sit with no live sessions before it is
-    /// drained and its StatefulSet scaled to 0.
+    /// Seconds an owner's pod (or a lane 2 pool's) may sit with no live
+    /// sessions before it is drained and its StatefulSet scaled down.
     #[arg(long, env = "HERDR_OWNER_IDLE_SECS", default_value_t = 900)]
     pub owner_idle_secs: u64,
+
+    /// Lane 2: the in-cluster listener for workloads (services such as a job
+    /// runner). Each connection's first request is `cluster.authenticate
+    /// {token}` with a projected ServiceAccount token, checked with a
+    /// TokenReview. Off unless set (e.g. `0.0.0.0:9480`); never the tailnet.
+    #[arg(long, env = "HERDR_WORKLOAD_LISTEN")]
+    pub workload_listen: Option<String>,
+
+    /// The audience workload tokens must carry (never `herdr-cluster`, the
+    /// agents').
+    #[arg(long, env = "HERDR_WORKLOAD_AUDIENCE", default_value = crate::workload::DEFAULT_AUDIENCE)]
+    pub workload_audience: String,
+
+    /// Which workload may use which pools: `ns/sa=pool-a,pool-b; ns/sb=pool-c`.
+    /// A pool is a worker StatefulSet labelled `herdr.dev/pool=<name>`, and
+    /// belongs to one workload.
+    #[arg(long, env = "HERDR_WORKLOAD_POOLS", default_value = "")]
+    pub workload_pools: String,
 
     /// Cluster-wide memory ratio under which idle pods are scaled away.
     #[arg(long, default_value_t = 0.35)]
@@ -217,7 +240,8 @@ pub struct ClusterConfig {
     pub audit_stdout: bool,
     pub token: String,
     pub auth: crate::auth::AuthMode,
-    /// Full username of the workers' ServiceAccount.
+    /// The workers' ServiceAccounts, comma-separated (names in `namespace`,
+    /// `ns/name`, or full usernames).
     pub worker_service_account: String,
     /// Reported herdr-core version; `None` follows the workers.
     pub core_version: Option<String>,
@@ -240,6 +264,10 @@ pub struct ClusterConfig {
     /// is placed (whose pod is whose is not known yet).
     pub follow_worker_sets: bool,
     pub scale: Option<crate::k8s::ScaleConfig>,
+    /// Lane 2 (see `ServeArgs::workload_listen`).
+    pub workload_listen: Option<String>,
+    pub workload_audience: String,
+    pub workload_pools: crate::workload::WorkloadMap,
 }
 
 pub const DEFAULT_TS_LISTEN: &str = "127.0.0.2:9479";
@@ -322,7 +350,32 @@ impl ClusterConfig {
         if client_auth == ClientAuthMode::Tailscale {
             check_ts_listen(&ts_listen)?;
         }
+        let workload_pools = crate::workload::WorkloadMap::parse(&a.workload_pools)?;
+        let workload_audience = a.workload_audience.trim().to_string();
+        let workload_listen = a.workload_listen.filter(|l| !l.trim().is_empty());
+        if workload_listen.is_some() {
+            anyhow::ensure!(
+                !workload_audience.is_empty() && workload_audience != crate::auth::AUDIENCE,
+                "HERDR_WORKLOAD_AUDIENCE must be set and differ from the agents' audience \
+                 ({}): a worker pod's token must not open the workload listener",
+                crate::auth::AUDIENCE
+            );
+            anyhow::ensure!(
+                !workload_pools.is_empty(),
+                "HERDR_WORKLOAD_LISTEN needs HERDR_WORKLOAD_POOLS (ns/sa=pool,...): without it \
+                 every workload is refused"
+            );
+            if let (Some(w), Some(t)) = (&workload_listen, &a.ts_listen) {
+                anyhow::ensure!(
+                    w != t,
+                    "HERDR_WORKLOAD_LISTEN and HERDR_TS_LISTEN must differ"
+                );
+            }
+        }
         Ok(ClusterConfig {
+            workload_listen,
+            workload_audience,
+            workload_pools,
             client_auth,
             ts_listen: (client_auth == ClientAuthMode::Tailscale).then_some(ts_listen),
             ts_socket,
@@ -334,10 +387,7 @@ impl ClusterConfig {
             } else {
                 AuthMode::K8s
             }),
-            worker_service_account: crate::auth::service_account_username(
-                &a.worker_service_account,
-                &a.namespace,
-            ),
+            worker_service_account: a.worker_service_account.clone(),
             core_version: a.core_version.filter(|v| !v.is_empty()),
             namespace: a.namespace.clone(),
             statefulset: a.statefulset.clone(),
@@ -413,6 +463,9 @@ impl ClusterConfig {
             ls_timeout: Duration::from_secs(2),
             follow_worker_sets: false,
             scale: None,
+            workload_listen: None,
+            workload_audience: crate::workload::DEFAULT_AUDIENCE.into(),
+            workload_pools: Default::default(),
         }
     }
 }
@@ -456,6 +509,37 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(c.ts_listen, None);
+    }
+
+    #[test]
+    fn the_workload_listener_needs_its_own_audience_and_a_pool_map() {
+        let w = |extra: &[&str]| {
+            let mut a = vec!["--workload-listen", "0.0.0.0:9480"];
+            a.extend_from_slice(extra);
+            ClusterConfig::from_args(serve(&a))
+        };
+        assert!(w(&[]).is_err(), "no pool map");
+        assert!(w(&[
+            "--workload-pools",
+            "a/b=p",
+            "--workload-audience",
+            "herdr-cluster"
+        ])
+        .is_err());
+        assert!(
+            w(&["--workload-pools", "a/b=p;c/d=p"]).is_err(),
+            "a pool given twice"
+        );
+        let c = w(&["--workload-pools", "a/b=p"]).unwrap();
+        assert_eq!(c.workload_listen.as_deref(), Some("0.0.0.0:9480"));
+        assert_eq!(c.workload_audience, crate::workload::DEFAULT_AUDIENCE);
+        // Off by default.
+        assert_eq!(
+            ClusterConfig::from_args(serve(&[]))
+                .unwrap()
+                .workload_listen,
+            None
+        );
     }
 
     #[test]

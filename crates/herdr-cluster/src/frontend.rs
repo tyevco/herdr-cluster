@@ -33,6 +33,7 @@ use tokio_util::codec::{Framed, FramedParts};
 use crate::identity::{ClientIdentity, Role};
 use crate::scheduler::{Pool, RunRequest};
 use crate::store::{Owner, PersistedSession, SessionState};
+use crate::workload::WorkloadIdentity;
 use crate::{agents, upstream, Shared};
 
 /// hc methods plus the cluster's extensions, advertised in `hello`.
@@ -155,6 +156,8 @@ struct Conn {
     /// Who a tailnet client is; `None` on the operator's unix socket (and
     /// with `--client-auth none`) and for in-pod clients.
     ident: Option<ClientIdentity>,
+    /// A workload on the workload listener (lane 2).
+    workload: Option<WorkloadIdentity>,
 }
 
 /// Where an in-pod `hc` client runs.
@@ -183,6 +186,8 @@ enum Caller<'a> {
     Person(&'a ClientIdentity),
     /// `hc` inside a worker pod.
     Pod(&'a Origin),
+    /// A service using its pools (lane 2): never an admin, never a person.
+    Workload(&'a WorkloadIdentity),
 }
 
 impl Caller<'_> {
@@ -194,22 +199,34 @@ impl Caller<'_> {
         }
     }
 
+    /// The owner whose sessions alone this caller sees and reaches: a
+    /// tailnet user's login, or a workload's ServiceAccount. `None`:
+    /// everything (operators, admins) or a run tree (in-pod clients).
+    fn scope(&self) -> Option<&str> {
+        match self {
+            Caller::Person(id) if id.role == Role::User => Some(&id.login),
+            Caller::Workload(w) => Some(&w.service_account),
+            _ => None,
+        }
+    }
+
     /// Operators and tailnet admins.
     fn admin(&self) -> bool {
         match self {
             Caller::Operator => true,
             Caller::Person(id) => id.role == Role::Admin,
-            Caller::Pod(_) => false,
+            Caller::Pod(_) | Caller::Workload(_) => false,
         }
     }
 }
 
 impl Conn {
     fn caller(&self) -> Caller<'_> {
-        match (&self.origin, &self.ident) {
-            (Some(o), _) => Caller::Pod(o),
-            (None, Some(id)) => Caller::Person(id),
-            (None, None) => Caller::Operator,
+        match (&self.origin, &self.ident, &self.workload) {
+            (Some(o), _, _) => Caller::Pod(o),
+            (None, _, Some(w)) => Caller::Workload(w),
+            (None, Some(id), None) => Caller::Person(id),
+            (None, None, None) => Caller::Operator,
         }
     }
 
@@ -218,6 +235,7 @@ impl Conn {
         match self.caller() {
             Caller::Operator => ("operator".into(), "admin"),
             Caller::Person(id) => (id.login.clone(), id.role.as_str()),
+            Caller::Workload(w) => (w.service_account.clone(), "workload"),
             Caller::Pod(o) => {
                 let owner = o
                     .root()
@@ -233,10 +251,28 @@ impl Conn {
     }
 
     fn audit(&self, method: &str, target: Option<&str>, outcome: &str) {
+        self.audit_pod(method, target, None, outcome)
+    }
+
+    /// The audit line; a workload's also names the pool the call reached
+    /// (from the target, or `placed`, the pod a run went to).
+    fn audit_pod(&self, method: &str, target: Option<&str>, placed: Option<&str>, outcome: &str) {
         let (login, role) = self.audit_who();
+        let pool = match self.caller() {
+            Caller::Workload(w) => {
+                let pod = placed
+                    .or(target)
+                    .map(|t| split_address(t).map_or(t, |(p, _)| p));
+                Some(
+                    pod.and_then(|p| self.shared.registry.pool_of_pod(p))
+                        .unwrap_or_else(|| w.pools.join(",")),
+                )
+            }
+            _ => None,
+        };
         self.shared
             .audit
-            .record(&login, role, method, target, outcome);
+            .record_pool(&login, role, method, target, outcome, pool.as_deref());
     }
 
     fn alloc_channel(&self) -> u32 {
@@ -278,6 +314,15 @@ fn err(kind: &str, msg: impl Into<String>) -> Reply {
     Reply::Err(json!({"code": -32000, "message": msg.into(), "data": {"kind": kind}}))
 }
 
+/// No worker had room within the admission timeout: `unavailable` (as
+/// before) with `data.reason: "capacity"`, so a client can tell it from a
+/// worker or the fleet being unknown and requeue.
+fn at_capacity(msg: String) -> Reply {
+    Reply::Err(
+        json!({"code": -32000, "message": msg, "data": {"kind": "unavailable", "reason": "capacity"}}),
+    )
+}
+
 /// An in-pod client asked for something outside its run tree.
 fn forbidden(msg: impl Into<String>) -> Reply {
     err("forbidden", msg)
@@ -306,6 +351,96 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     serve_as(io, shared, origin, None).await
+}
+
+/// A connection on the workload listener (lane 2): its first request must be
+/// `cluster.authenticate {token}` with a projected ServiceAccount token for
+/// the workload audience. The cluster checks it with a TokenReview and maps
+/// the ServiceAccount to its pools. Anything else, or any doubt: refused with
+/// `data.kind: "unauthenticated"`, and the connection closes.
+pub async fn serve_workload<S>(io: S, shared: Arc<Shared>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut line = Framed::new(io, LineCodec::with_max(hcwire::MAX_RPC));
+    let first = match tokio::time::timeout(Duration::from_secs(5), line.next()).await {
+        Ok(Some(Ok(b))) => b,
+        Ok(_) => return,
+        Err(_) => {
+            tracing::warn!("workload refused: no cluster.authenticate within 5 s");
+            return;
+        }
+    };
+    let req = serde_json::from_slice::<Value>(&first).ok();
+    let id = req
+        .as_ref()
+        .and_then(|v| v.get("id").cloned())
+        .unwrap_or(Value::Null);
+    let refuse = |why: String| {
+        json!({"jsonrpc": "2.0", "id": id.clone(), "error": {
+            "code": -32000,
+            "message": format!("herdr-cluster refused this workload: {why}"),
+            "data": {"kind": "unauthenticated"},
+        }})
+    };
+    let token = req.as_ref().and_then(|v| {
+        (v.get("method").and_then(Value::as_str) == Some(crate::workload::AUTH_METHOD))
+            .then(|| v.pointer("/params/token").and_then(Value::as_str))
+            .flatten()
+            .map(String::from)
+    });
+    let Some(token) = token else {
+        let why = format!(
+            "the first request must be {} {{token}}",
+            crate::workload::AUTH_METHOD
+        );
+        tracing::warn!("workload refused: {why}");
+        shared.audit.record(
+            "unknown",
+            "workload",
+            crate::workload::AUTH_METHOD,
+            None,
+            "unauthenticated",
+        );
+        let _ = line.send(refuse(why)).await;
+        return;
+    };
+    let verdict = match &shared.workloads {
+        Some(w) => w.identify(&token).await,
+        None => Err("no workload listener is configured".into()),
+    };
+    drop(token);
+    let who = match verdict {
+        Ok(w) => w,
+        Err(why) => {
+            tracing::warn!("workload refused: {why}");
+            shared.audit.record(
+                "unknown",
+                "workload",
+                crate::workload::AUTH_METHOD,
+                None,
+                "unauthenticated",
+            );
+            let _ = line.send(refuse(why)).await;
+            return;
+        }
+    };
+    tracing::info!(workload = %who.short_name(), pools = ?who.pools, pod = ?who.pod, "workload connected");
+    shared.audit.record(
+        &who.service_account,
+        "workload",
+        crate::workload::AUTH_METHOD,
+        who.pod.as_deref(),
+        "ok",
+    );
+    let ok = json!({"jsonrpc": "2.0", "id": id, "result": {
+        "service_account": who.service_account,
+        "pools": who.pools,
+    }});
+    if line.send(ok).await.is_err() {
+        return;
+    }
+    serve_line(line, shared, None, None, Some(who)).await
 }
 
 /// A connection on the tailnet listener: a PROXY header names the peer,
@@ -351,6 +486,30 @@ async fn refuse_conn<S>(io: S, why: &str)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    refuse_with(io, why, "unauthenticated").await
+}
+
+/// `hc` inside a pod of a lane 2 pool: pools are brokered, so a session
+/// there never reaches the cluster. Answer its first request with
+/// `forbidden`, then close.
+pub async fn refuse_in_pod<S>(io: S, pod: &str)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    refuse_with(io, &brokered_why(pod), "forbidden").await
+}
+
+fn brokered_why(pod: &str) -> String {
+    format!(
+        "{pod} belongs to a brokered pool: hc inside its sessions does not reach herdr-cluster \
+         (only the pool's workload does)"
+    )
+}
+
+async fn refuse_with<S>(io: S, why: &str, kind: &str)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut line = Framed::new(io, LineCodec::with_max(hcwire::MAX_RPC));
     let first = tokio::time::timeout(Duration::from_secs(5), line.next()).await;
     let id = match first {
@@ -363,7 +522,7 @@ where
     let msg = json!({"jsonrpc": "2.0", "id": id, "error": {
         "code": -32000,
         "message": format!("herdr-cluster refused this connection: {why}"),
-        "data": {"kind": "unauthenticated"},
+        "data": {"kind": kind},
     }});
     let _ = line.send(msg).await;
 }
@@ -373,6 +532,19 @@ async fn serve_as<S>(
     shared: Arc<Shared>,
     origin: Option<Origin>,
     ident: Option<ClientIdentity>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let line = Framed::new(io, LineCodec::with_max(hcwire::MAX_RPC));
+    serve_line(line, shared, origin, ident, None).await
+}
+
+async fn serve_line<S>(
+    mut line: Framed<S, LineCodec>,
+    shared: Arc<Shared>,
+    origin: Option<Origin>,
+    ident: Option<ClientIdentity>,
+    workload: Option<WorkloadIdentity>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -389,9 +561,9 @@ async fn serve_as<S>(
         inflight: AtomicU32::new(0),
         origin,
         ident,
+        workload,
     });
 
-    let mut line = Framed::new(io, LineCodec::with_max(hcwire::MAX_RPC));
     let framed = loop {
         tokio::select! {
             msg = line.next() => {
@@ -542,6 +714,11 @@ fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value
         }
         let target = crate::audit::target(&method, &params);
         let reply = match conn.caller() {
+            Caller::Workload(w) => match gate_workload(&conn.shared, w, &method, &mut params).await
+            {
+                Ok(()) => dispatch(&conn, &id, &method, params).await,
+                Err(r) => r,
+            },
             Caller::Pod(origin) => {
                 from_pod(&conn.shared, origin, &mut params).await;
                 match gate(&conn.shared, origin, &method, &mut params).await {
@@ -563,7 +740,12 @@ fn spawn_dispatch(conn: &Arc<Conn>, id: Value, method: String, mut params: Value
             Reply::Raw(raw) => error_kind(&raw["error"]),
             Reply::Err(e) => error_kind(e),
         };
-        conn.audit(&method, target.as_deref(), &outcome);
+        let placed = match &reply {
+            Reply::Raw(raw) => raw.pointer("/result/address").and_then(Value::as_str),
+            Reply::Ok(r) => r.pointer("/terminal/address").and_then(Value::as_str),
+            _ => None,
+        };
+        conn.audit_pod(&method, target.as_deref(), placed, &outcome);
         let msg = match reply {
             Reply::Ok(mut r) => {
                 conn.outward(&mut r);
@@ -609,19 +791,23 @@ pub fn hello_result(shared: &Shared, framed: bool) -> Value {
 async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> Reply {
     let shared = &conn.shared;
     match method {
-        "server.status" => Reply::Ok(server_status(shared, conn.caller().user())),
+        "server.status" => Reply::Ok(server_status(shared, conn.caller().scope())),
         "server.stop" | "server.restart" | "machine.add" | "machine.connect" | "machine.rename"
         | "machine.rm" => err(
             "refused",
             format!("{method} is managed by herdr-cluster, not through the API"),
         ),
-        "machine.list" => Reply::Ok(machine_list(shared, conn.caller().user())),
+        "machine.list" => Reply::Ok(machine_list(shared, conn.caller().scope())),
+        crate::workload::AUTH_METHOD => err(
+            "refused",
+            "cluster.authenticate is only for the workload listener, as its first request",
+        ),
         "templates.list" | "rpc.discover" => any_pod(shared, method, params).await,
         "terminal.list" => {
             let pods = conn
                 .caller()
-                .user()
-                .map(|u| shared.registry.pods_of_owner(&u.login));
+                .scope()
+                .map(|login| shared.registry.pods_of_owner(login));
             terminal_list(shared, params, visible_to(shared, conn.caller()), pods).await
         }
         "terminal.run" => terminal_run(shared, params, conn.caller()).await,
@@ -635,9 +821,12 @@ async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> 
             on_pod(shared, method, params, false).await
         }
         "doc.get" | "doc.set" => on_pod(shared, method, params, true).await,
-        "cluster.status" => Reply::Ok(match conn.caller().user() {
-            Some(user) => user_status(shared, user),
-            None => cluster_status(shared),
+        "cluster.status" => Reply::Ok(match conn.caller() {
+            Caller::Workload(w) => workload_status(shared, w),
+            c => match c.user() {
+                Some(user) => user_status(shared, user),
+                None => cluster_status(shared),
+            },
         }),
         "cluster.resume" => resume(shared, params).await,
         "cluster.admission" => cluster_admission(shared, conn.caller(), &params),
@@ -730,6 +919,13 @@ async fn gate(
 ) -> Result<(), Reply> {
     if !params.is_object() {
         *params = json!({});
+    }
+    // A pool's pods are brokered (checked when the stream opened, again here
+    // in case the set was relabelled since). Until the worker sets are
+    // listed, nobody knows whether this pod is a pool's: refuse.
+    fleet_known(shared)?;
+    if shared.registry.pool_of_pod(&origin.pod).is_some() {
+        return Err(forbidden(brokered_why(&origin.pod)));
     }
     let root = origin.root();
     let in_tree = |addr: &str| -> bool {
@@ -871,11 +1067,7 @@ fn owned_by(shared: &Shared, addr: &str, login: &str) -> bool {
 /// A user's terminal reference as `pod/tN`. `pod/tN` and `pod/name` must be
 /// theirs; a bare name or `tN` means one of their own sessions (a running
 /// one wins over finished ones), never someone else's.
-async fn resolve_owned(
-    shared: &Shared,
-    user: &ClientIdentity,
-    addr: &str,
-) -> Result<String, Reply> {
+async fn resolve_owned(shared: &Shared, login: &str, addr: &str) -> Result<String, Reply> {
     let a = if addr.contains('/') {
         canonical(shared, addr).await?
     } else {
@@ -884,7 +1076,7 @@ async fn resolve_owned(
             .list()
             .unwrap_or_default()
             .into_iter()
-            .filter(|s| s.owner.as_deref() == Some(user.login.as_str()))
+            .filter(|s| s.owner.as_deref() == Some(login))
             .filter(|s| {
                 s.name.as_deref() == Some(addr)
                     || s.session_id.split_once('/').is_some_and(|(_, l)| l == addr)
@@ -911,7 +1103,7 @@ async fn resolve_owned(
             }
         }
     };
-    if owned_by(shared, &a, &user.login) {
+    if owned_by(shared, &a, login) {
         Ok(a)
     } else {
         Err(forbidden(format!("{addr} is not one of your sessions")))
@@ -953,7 +1145,7 @@ async fn gate_user(
                     continue;
                 }
                 if let Some(t) = nonempty(params, key) {
-                    params[key] = Value::String(resolve_owned(shared, user, &t).await?);
+                    params[key] = Value::String(resolve_owned(shared, &user.login, &t).await?);
                 }
             }
             Ok(())
@@ -991,13 +1183,110 @@ async fn gate_user(
         {
             match nonempty(params, "terminal") {
                 Some(t) => {
-                    params["terminal"] = Value::String(resolve_owned(shared, user, &t).await?);
+                    params["terminal"] =
+                        Value::String(resolve_owned(shared, &user.login, &t).await?);
                     Ok(())
                 }
                 None => Err(forbidden("name a terminal")),
             }
         }
         _ => Err(forbidden(format!("{method} is for admins"))),
+    }
+}
+
+/// What a workload (lane 2) may do: run, watch and drive sessions in its own
+/// pools (`terminal.run/get/read/send/keys/wait/interrupt/kill/rm/label`,
+/// `terminal.list`, `events.subscribe`, `cluster.resume` without
+/// relocation), and `machine.exec`/`file.*` on its pools' pods. Never
+/// `terminal.attach` (no human steering), `doc.*`, `cluster.admission`,
+/// scaling, relocation, puts, or anything of anyone else's.
+///
+/// On success, a terminal the call targets is rewritten to its `pod/tN`, so
+/// the handler routes exactly what was checked.
+async fn gate_workload(
+    shared: &Shared,
+    w: &WorkloadIdentity,
+    method: &str,
+    params: &mut Value,
+) -> Result<(), Reply> {
+    if !params.is_object() {
+        *params = json!({});
+    }
+    // A workload is not a terminal; it names no caller.
+    params.as_object_mut().expect("object").remove("caller");
+    let me = w.service_account.as_str();
+    let nonempty = |p: &Value, k: &str| {
+        p.get(k)
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+    };
+    match method {
+        "hello" | "server.status" | "machine.list" | "templates.list" | "rpc.discover"
+        | "cluster.status" => Ok(()),
+        "terminal.list" | "events.subscribe" | "terminal.run" => {
+            for key in ["terminal", "children_of", "parent"] {
+                if method == "terminal.run" && key != "parent" {
+                    continue;
+                }
+                if let Some(t) = nonempty(params, key) {
+                    params[key] = Value::String(resolve_owned(shared, me, &t).await?);
+                }
+            }
+            Ok(())
+        }
+        "cluster.resume" => {
+            if params.get("allow_relocate").and_then(Value::as_bool) == Some(true) {
+                return Err(forbidden(
+                    "workloads do not move sessions to another worker (allow_relocate)",
+                ));
+            }
+            let t = nonempty(params, "terminal").unwrap_or_default();
+            let mut found: Vec<String> = match shared.store.get(&t).ok().flatten() {
+                Some(s) => vec![s.session_id],
+                None => shared
+                    .store
+                    .find_all_by_name(&t)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| s.session_id)
+                    .collect(),
+            };
+            found.retain(|id| owned_by(shared, id, me));
+            match found.as_slice() {
+                [id] => {
+                    params["terminal"] = Value::String(id.clone());
+                    Ok(())
+                }
+                [] => Err(forbidden(format!("you have no session {t}"))),
+                _ => Err(err("ambiguous", format!("{t} is ambiguous: use pod/tN"))),
+            }
+        }
+        "terminal.get" | "terminal.read" | "terminal.send" | "terminal.keys" | "terminal.wait"
+        | "terminal.interrupt" | "terminal.kill" | "terminal.rm" | "terminal.label" => {
+            match nonempty(params, "terminal") {
+                Some(t) => {
+                    params["terminal"] = Value::String(resolve_owned(shared, me, &t).await?);
+                    Ok(())
+                }
+                None => Err(forbidden("name a terminal")),
+            }
+        }
+        "machine.exec" | "file.read" | "file.write" | "file.edit" => {
+            let on = nonempty(params, "on").ok_or_else(|| {
+                forbidden(format!("{method} needs on: <pod>, one of your pools' pods"))
+            })?;
+            let pod = split_address(&on).map(|(p, _)| p).unwrap_or(&on);
+            if shared.registry.owner_of_pod(pod).as_deref() == Some(me) {
+                Ok(())
+            } else {
+                Err(forbidden(format!("{pod} is not one of your pools' pods")))
+            }
+        }
+        "terminal.attach" => Err(forbidden(
+            "terminal.attach is for people: workloads drive sessions through the API only",
+        )),
+        _ => Err(forbidden(format!("{method} is not available to workloads"))),
     }
 }
 
@@ -1014,8 +1303,8 @@ fn visible_to(shared: &Arc<Shared>, caller: Caller<'_>) -> Option<Visible> {
                     .is_some_and(|r| shared.store.in_tree(r, addr).unwrap_or(false))
             }) as Visible)
         }
-        c => c.user().map(|u| {
-            let login = u.login.clone();
+        c => c.scope().map(|login| {
+            let login = login.to_string();
             let shared = shared.clone();
             Arc::new(move |t: &Value| owned_by(&shared, t.as_str().unwrap_or(""), &login))
                 as Visible
@@ -1286,11 +1575,11 @@ fn local_doc(shared: &Shared, method: &str, params: &Value) -> Reply {
 // ---------------------------------------------------------------------------
 // Status
 
-fn server_status(shared: &Shared, user: Option<&ClientIdentity>) -> Value {
+fn server_status(shared: &Shared, user: Option<&str>) -> Value {
     let (mut live, mut finished) = (0u64, 0u64);
-    if let Some(u) = user {
+    if let Some(login) = user {
         for s in shared.store.list().unwrap_or_default() {
-            if s.owner.as_deref() == Some(u.login.as_str()) {
+            if s.owner.as_deref() == Some(login) {
                 match s.state {
                     SessionState::Running => live += 1,
                     _ => finished += 1,
@@ -1329,9 +1618,9 @@ fn server_status(shared: &Shared, user: Option<&ClientIdentity>) -> Value {
     })
 }
 
-fn machine_list(shared: &Shared, user: Option<&ClientIdentity>) -> Value {
+fn machine_list(shared: &Shared, user: Option<&str>) -> Value {
     let pods = match user {
-        Some(u) => shared.registry.pods_of_owner(&u.login),
+        Some(login) => shared.registry.pods_of_owner(login),
         None => shared.registry.pod_names(),
     };
     let machines: Vec<Value> = pods
@@ -1405,6 +1694,39 @@ fn user_status(shared: &Shared, user: &ClientIdentity) -> Value {
         })).collect::<Vec<_>>(),
         "connected": shared.registry.pods_of_owner(&user.login),
         "max_sessions": shared.cfg.max_sessions_per_user,
+        "admission": {"open": shared.admission_open.load(Ordering::SeqCst)},
+    })
+}
+
+/// `cluster.status` for a workload: its pools, sessions, queue and quota.
+fn workload_status(shared: &Shared, w: &WorkloadIdentity) -> Value {
+    let me = w.service_account.as_str();
+    let mine: Vec<PersistedSession> = shared
+        .store
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.owner.as_deref() == Some(me))
+        .collect();
+    let count = |f: fn(&SessionState) -> bool| mine.iter().filter(|s| f(&s.state)).count();
+    json!({
+        "name": shared.cfg.name,
+        "you": {"service_account": me, "role": "workload", "pools": w.pools},
+        "sessions": {
+            "running": count(|s| *s == SessionState::Running),
+            "orphaned": count(|s| *s == SessionState::Orphaned),
+            "exited": count(|s| matches!(s, SessionState::Exited(_))),
+        },
+        "queued": shared.admission.queued_for(Some(me)),
+        "workers": shared.registry.sets_of_owner(me).into_iter().map(|s| json!({
+            "set": s.name,
+            "pool": s.pool,
+            "replicas": s.replicas,
+            "max_replicas": s.max_replicas.unwrap_or(1),
+            "sessions_per_pod": s.sessions_per_pod.unwrap_or(1),
+        })).collect::<Vec<_>>(),
+        "connected": shared.registry.pods_of_owner(me),
+        "max_sessions": quota_for(shared, me),
         "admission": {"open": shared.admission_open.load(Ordering::SeqCst)},
     })
 }
@@ -1591,6 +1913,8 @@ fn pool_has(shared: &Shared, pool: &Pool, pod: &str) -> bool {
         pending: 0,
         account_healthy: true,
         owner: set.as_ref().and_then(|s| s.owner.clone()),
+        pool: set.as_ref().and_then(|s| s.pool.clone()),
+        slots: None,
         set: set.map(|s| s.name),
     };
     pool.admits(&view)
@@ -1695,6 +2019,23 @@ fn started_by(
     Ok(who)
 }
 
+/// Live, starting and queued sessions `login` may have: a person's
+/// `HERDR_MAX_SESSIONS_PER_USER`; a workload's, its pools' slots (each set's
+/// `herdr.dev/max-replicas` x `herdr.dev/sessions-per-pod`, default 1 x 1).
+pub fn quota_for(shared: &Shared, login: &str) -> usize {
+    if !crate::workload::is_workload_owner(login) {
+        return shared.cfg.max_sessions_per_user;
+    }
+    shared
+        .registry
+        .sets_of_owner(login)
+        .iter()
+        .map(|s| {
+            s.max_replicas.unwrap_or(1).max(0) as usize * s.sessions_per_pod.unwrap_or(1) as usize
+        })
+        .sum()
+}
+
 /// A run being placed for a non-admin owner: counts toward their quota
 /// until it is in the WAL (or failed).
 struct Placing<'a> {
@@ -1704,10 +2045,10 @@ struct Placing<'a> {
 
 impl<'a> Placing<'a> {
     fn claim(shared: &'a Shared, login: &str) -> Result<Self, Reply> {
+        let max = quota_for(shared, login);
         let mut placing = shared.placing.lock().expect("placing");
         let live = shared.store.live_owned(login).unwrap_or(0);
         let n = placing.get(login).copied().unwrap_or(0);
-        let max = shared.cfg.max_sessions_per_user;
         if live + n >= max {
             return Err(err(
                 "quota",
@@ -1747,6 +2088,11 @@ fn run_owner(shared: &Shared, caller: Caller<'_>) -> Option<Owner> {
         Caller::Person(id) => Some(Owner {
             login: id.login.clone(),
             admin: id.role == Role::Admin,
+        }),
+        // A workload's runs are its ServiceAccount's; never an admin's.
+        Caller::Workload(w) => Some(Owner {
+            login: w.service_account.clone(),
+            admin: false,
         }),
         Caller::Pod(o) => o
             .root()
@@ -1803,6 +2149,9 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
     // client sends.
     let forced = match caller {
         Caller::Person(id) => Some(id.started_by()),
+        // A workload's runs carry its own identity; who asked for the job is
+        // the workload's business (its own audit), never a label it sends.
+        Caller::Workload(w) => Some(w.started_by()),
         _ => None,
     };
     let who = match started_by(shared, &mut params, from.is_some(), forced) {
@@ -1878,7 +2227,7 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
                     .await
                 {
                     Ok(r) => r,
-                    Err(e) => return err("unavailable", format!("cluster at capacity: {e}")),
+                    Err(e) => return at_capacity(format!("cluster at capacity: {e}")),
                 },
             }
         }
@@ -2076,8 +2425,8 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
             Ok((pod, _)) => vec![pod],
             Err(r) => return r,
         },
-        None => match conn.caller().user() {
-            Some(u) => shared.registry.pods_of_owner(&u.login),
+        None => match conn.caller().scope() {
+            Some(login) => shared.registry.pods_of_owner(login),
             None => shared.registry.pod_names(),
         },
     };
@@ -2528,7 +2877,7 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
         };
         match shared.admission.admit(&req).await {
             Ok(r) => r.pod.clone(),
-            Err(e) => return err("unavailable", format!("no worker to relocate to: {e}")),
+            Err(e) => return at_capacity(format!("no worker to relocate to: {e}")),
         }
     } else {
         return err(

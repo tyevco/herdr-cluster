@@ -201,8 +201,9 @@ set).
   (an owner's pod without `cluster-swap.dev/account-healthy` takes no runs;
   other pods count as healthy until it says `"false"`). If the pod cannot start
   (Pending, no room), the run fails after the admission timeout
-  (`HERDR_ADMISSION_TIMEOUT`) with "cluster at capacity". Raise the timeout to
-  cover a pod's start.
+  (`HERDR_ADMISSION_TIMEOUT`) with "cluster at capacity" (`data.kind:
+  "unavailable"`, `data.reason: "capacity"`). Raise the timeout to cover a
+  pod's start.
 * **Idle:** an owner's pod with no live sessions (and no run waiting for it)
   for `HERDR_OWNER_IDLE_SECS` (default 900) is drained with the usual
   handshake and its set scaled to 0; a run that queues for it during the
@@ -271,6 +272,126 @@ The agent serves the socket at `HERDR_HC_SOCKET` (default
 `/run/herdr/hc.sock`, mode 0600; empty turns it off). While the cluster link is
 down, a client waits up to 5 s and is then refused.
 
+## Workloads (lane 2)
+
+People (lane 1, above) use the cluster interactively. **Workloads** are
+services, such as a job runner, that use it as a session host for their own
+**pools** of worker pods. A workload is never a person and never an admin.
+
+**Identity.** Workloads have their own listener, `HERDR_WORKLOAD_LISTEN`
+(e.g. `0.0.0.0:9480`; off unless set), reachable in-cluster only (never through
+the tailnet). The first request on each connection presents a projected
+ServiceAccount token for the workload audience (`HERDR_WORKLOAD_AUDIENCE`,
+default `herdr-cluster-workload`, never the agents' `herdr-cluster`):
+
+```json
+{"jsonrpc": "2.0", "id": 0, "method": "cluster.authenticate", "params": {"token": "<jwt>"}}
+```
+
+The cluster checks it with a `TokenReview` (cached a minute by the token's
+SHA-256, like the agents') and answers
+`{"service_account": "system:serviceaccount:agents:runner-a", "pools": ["pool-a"]}`;
+then the connection speaks the hc protocol (`hello`, ...) as that workload.
+`HERDR_WORKLOAD_POOLS` says which ServiceAccount may use which pools:
+
+```sh
+HERDR_WORKLOAD_POOLS="agents/runner-a=pool-a,pool-b; agents/runner-b=pool-c"
+```
+
+A pool belongs to one workload (the cluster refuses to start otherwise). Not
+authenticated, the wrong audience, a ServiceAccount the map does not name, a
+review that fails, or any other first request: `data.kind:
+"unauthenticated"`, and the connection closes. `cluster.authenticate`
+anywhere else (the tailnet, the unix socket, in-pod `hc`) is refused. A
+tailnet login that looks like a ServiceAccount (`system:serviceaccount:...`)
+is refused, so a person can never be taken for a workload.
+
+**Pools.** A pool is a worker StatefulSet labelled `app: herdr-worker`,
+`herdr.dev/pool: <pool>` and `herdr.dev/brokered: "true"` (its pod template
+carries the same labels), e.g. `herdr-worker-<pool>`, with its own
+ServiceAccount, PVCs and Secrets. Its owner is the workload
+`HERDR_WORKLOAD_POOLS` gives it to; a `herdr.dev/owner` annotation on a pool is
+ignored. So:
+
+* **Brokered only.** `hc` inside a pool's pods never reaches the cluster: the
+  agent's `ClientRpc` streams from them are refused (`data.kind:
+  "forbidden"`), whatever the pod's agent serves. Deploy pool pods with
+  `HERDR_HC_SOCKET=""` and without the hc shim anyway. A pool labelled
+  `herdr.dev/brokered: "false"` is used by nobody (pools have no direct mode).
+* **Never for people.** No user's or admin's run is placed on a pool's pods,
+  and a pin (`on`, `herdr-cluster/on`) to one is `forbidden`; pool pods are
+  not "nobody's" for the admin pool. Users do not see pool sessions (their
+  owner is the workload); admins and operators do. Operators (the unix
+  socket) still pin anywhere.
+* **One workload each.** A pool no workload is given is used by nobody; a
+  pool is given to one workload only.
+* Pool pods take runs unless cluster-swap marks them
+  `cluster-swap.dev/account-healthy: "false"`; they never wait for a person's
+  account. The legacy set cannot be a pool.
+* Until the worker sets are listed, in-pod `hc` is refused with `data.kind:
+  "unavailable"` (whether the pod is a pool's is not known yet).
+
+**What a workload may do.** Its sessions belong to its ServiceAccount
+(`PersistedSession.owner = system:serviceaccount:<ns>:<sa>`), like a user's
+belong to their login, and it reaches nothing else:
+
+| | |
+|---|---|
+| allowed, own sessions only | `terminal.run` (placed within its pools), `terminal.get/read/send/keys/wait/interrupt/kill/rm/label`, `terminal.list`, `events.subscribe`, `cluster.resume` (same pod, no `allow_relocate`) |
+| allowed, its pools' pods only | `machine.exec`, `file.read/write/edit`, with `on: <pod>` (required) |
+| views of its own | `hello`, `server.status`, `machine.list`, `cluster.status` (its pools, sessions, queue, quota), `templates.list`, `rpc.discover` |
+| refused (`forbidden`) | `terminal.attach` (no human steering), `terminal.keep`, `terminal.put*`, `doc.*`, `cluster.admission`, relocation, `machine.add/rm/...`, `server.stop/restart`, anything of another owner's |
+
+* **Placement:** within its pools only; a pin (`on`, `herdr-cluster/on`) to any
+  other pod (another pool, a person's, the legacy set) is `forbidden`. A pin
+  inside its pools skips the scheduler's filters, as for everyone.
+* **Slots:** a pool pod holds at most `herdr.dev/sessions-per-pod` (default 1)
+  live sessions, an idle agent included (one job per slot), not the
+  cluster-wide `HERDR_MAX_SESSIONS_PER_POD`.
+* **Quota:** live + starting + queued sessions of a workload are capped at its
+  pools' slots, the sum over its sets of `herdr.dev/max-replicas` x
+  `herdr.dev/sessions-per-pod` (default 1 x 1); past that `data.kind:
+  "quota"`. Raise `sessions-per-pod` for helpers.
+* **started-by** is always the workload (`ns/sa <system:serviceaccount:ns:sa>`,
+  also `HERDR_STARTED_BY`); a label or variable it sends is dropped. Who asked
+  for a job is the runner's own audit.
+* **Backpressure:** no room within `HERDR_ADMISSION_TIMEOUT` answers
+  `data.kind: "unavailable"` with `data.reason: "capacity"` ("cluster at
+  capacity"), so a runner can tell it from a worker being offline and requeue;
+  `quota`, `closed` (an admin's `cluster.admission {"open": false}` stops
+  workloads too) and `unavailable` are backpressure as well.
+* **Audit:** its lines carry `login` = the ServiceAccount, `role:
+  "workload"`, and `pool` (the pool of the pod reached, or its pools); refused
+  connections log `cluster.authenticate` with `unauthenticated`. Never the token.
+
+**Scaling.** A pool starts at 0 replicas if you like. When a workload's run
+waits for room, the autoscaler adds one pod to its pool at a time, up to the
+set's `herdr.dev/max-replicas` (default 1), and only once every pod the set
+already has has connected (a pod that cannot start holds further growth; the
+run then fails with "cluster at capacity" after the admission timeout). A pool
+pod with no live sessions (and no run waiting for it) for
+`HERDR_OWNER_IDLE_SECS` is drained with the usual handshake, highest ordinal
+first, down to 0. People's sets and the legacy set scale as before.
+
+**Connecting a runner.** `herdr-bridge` (or `herdr-cluster bridge`) does the
+authentication for hc clients: with `--token-file` it reads the token (again
+for every connection) and sends `cluster.authenticate` first; with `--listen`
+it serves a local unix socket (mode 0600) for `HC_SOCKET`, one authenticated
+connection to the cluster per client:
+
+```sh
+herdr-bridge --addr herdr-cluster.herdr:9480 \
+  --token-file /var/run/secrets/herdr/herdr-cluster-workload/token \
+  --listen /run/herdr/hc.sock &
+HC_SOCKET=/run/herdr/hc.sock hc run --bg --json --no-parent --name j-ab12 -- claude ...
+```
+
+`HERDR_WORKLOAD_TOKEN_FILE` stands for `--token-file`. The runner's pod needs
+a projected token with the workload audience (`expirationSeconds` up to 3600),
+a NetworkPolicy allowing it to reach the workload port, and nothing else from
+this repo. The cluster's hc version (`hello.version`) is the oldest of its
+workers' cores; a runner pinned to a version checks it there.
+
 ## Build and test
 
 Linux is the target. On this Windows machine there is no MSVC linker, so build in WSL:
@@ -323,6 +444,10 @@ What a deployment must provide for herdr-cluster:
   PROXY header and so picks who they are, and userspace tailscaled forwards
   tailnet connections `serve` does not take to `127.0.0.1` and `::1` on the
   same port.
+* workloads (lane 2, optional): `HERDR_WORKLOAD_LISTEN`, `HERDR_WORKLOAD_POOLS`,
+  and the cluster's ServiceAccount allowed to create `tokenreviews` (also
+  with `--auth shared`); each workload pod gets a projected token with the
+  workload audience (see [Workloads](#workloads-lane-2)).
 * worker pods: ServiceAccount `herdr-worker`
   (`automountServiceAccountToken: false`), a projected token with audience
   `herdr-cluster` mounted at `/var/run/secrets/herdr/herdr-cluster/token`,
@@ -343,7 +468,8 @@ What a deployment must provide for herdr-cluster:
   cluster's ServiceAccount needs `create` on
   `authentication.k8s.io/tokenreviews`. `--worker-service-account` (env
   `WORKER_SERVICE_ACCOUNT`, default `herdr-worker`) names the workers'
-  ServiceAccount.
+  ServiceAccounts, comma-separated (`herdr-worker,pool-a-worker`; `ns/name`
+  for another namespace): lane 2 pools run their workers as their own.
 * `shared` (the default with `--no-k8s`): agents present `HERDR_CLUSTER_TOKEN`
   and name their own pod. For development and tests; never give the shared
   token to worker pods.

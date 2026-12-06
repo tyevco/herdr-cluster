@@ -11,10 +11,12 @@ async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
     let args = match cli.cmd {
-        Some(Command::Bridge { addr, .. }) => {
+        Some(Command::Bridge {
+            addr, token_file, ..
+        }) => {
             // Exit rather than return: dropping the runtime would wait for
             // the blocking stdin read, which cannot be cancelled.
-            let code = match bridge(&addr).await {
+            let code = match bridge(&addr, token_file.as_deref()).await {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("herdr-cluster bridge: {e:#}");
@@ -39,16 +41,24 @@ async fn main() -> anyhow::Result<()> {
     if !k8s_auth && cfg.token.is_empty() {
         anyhow::bail!("--auth shared needs HERDR_CLUSTER_TOKEN: agents are refused without it");
     }
-    let reviewer = if k8s_auth {
-        Some(token_reviewer().await?)
+    // One TokenReview client serves agents (`--auth k8s`) and workloads
+    // (`HERDR_WORKLOAD_LISTEN`), whichever are on.
+    let workloads_on = cfg.workload_listen.is_some();
+    let review: Option<Arc<dyn herdr_cluster::auth::TokenReviewer>> = if k8s_auth || workloads_on {
+        Some(Arc::from(token_reviewer().await?))
     } else {
         None
     };
+    let boxed = |r: &Arc<dyn herdr_cluster::auth::TokenReviewer>| -> Box<dyn herdr_cluster::auth::TokenReviewer> {
+        Box::new(r.clone())
+    };
+    let reviewer = review.as_ref().filter(|_| k8s_auth).map(boxed);
+    let workload_reviewer = review.as_ref().filter(|_| workloads_on).map(boxed);
     let scaler = make_scaler(&cfg).await;
     let watch =
         (cfg.scale.is_some() || k8s_auth).then(|| (cfg.namespace.clone(), cfg.statefulset.clone()));
     tracing::info!(auth = ?cfg.auth, "agent authentication");
-    let mut running = herdr_cluster::start_with(cfg, scaler, reviewer).await?;
+    let mut running = herdr_cluster::start_full(cfg, scaler, reviewer, workload_reviewer).await?;
     #[cfg(feature = "k8s")]
     if let Some((namespace, statefulset)) = watch {
         tokio::spawn(herdr_cluster::k8s::watch_worker_sets(
@@ -107,8 +117,8 @@ async fn make_scaler(cfg: &ClusterConfig) -> Option<Arc<dyn herdr_cluster::k8s::
 /// stdin/stdout <-> the cluster's client listener, so hc can dial the cluster
 /// like any machine. The same code as the portable `herdr-bridge` binary that
 /// teammates install (crates/herdr-bridge).
-async fn bridge(addr: &str) -> anyhow::Result<()> {
-    herdr_bridge::run(addr)
+async fn bridge(addr: &str, token_file: Option<&std::path::Path>) -> anyhow::Result<()> {
+    herdr_bridge::run_with(addr, token_file)
         .await
         .map_err(|e| anyhow::anyhow!("{addr}: {e}"))
 }
