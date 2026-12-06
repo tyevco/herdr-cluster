@@ -50,6 +50,14 @@ machine of that name); PowerShell takes the same as `-Port`, `-Name`, ….
 Then `hc ls`, `hc run --bg --on k3s claude`. You see and touch only your own
 sessions.
 
+**Check your connection** with `herdr-bridge doctor --addr <tailnet-host>:9478`:
+it connects, shows who the cluster takes you for (login, role), your pods
+(Claude account healthy or waiting, drain state, heartbeat age), the latency
+of calls the cluster answers itself, and whether the tailnet path is direct or
+relayed through DERP (via the local `tailscale ping`; `--no-tailscale` skips
+it). It runs nothing and takes no session slot. `--json` for scripts; exit
+code 1 when the connection, `hello` or identity fails.
+
 Releases are cut by pushing a `v*` tag (`.github/workflows/release.yml`).
 
 ## Using it
@@ -76,6 +84,8 @@ with the tailnet grant get in (see [Client identity](#client-identity)).
 
 ```sh
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.status"}' | herdr-bridge --addr <tailnet-host>:9478
+# who you are, your pods' account health, drain state, heartbeat age (cheap: no pod asked)
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.whoami"}' | herdr-bridge --addr <tailnet-host>:9478
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.resume","params":{"terminal":"herdr-worker-1/t3","allow_relocate":true}}' \
   | herdr-bridge --addr <tailnet-host>:9478
 # admins: stop (or allow again) new runs from users
@@ -396,7 +406,7 @@ belong to their login, and it reaches nothing else:
 |---|---|
 | allowed, own sessions only | `terminal.run` (placed within its pools), `terminal.get/read/send/keys/wait/interrupt/kill/rm/label`, `terminal.list`, `events.subscribe`, `cluster.resume` (same pod, no `allow_relocate`) |
 | allowed, its pools' pods only | `machine.exec`, `file.read/write/edit`, with `on: <pod>` (required) |
-| views of its own | `hello`, `server.status`, `machine.list`, `cluster.status` (its pools, sessions, queue, quota), `templates.list`, `rpc.discover` |
+| views of its own | `hello`, `server.status`, `machine.list`, `cluster.status` (its pools, sessions, queue, quota), `cluster.whoami`, `templates.list`, `rpc.discover` |
 
 `cluster.status` for a workload also lists each of its pools as its connected
 pods stand: `pools: [{"name", "core_version", "pods", "slots_used",

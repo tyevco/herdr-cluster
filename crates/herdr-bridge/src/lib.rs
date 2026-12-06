@@ -20,6 +20,8 @@
 use std::io;
 use std::path::Path;
 
+pub mod doctor;
+
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Pipe stdin/stdout to `addr`: `host:port` of the client TCP listener, or
