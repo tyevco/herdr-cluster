@@ -16,6 +16,7 @@ on:
   pull_request:
     paths:
       - "crates/herdr-bridge/**"
+      - "skills/**"
       - ".github/workflows/release.yml"
       - "Cargo.lock"
   workflow_dispatch:
@@ -97,8 +98,10 @@ jobs:
           # The install scripts ride along, so teammates fetch them from the
           # release too (main holds no code).
           cp scripts/install-bridge.sh scripts/install-bridge.ps1 dist/
+          # The Claude Code skill for teammates (install-bridge --with-skill).
+          cp skills/herdr-cluster/SKILL.md dist/herdr-cluster-SKILL.md
           cd dist
-          sha256sum herdr-bridge-* install-bridge.* > SHA256SUMS
+          sha256sum herdr-bridge-* install-bridge.* herdr-cluster-SKILL.md > SHA256SUMS
           cat SHA256SUMS
       - name: Publish
         env:

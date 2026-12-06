@@ -14,6 +14,10 @@
 # alone. A machine of the same name that points elsewhere is replaced only with
 # -Force. In WSL, use install-bridge.sh with the Linux hc instead.
 #
+# -WithSkill also installs the herdr-cluster skill for Claude Code into
+# $env:CLAUDE_CONFIG_DIR (default ~\.claude)\skills\herdr-cluster\SKILL.md,
+# checked against SHA256SUMS too.
+#
 # Env: HERDR_BRIDGE_REPO (default tyevco/herdr-cluster) for forks;
 #      HERDR_BRIDGE_BASE_URL serves the release assets from elsewhere (an
 #      http(s) URL or a local folder; tests).
@@ -25,7 +29,8 @@ param(
     [string] $Sha256 = "",
     [string] $Dir = "",
     [switch] $NoMachine,
-    [switch] $Force
+    [switch] $Force,
+    [switch] $WithSkill
 )
 
 $ErrorActionPreference = "Stop"
@@ -102,6 +107,39 @@ try {
         Copy-Item $new $bridge
         Remove-Item -Force "$bridge.old" -ErrorAction SilentlyContinue
         Write-Host "installed $(& $bridge --version) into $bridge"
+    }
+
+    # --- 1b. the Claude Code skill (-WithSkill) -------------------------------
+    if ($WithSkill) {
+        $skillAsset = "herdr-cluster-SKILL.md"
+        $skillWant = $null
+        foreach ($line in Get-Content "$tmp\SHA256SUMS") {
+            $f = $line -split '\s+'
+            if ($f.Count -ge 2 -and $f[1].TrimStart("*") -eq $skillAsset) { $skillWant = $f[0].ToLower() }
+        }
+        if (-not $skillWant) { Fail "no $skillAsset in the $Version release" }
+        try { Fetch $skillAsset "$tmp\$skillAsset" } catch { Fail "cannot fetch $base/$skillAsset ($_)" }
+        if ((Sha256Of "$tmp\$skillAsset") -ne $skillWant) { Fail "checksum mismatch for $skillAsset" }
+        $text = [IO.File]::ReadAllText("$tmp\$skillAsset")
+        if ($Name -ne "k3s") {
+            # The skill says `k3s`; this hc calls the cluster something else.
+            $note = "> On this computer the cluster is the hc machine ``$Name``: read ``k3s`` below as ``$Name``."
+            $end = $text.IndexOf("`n---", 3)
+            if ($end -ge 0) {
+                $cut = $end + 4
+                $text = $text.Substring(0, $cut) + "`n`n" + $note + $text.Substring($cut)
+            }
+        }
+        $config = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME ".claude" }
+        $skillDir = Join-Path $config "skills\herdr-cluster"
+        New-Item -ItemType Directory -Force $skillDir | Out-Null
+        $skillFile = Join-Path $skillDir "SKILL.md"
+        if ((Test-Path $skillFile) -and ([IO.File]::ReadAllText($skillFile) -ceq $text)) {
+            Write-Host "the herdr-cluster skill is up to date in $skillDir"
+        } else {
+            [IO.File]::WriteAllText($skillFile, $text, (New-Object Text.UTF8Encoding $false))
+            Write-Host "installed the herdr-cluster skill into $skillDir"
+        }
     }
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
