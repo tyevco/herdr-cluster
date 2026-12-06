@@ -606,7 +606,7 @@ the oldest among its own pools' pods instead.
 | `hc` clients per pod through its agent | 32 |
 | requests in progress per connection | 64 (more get `data.kind: "busy"`) |
 | chunked puts open per connection | 8 |
-| yamux per agent link | 256 streams, 64 MiB receive window |
+| yamux per agent link | 224 streams open at once, both directions (more are refused with `data.kind: "at_capacity"`, the link stays up; yamux itself would end the whole link past 256), 64 MiB receive window; `cluster.status` reports each pod's `streams` |
 | calls to a worker | 60 s; waits (`terminal.wait`, `machine.exec`, `wait: true`) their own `timeout` + 30 s, else 1 h (exec 630 s) |
 | WAL rows per pod | `--wal-sessions-per-pod` (env `HERDR_WAL_SESSIONS_PER_POD`, 512); a new one displaces the pod's oldest finished row |
 | WAL retention | exited rows 24 h, orphaned rows 7 days (children move up to the removed row's parent) |

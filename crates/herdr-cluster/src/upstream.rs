@@ -29,7 +29,27 @@ pub async fn open(shared: &Shared, pod: &str) -> Result<MuxStream, RpcError> {
         .registry
         .opener(pod)
         .ok_or_else(|| unavailable(pod))?;
-    Ok(opener.open_with(&StreamHeader::ProxyUds).await?)
+    opener
+        .open_with(&StreamHeader::ProxyUds)
+        .await
+        .map_err(|e| {
+            if herdr_proto::is_at_capacity(&e) {
+                at_capacity(pod, &e)
+            } else {
+                e.into()
+            }
+        })
+}
+
+/// `pod`'s link carries its limit of streams: `at_capacity`. The link stays
+/// up; the call can be retried once streams free up.
+fn at_capacity(pod: &str, e: &std::io::Error) -> RpcError {
+    let message = format!("worker {pod}: {e}");
+    RpcError::Remote {
+        kind: "at_capacity".into(),
+        error: json!({"code": -32000, "message": message, "data": {"kind": "at_capacity"}}),
+        message,
+    }
 }
 
 /// How long a core may take to answer `hello`.
