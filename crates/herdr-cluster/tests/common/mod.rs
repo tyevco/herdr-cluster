@@ -113,9 +113,11 @@ impl MockCore {
                     json!({"text": format!("screen of {}", t["address"].as_str().unwrap()), "complete": true, "how": "screen"}),
                 )
             }
+            // `mock` names the core that answered, so tests can tell where a call went.
             "machine.exec" => Ok(
-                json!({"code": 0, "stdout": "", "stderr": "", "truncated": false, "timed_out": false, "ms": 1}),
+                json!({"code": 0, "stdout": "", "stderr": "", "truncated": false, "timed_out": false, "ms": 1, "mock": self.addr}),
             ),
+            "file.read" => Ok(json!({"text": "", "lines": 0, "mock": self.addr})),
             "templates.list" => Ok(json!({"templates": [{"name": "reviewer"}]})),
             _ => Err(("unknown_method", method.to_string())),
         }
