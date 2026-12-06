@@ -1315,3 +1315,271 @@ async fn owners_hear_when_their_agents_are_done_or_blocked() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert!(hooks.try_recv().is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Toolchain variants: one StatefulSet per variant, picked per run.
+
+const AR_POD: &str = "herdr-worker-alice-rust-0";
+const CR_POD: &str = "herdr-worker-carol-rust-0";
+
+fn variant_set(slug: &str, login: &str, variant: &str, replicas: i32) -> WorkerSet {
+    WorkerSet {
+        name: format!("herdr-worker-{slug}-{variant}"),
+        variant: Some(variant.into()),
+        ..owner_set(slug, login, replicas)
+    }
+}
+
+/// Alice: default and rust sets; Bob: default only; Carol (admin): a rust
+/// set, with the unowned legacy set as her default.
+fn with_variants(c: &herdr_cluster::Running, alice_rust: i32) {
+    c.shared.registry.set_worker_sets(vec![
+        owner_set("alice", "alice@example.com", 1),
+        variant_set("alice", "alice@example.com", "rust", alice_rust),
+        owner_set("bob", "bob@example.com", 1),
+        variant_set("carol", "carol@example.com", "rust", 1),
+    ]);
+    for p in [AR_POD, CR_POD] {
+        leased(c, p);
+    }
+}
+
+fn run_variant(argv: &str, variant: &str) -> Value {
+    json!({"argv": [argv], "labels": {"herdr.dev/variant": variant}})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_variant_label_picks_the_callers_set_of_that_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup(&dir, 5).await;
+    with_variants(&c, 1);
+    let mut ws = Vec::new();
+    for p in [A_POD, AR_POD, B_POD, CR_POD, L_POD] {
+        ws.push(worker(&c, p).await);
+        until_ready(&c, p).await;
+    }
+    let mut alice = person(&c, ALICE).await;
+    let mut bob = person(&c, BOB).await;
+    let mut carol = person(&c, CAROL).await;
+
+    // No label: her default set. `rust`: her rust set. `default` says so.
+    let at = |r: &Value| ok(r)["address"].as_str().unwrap().to_string();
+    let a = at(&alice.call("terminal.run", json!({"argv": ["bash"]})).await);
+    assert!(a.starts_with(A_POD), "{a}");
+    let ar = at(&alice
+        .call("terminal.run", run_variant("cargo", "rust"))
+        .await);
+    assert!(ar.starts_with(AR_POD), "{ar}");
+    let ad = at(&alice
+        .call("terminal.run", run_variant("bash", "default"))
+        .await);
+    assert!(ad.starts_with(A_POD), "{ad}");
+    // Both sets are her own: she sees and reaches the rust session, Bob not.
+    assert!(addresses(&alice.call("terminal.list", json!({})).await).contains(&ar));
+    let r = bob.call("terminal.read", json!({"terminal": ar})).await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    // A pin to her rust pod is her own pool too, unless the run asked for
+    // another variant.
+    let r = alice
+        .call("terminal.run", json!({"argv": ["bash"], "on": AR_POD}))
+        .await;
+    assert!(at(&r).starts_with(AR_POD), "{r}");
+    let mut pinned = run_variant("bash", "default");
+    pinned["on"] = json!(AR_POD);
+    assert_eq!(kind(&alice.call("terminal.run", pinned).await), "forbidden");
+
+    // A variant she has no set of: forbidden, naming hers.
+    let r = alice.call("terminal.run", run_variant("go", "go")).await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    let msg = r["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("no go pool; ask your admin"), "{msg}");
+    assert_eq!(r["error"]["data"]["variants"], json!(["default", "rust"]));
+    let r = bob.call("terminal.run", run_variant("cargo", "rust")).await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    assert_eq!(r["error"]["data"]["variants"], json!(["default"]));
+
+    // The admin's legacy set is her default variant; her rust set is hers.
+    let r = carol.call("terminal.run", json!({"argv": ["bash"]})).await;
+    assert!(at(&r).starts_with(L_POD), "{r}");
+    let r = carol
+        .call("terminal.run", run_variant("cargo", "rust"))
+        .await;
+    assert!(at(&r).starts_with(CR_POD), "{r}");
+
+    // whoami lists each variant and its state.
+    let w = ok(&alice.call("cluster.whoami", json!({})).await).clone();
+    let vs: Vec<(String, String)> = w["variants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["variant"].as_str().unwrap().into(),
+                v["state"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        vs,
+        [
+            ("default".into(), "up".into()),
+            ("rust".into(), "up".into())
+        ],
+        "{w}"
+    );
+    assert_eq!(
+        w["variants"][1]["sets"][0]["set"],
+        "herdr-worker-alice-rust"
+    );
+    let w = ok(&carol.call("cluster.whoami", json!({})).await).clone();
+    assert_eq!(w["variants"][0]["sets"][0]["set"], "herdr-worker", "{w}");
+    assert_eq!(w["variants"][1]["variant"], "rust", "{w}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_quota_counts_every_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup(&dir, 2).await;
+    with_variants(&c, 1);
+    let _wa = worker(&c, A_POD).await;
+    let _war = worker(&c, AR_POD).await;
+    for p in [A_POD, AR_POD] {
+        until_ready(&c, p).await;
+    }
+    let mut alice = person(&c, ALICE).await;
+    ok(&alice.call("terminal.run", json!({"argv": ["bash"]})).await);
+    ok(&alice
+        .call("terminal.run", run_variant("cargo", "rust"))
+        .await);
+    // Two live across her sets: a third is over quota in either.
+    for p in [run_variant("cargo", "rust"), json!({"argv": ["bash"]})] {
+        let r = alice.call("terminal.run", p).await;
+        assert_eq!(kind(&r), "quota", "{r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sub_agent_stays_on_its_parents_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup(&dir, 5).await;
+    with_variants(&c, 1);
+    let core = MockCore::start().await;
+    let ws = tempfile::tempdir().unwrap();
+    let sock = ws.path().join("run/hc.sock");
+    let mut acfg = agent_config(&c.agent_addr.to_string(), AR_POD, &core, ws.path(), 0.1);
+    acfg.hc_socket = Some(sock.clone());
+    let _agent = tokio::spawn(herdr_agent::run(acfg));
+    until_ready(&c, AR_POD).await;
+    let _wa = worker(&c, A_POD).await;
+    until_ready(&c, A_POD).await;
+
+    let mut alice = person(&c, ALICE).await;
+    let r = alice
+        .call("terminal.run", run_variant("claude", "rust"))
+        .await;
+    assert_eq!(ok(&r)["address"], format!("{AR_POD}/t1"));
+    core.terminals.lock().unwrap()[0]["pid"] = json!(std::process::id());
+
+    // No label: the parent's variant (and pod), not her default set.
+    let r = hc(
+        &sock,
+        "terminal.run",
+        json!({"argv": ["cargo"], "caller": "ppid:1"}),
+    )
+    .await;
+    let kid = ok(&r)["address"].as_str().unwrap().to_string();
+    assert!(kid.starts_with(AR_POD), "{kid}");
+    // A label picks another of her variants.
+    let mut p = run_variant("bash", "default");
+    p["caller"] = json!("ppid:1");
+    let r = hc(&sock, "terminal.run", p).await;
+    let other = ok(&r)["address"].as_str().unwrap().to_string();
+    assert!(other.starts_with(A_POD), "{other}");
+    assert_eq!(
+        c.shared
+            .store
+            .get(&other)
+            .unwrap()
+            .unwrap()
+            .owner
+            .as_deref(),
+        Some("alice@example.com")
+    );
+    // Not one she lacks.
+    let mut p = run_variant("go", "go");
+    p["caller"] = json!("ppid:1");
+    assert_eq!(kind(&hc(&sock, "terminal.run", p).await), "forbidden");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_variant_set_scales_up_for_a_run_and_back_down() {
+    use herdr_cluster::k8s::{self, MemScaler, Scaler};
+    use std::sync::Arc;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let scaler = Arc::new(MemScaler::new(1));
+    scaler.put("herdr-worker-alice", 0);
+    scaler.put("herdr-worker-alice-rust", 0);
+    scaler.put("herdr-worker-bob", 0);
+    scaler.put("herdr-worker-carol-rust", 0);
+    let sc = scale_cfg();
+    let sc2 = sc.clone();
+    let (c, _ts) = setup_with(
+        &dir,
+        3,
+        move |cfg| {
+            cfg.scale = Some(sc2);
+            cfg.admission_timeout = Duration::from_secs(20);
+        },
+        Some(scaler.clone() as Arc<dyn Scaler>),
+    )
+    .await;
+    with_variants(&c, 0);
+    let ts_addr = c.ts_addr.unwrap();
+
+    // Her rust set is at 0: a rust run waits and that set (only) goes to 1.
+    let pending = tokio::spawn(async move {
+        let (mut alice, _) = Client::connect_tailnet(ts_addr, ALICE.parse().unwrap()).await;
+        alice
+            .call("terminal.run", run_variant("cargo", "rust"))
+            .await
+    });
+    let s2 = scaler.clone();
+    eventually(10, "alice's rust set scaled to 1", || {
+        let s = s2.clone();
+        async move { (s.get("herdr-worker-alice-rust") == 1).then_some(()) }
+    })
+    .await;
+    assert_eq!(scaler.get("herdr-worker-alice"), 0);
+    assert_eq!(scaler.get("herdr-worker-carol-rust"), 0);
+    let war = worker(&c, AR_POD).await;
+    let r = pending.await.unwrap();
+    assert!(
+        ok(&r)["address"].as_str().unwrap().starts_with(AR_POD),
+        "{r}"
+    );
+
+    // It ends: the rust set alone goes back to 0.
+    war.core.terminals.lock().unwrap()[0]["state"] = json!("finished");
+    eventually(10, "the rust pod to report idle", || {
+        let s = c.shared.clone();
+        async move {
+            s.registry
+                .views()
+                .iter()
+                .any(|v| {
+                    v.pod == AR_POD
+                        && v.pending == 0
+                        && v.health.as_ref().is_some_and(|h| h.active_sessions == 0)
+                })
+                .then_some(())
+        }
+    })
+    .await;
+    let mut idle = std::collections::HashMap::new();
+    let down = k8s::scale_down_owners(&c.shared, scaler.as_ref(), &sc, &mut idle)
+        .await
+        .unwrap();
+    assert_eq!(down, ["herdr-worker-alice-rust"]);
+    assert_eq!(scaler.get("herdr-worker-alice-rust"), 0);
+}

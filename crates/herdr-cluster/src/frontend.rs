@@ -31,6 +31,7 @@ use tokio::sync::mpsc;
 use tokio_util::codec::{Framed, FramedParts};
 
 use crate::identity::{ClientIdentity, Role};
+use crate::registry::DEFAULT_VARIANT;
 use crate::scheduler::{Pool, RunRequest};
 use crate::store::{Owner, PersistedSession, SessionState};
 use crate::workload::WorkloadIdentity;
@@ -1917,6 +1918,15 @@ fn whoami(conn: &Conn) -> Value {
             vec![o.pod.clone()],
         ),
     };
+    // A person's (or a pod tree owner's) variants and their state.
+    let owner = match conn.caller() {
+        Caller::Workload(_) => None,
+        c => run_owner(shared, c),
+    };
+    let variants = match (conn.caller(), &owner) {
+        (Caller::Workload(_), _) | (Caller::Pod(_), None) => None,
+        _ => Some(variant_states(shared, owner.as_ref())),
+    };
     let scope = conn.caller().scope().map(String::from);
     let running = shared
         .store
@@ -1932,10 +1942,53 @@ fn whoami(conn: &Conn) -> Value {
         "you": you,
         "connection": conn.id,
         "pods": shared.registry.brief(&pods),
+        "variants": variants,
         "sessions": {"running": running},
         "max_sessions": scope.as_deref().map(|l| quota_for(shared, l)),
         "admission": {"open": shared.admission_open.load(Ordering::SeqCst)},
     })
+}
+
+/// Each variant `owner` may run (`herdr.dev/variant`), with its sets and a
+/// `state`: `up` (a pod connected), `starting` (scaled up, no pod yet) or
+/// `off` (scaled to 0; a run scales it to 1).
+fn variant_states(shared: &Shared, owner: Option<&Owner>) -> Value {
+    let sets = shared.registry.worker_sets();
+    let out: Vec<Value> = variants_of(shared, owner)
+        .into_iter()
+        .map(|v| {
+            let names = match pool_for_variant(
+                shared,
+                owner,
+                Some(v.as_str()).filter(|v| *v != DEFAULT_VARIANT),
+            ) {
+                Ok(Pool::Sets(n)) => n,
+                Ok(Pool::Admin { legacy }) => vec![legacy],
+                _ => Vec::new(),
+            };
+            let mut state = "off";
+            let sets: Vec<Value> = names
+                .iter()
+                .map(|n| {
+                    let replicas = sets.iter().find(|s| &s.name == n).and_then(|s| s.replicas);
+                    let pods: Vec<String> = shared
+                        .registry
+                        .pod_names()
+                        .into_iter()
+                        .filter(|p| shared.registry.set_of(p).is_some_and(|s| &s.name == n))
+                        .collect();
+                    if !pods.is_empty() {
+                        state = "up";
+                    } else if replicas.unwrap_or(0) > 0 && state == "off" {
+                        state = "starting";
+                    }
+                    json!({"set": n, "replicas": replicas, "connected": pods})
+                })
+                .collect();
+            json!({"variant": v, "state": state, "sets": sets})
+        })
+        .collect();
+    json!(out)
 }
 
 /// `cluster.status` for a tailnet user: their own sessions and queue.
@@ -1959,6 +2012,7 @@ fn user_status(shared: &Shared, user: &ClientIdentity) -> Value {
         "queued": shared.admission.queued_for(Some(&user.login)),
         "workers": shared.registry.sets_of_owner(&user.login).into_iter().map(|s| json!({
             "set": s.name,
+            "variant": s.variant_or_default(),
             "replicas": s.replicas,
         })).collect::<Vec<_>>(),
         "connected": shared.registry.pods_of_owner(&user.login),
@@ -2231,8 +2285,10 @@ fn run_request(params: &Value) -> RunRequest {
     }
 }
 
-/// Which pods a run of `owner` may use. A person with their own worker
-/// StatefulSet: only its pods. An admin without one, and operators: the
+/// Which pods are `owner`'s own pool: a person with their own worker
+/// StatefulSets, only their pods (every variant: the gates for pins, exec
+/// and files count them all; placement picks one variant with
+/// [`pool_for_variant`]). An admin without one, and operators: the
 /// legacy pool. A user without one is not onboarded.
 fn pool_for(shared: &Shared, owner: Option<&Owner>) -> Result<Pool, Reply> {
     let legacy = shared.registry.legacy_set();
@@ -2255,6 +2311,108 @@ fn pool_for(shared: &Shared, owner: Option<&Owner>) -> Result<Pool, Reply> {
             o.login
         )))
     }
+}
+
+/// The variants `owner` may ask for (`default` first): those of their own
+/// sets, plus `default` for an admin or operator (the legacy pool).
+fn variants_of(shared: &Shared, owner: Option<&Owner>) -> Vec<String> {
+    let mut v: Vec<String> = owner
+        .map(|o| shared.registry.sets_of_owner(&o.login))
+        .unwrap_or_default()
+        .iter()
+        .filter(|s| !s.is_pool())
+        .map(|s| s.variant_or_default().to_string())
+        .collect();
+    if owner.is_none_or(|o| o.admin) {
+        v.push(DEFAULT_VARIANT.to_string());
+    }
+    v.sort_by(|a, b| (a != DEFAULT_VARIANT, a).cmp(&(b != DEFAULT_VARIANT, b)));
+    v.dedup();
+    v
+}
+
+/// Where a run of `owner` asking for `variant` (`None`: the default) is
+/// placed: their sets of that variant only. The default for an admin with
+/// no default set of their own (and operators) is the legacy pool, which is
+/// the admin's default variant. A workload's pools have no variants: it
+/// always gets [`pool_for`]. A variant the person has no set of is
+/// `forbidden`, naming the ones they have.
+fn pool_for_variant(
+    shared: &Shared,
+    owner: Option<&Owner>,
+    variant: Option<&str>,
+) -> Result<Pool, Reply> {
+    let workload = owner.is_some_and(|o| crate::workload::is_workload_owner(&o.login));
+    let Some(variant) = variant.filter(|_| !workload) else {
+        // The default: their default sets (the legacy one included when it
+        // is theirs); an admin or operator without one, the legacy pool.
+        if workload {
+            return pool_for(shared, owner);
+        }
+        let defaults: Vec<String> = owner
+            .map(|o| shared.registry.sets_of_owner(&o.login))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.variant.is_none() && !s.is_pool())
+            .map(|s| s.name)
+            .collect();
+        return match owner {
+            _ if !defaults.is_empty() => Ok(Pool::Sets(defaults)),
+            None => pool_for(shared, None),
+            Some(o) if o.admin => pool_for(shared, None),
+            Some(o) if variants_of(shared, owner).is_empty() => pool_for(shared, Some(o)),
+            Some(_) => Err(no_variant(shared, owner, DEFAULT_VARIANT)),
+        };
+    };
+    let sets: Vec<String> = owner
+        .map(|o| shared.registry.sets_of_owner(&o.login))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.variant.as_deref() == Some(variant) && !s.is_pool())
+        .map(|s| s.name)
+        .collect();
+    if !sets.is_empty() {
+        return Ok(Pool::Sets(sets));
+    }
+    // Not onboarded at all says so, whatever the variant.
+    if let Some(o) = owner.filter(|o| !o.admin) {
+        pool_for(shared, Some(o))?;
+    }
+    Err(no_variant(shared, owner, variant))
+}
+
+fn no_variant(shared: &Shared, owner: Option<&Owner>, variant: &str) -> Reply {
+    let have = variants_of(shared, owner);
+    let mut r = forbidden(format!(
+        "no {variant} pool; ask your admin (yours: {})",
+        if have.is_empty() {
+            "none".to_string()
+        } else {
+            have.join(", ")
+        }
+    ));
+    if let Reply::Err(e) = &mut r {
+        e["data"]["variants"] = json!(have);
+    }
+    r
+}
+
+/// The variant a run asks for: its `herdr.dev/variant` label (`Some(None)`
+/// for `default`), else `None` (not asked).
+fn variant_label(params: &Value) -> Option<Option<String>> {
+    params
+        .get("labels")
+        .and_then(|l| l.get(crate::k8s::VARIANT_LABEL))
+        .map(|v| crate::registry::variant_name(v.as_str()))
+}
+
+/// The variant of `pod`'s set when that set is `owner`'s: an in-pod run
+/// stays on its parent's variant unless it asks for another.
+fn variant_of_pod(shared: &Shared, owner: Option<&Owner>, pod: &str) -> Option<String> {
+    let set = shared.registry.set_of(pod)?;
+    (owner.map(|o| o.login.as_str()) == set.owner.as_deref())
+        .then_some(set.variant)
+        .flatten()
 }
 
 /// Whether `caller` may pin a run of `pool` to `pod`: operators anywhere;
@@ -2529,9 +2687,20 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
         Ok(w) => w,
         Err(r) => return r,
     };
-    let pool = match pool_for(shared, owner.as_ref()) {
+    // The variant: its label, else an in-pod run's parent's, else default.
+    let asked = variant_label(&params);
+    let variant = asked
+        .clone()
+        .unwrap_or_else(|| from.and_then(|o| variant_of_pod(shared, owner.as_ref(), &o.pod)));
+    let pool = match pool_for_variant(shared, owner.as_ref(), variant.as_deref()) {
         Ok(p) => p,
         Err(r) => return r,
+    };
+    // A pin may name any of the owner's own pods, whatever their variant,
+    // unless the run asked for one.
+    let pin_pool = match asked {
+        Some(_) => pool.clone(),
+        None => pool_for(shared, owner.as_ref()).unwrap_or_else(|_| pool.clone()),
     };
     // A workload's holder session takes no slot and no quota; anyone else's
     // label is just a label.
@@ -2574,7 +2743,7 @@ async fn terminal_run(shared: &Shared, mut params: Value, caller: Caller<'_>) ->
                 Some((p, r)) => (p.to_string(), Some(r.to_string())),
                 None => (on.clone(), None),
             };
-            if !may_pin(shared, caller, &pool, &pod) {
+            if !may_pin(shared, caller, &pin_pool, &pod) {
                 return forbidden(format!("{pod} is not one of your workers"));
             }
             let Some(r) = shared.registry.reserve_on(&pod) else {
@@ -3317,7 +3486,9 @@ async fn resume(shared: &Shared, params: Value) -> Reply {
             Ok(p) => p,
             Err(r) => return r,
         };
-        let pool = match pool_for(shared, owner.as_ref()) {
+        // Relocated within the variant it ran on.
+        let variant = variant_of_pod(shared, owner.as_ref(), &s.pod_name);
+        let pool = match pool_for_variant(shared, owner.as_ref(), variant.as_deref()) {
             Ok(p) => p,
             Err(r) => return r,
         };

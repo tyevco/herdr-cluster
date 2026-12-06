@@ -109,6 +109,9 @@ impl Scaler for MemScaler {
 pub const WORKER_APP: &str = "herdr-worker";
 pub const OWNER_SLUG_LABEL: &str = "herdr.dev/owner-slug";
 pub const OWNER_ANNOTATION: &str = "herdr.dev/owner";
+/// A person's toolchain variant (`rust`, `go`, ...); absent or `default`:
+/// their default set. Also the `terminal.run` label that picks one.
+pub const VARIANT_LABEL: &str = "herdr.dev/variant";
 /// Lane 2: the pool a worker StatefulSet serves (label), and that it is
 /// brokered (label, `"true"`; pools are brokered only).
 pub const POOL_LABEL: &str = "herdr.dev/pool";
@@ -158,6 +161,7 @@ pub fn worker_set(
             ann(OWNER_ANNOTATION)
         },
         slug: labels.get(OWNER_SLUG_LABEL).cloned(),
+        variant: crate::registry::variant_name(labels.get(VARIANT_LABEL).map(String::as_str)),
         replicas: sts.spec.as_ref().and_then(|s| s.replicas),
         max_replicas: ann(MAX_REPLICAS_ANNOTATION)
             .and_then(|v| v.parse().ok())
@@ -887,6 +891,17 @@ mod account_tests {
         assert_eq!(w.slug.as_deref(), Some("alice"));
         assert_eq!(w.replicas, Some(0));
         assert_eq!(w.pool, None);
+        assert_eq!(w.variant, None);
+        // A variant set; `default` (any case) is the default set.
+        let mut rust = sts.clone();
+        for (v, want) in [("rust", Some("rust")), (" Default ", None), ("", None)] {
+            rust.metadata
+                .labels
+                .as_mut()
+                .unwrap()
+                .insert(VARIANT_LABEL.to_string(), v.to_string());
+            assert_eq!(worker_set(&rust).unwrap().variant.as_deref(), want, "{v:?}");
+        }
 
         // A pool: its owner comes from the workload map, never the annotation.
         let mut pool = sts.clone();

@@ -344,6 +344,20 @@ async fn identity<S: AsyncRead + AsyncWrite + Unpin>(r: &mut Report, c: &mut Rpc
             ),
         );
     }
+    // Toolchain variants (`hc run --label herdr.dev/variant=<name>`).
+    if let Some(vs) = w["variants"].as_array().filter(|v| !v.is_empty()) {
+        let list: Vec<String> = vs
+            .iter()
+            .map(|v| {
+                format!(
+                    "{} ({})",
+                    v["variant"].as_str().unwrap_or("?"),
+                    v["state"].as_str().unwrap_or("?")
+                )
+            })
+            .collect();
+        r.push("variants", Level::Ok, list.join(", "));
+    }
     if let (Some(run), Some(max)) = (
         w.pointer("/sessions/running").and_then(Value::as_u64),
         w["max_sessions"].as_u64(),
