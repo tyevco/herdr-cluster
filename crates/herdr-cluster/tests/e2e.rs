@@ -760,10 +760,12 @@ async fn bridge_doctor_checks_the_path() {
     let names: Vec<&str> = report.checks.iter().map(|c| c.name).collect();
     assert_eq!(
         names,
-        ["connect", "hello", "identity", "pod", "latency"],
+        ["connect", "hello", "identity", "pod", "variants", "latency"],
         "{text}"
     );
     assert!(text.contains("operator"), "{text}");
+    // An operator's one variant is the legacy pool.
+    assert!(text.contains("default (up)"), "{text}");
     assert!(
         text.contains("herdr-worker-0: account healthy, active"),
         "{text}"

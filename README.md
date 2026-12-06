@@ -88,7 +88,7 @@ with the tailnet grant get in (see [Client identity](#client-identity)).
 
 ```sh
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.status"}' | herdr-bridge --addr <tailnet-host>:9478
-# who you are, your pods' account health, drain state, heartbeat age (cheap: no pod asked)
+# who you are, your pods' account health, drain state, heartbeat age, your variants (cheap: no pod asked)
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.whoami"}' | herdr-bridge --addr <tailnet-host>:9478
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.resume","params":{"terminal":"herdr-worker-1/t3","allow_relocate":true}}' \
   | herdr-bridge --addr <tailnet-host>:9478
@@ -310,6 +310,40 @@ set).
   their own pods. A terminal the WAL has not recorded yet belongs to its pod's
   owner.
 
+### Toolchain variants
+
+A person may have more than one set, one per **variant** (a worker image with
+an extra toolchain: `rust`, `go`, `dotnet`; herdr-deploy's
+`scripts/add-teammate.sh <login> --variant rust`): `herdr-worker-<slug>` is
+their default set and `herdr-worker-<slug>-<variant>` a variant set. A set's
+variant is its (and its pods') `herdr.dev/variant` label; absent, empty or
+`default` means the default set. The legacy set is always a default set (a
+variant label on it is ignored), so an admin's legacy pool is their default
+variant.
+
+* **Picking one:** `hc run --label herdr.dev/variant=rust ...` places the run
+  on the caller's `rust` set; no label (or `default`) on their default set,
+  and for an admin without a default set of their own (and operators) the
+  legacy pool. A variant the caller has no set of is refused: `forbidden`,
+  "no `<variant>` pool; ask your admin (yours: default, rust)", with
+  `data.variants` listing theirs.
+* **Still one person's pool:** all of a person's sets count as their own for
+  every gate: they see and reach sessions on any of them, the quota
+  (`HERDR_MAX_SESSIONS_PER_USER`) counts across all of them, and a pin (`on`)
+  may name any of their pods (unless the run also asks for a variant: then
+  only pods of that variant).
+* **Scaling** is per set, as above: a run waiting for an idle variant set
+  scales that set (only) 0 -> 1, and it goes back to 0 when idle.
+* **Sub-agents:** an in-pod `hc run` without the label stays on its parent's
+  pod, or another pod of the parent's set's variant when that one is full; a
+  label picks another of the tree owner's variants. `cluster.resume` with
+  `allow_relocate` stays within the variant the session ran on.
+* `cluster.whoami` (and `herdr-bridge doctor`) lists the caller's variants,
+  each with its sets and a `state`: `up` (a pod connected), `starting`
+  (scaled up, no pod yet) or `off` (at 0; the next run starts it). A user's
+  `cluster.status` shows each set's variant.
+* Each set has its own PVCs, so `$HOME` and the workspace differ per variant.
+
 RBAC: `get/list/watch` on `statefulsets` and `get/patch` on
 `statefulsets/scale` in the namespace (no create or delete).
 
@@ -331,7 +365,8 @@ hc (in a terminal) ─► hc shim ─► herdr-agent /run/herdr/hc.sock
 * **Placement:** `hc run` without `--on` stays on the caller's pod (same
   volume, same uncommitted work) while that pod passes the scheduler's
   filters, and is scheduled like any other run when it doesn't, within the
-  tree owner's own pods.
+  tree owner's sets of the caller's pod's variant (`herdr.dev/variant`
+  picks another; see [Toolchain variants](#toolchain-variants)).
 * **Bare references:** `t3` or a name means this pod's terminal when it has
   one; otherwise the usual cluster-wide lookup. Answers use `pod/tN`.
 * **Run tree:** every `terminal.run` from a pod records its caller as the new

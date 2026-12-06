@@ -223,6 +223,10 @@ pub struct WorkerSet {
     pub owner: Option<String>,
     /// `herdr.dev/owner-slug`.
     pub slug: Option<String>,
+    /// `herdr.dev/variant`: the toolchain variant (`rust`, `go`, ...);
+    /// `None` for the default (label absent, empty or `default`). The
+    /// legacy set is always a default set.
+    pub variant: Option<String>,
     /// `spec.replicas` as last seen.
     pub replicas: Option<i32>,
     /// `herdr.dev/pool`: a lane 2 pool. Never placed for people (users or
@@ -237,7 +241,23 @@ pub struct WorkerSet {
     pub sessions_per_pod: Option<u32>,
 }
 
+/// The variant a label value names: `None` for the default (absent, empty
+/// or `default`), else the trimmed, lowercased name.
+pub fn variant_name(label: Option<&str>) -> Option<String> {
+    label
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty() && v != DEFAULT_VARIANT)
+}
+
+/// What the default variant is called in answers and labels.
+pub const DEFAULT_VARIANT: &str = "default";
+
 impl WorkerSet {
+    /// Its variant's name (`default` for the default set).
+    pub fn variant_or_default(&self) -> &str {
+        self.variant.as_deref().unwrap_or(DEFAULT_VARIANT)
+    }
+
     /// A lane 2 pool's set.
     pub fn is_pool(&self) -> bool {
         self.pool.is_some()
@@ -344,6 +364,10 @@ impl Registry {
                 Some(_) => None,
                 None => s.owner.filter(|o| !crate::workload::is_workload_owner(o)),
             };
+            if s.name == f.legacy && s.variant.is_some() {
+                tracing::warn!(set = %s.name, "the legacy worker StatefulSet is always the default variant; its {} label is ignored", crate::k8s::VARIANT_LABEL);
+                s.variant = None;
+            }
             if s.name == f.legacy && s.pool.is_some() {
                 tracing::warn!(set = %s.name, "the legacy worker StatefulSet cannot be a pool; nobody's runs go to it as one");
             }
