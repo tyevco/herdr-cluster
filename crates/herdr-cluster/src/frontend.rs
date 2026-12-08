@@ -941,6 +941,9 @@ async fn forward(shared: &Shared, pod: &str, method: &str, mut params: Value) ->
         Ok(mut raw) => {
             if let Some(r) = raw.get_mut("result") {
                 qualify_addresses(r, pod);
+                if matches!(method, "terminal.get" | "terminal.run") {
+                    stamp_placement(r, pod, &node_of(shared, pod));
+                }
             }
             Reply::Raw(raw)
         }
@@ -2085,6 +2088,8 @@ async fn terminal_list(
     only: Option<Vec<String>>,
 ) -> Reply {
     let pods = only.unwrap_or_else(|| shared.registry.pod_names());
+    // Placement labels are the cluster's, not the cores': filter on them here.
+    let (params, placement_filter) = split_placement_filter(params);
     let calls = pods.iter().map(|pod| {
         let params = params.clone();
         async move {
@@ -2106,6 +2111,7 @@ async fn terminal_list(
         match r {
             Ok(Ok(mut v)) => {
                 qualify_addresses(&mut v, &pod);
+                stamp_placement(&mut v, &pod, &node_of(shared, &pod));
                 hidden += v
                     .get("hidden_finished")
                     .and_then(Value::as_u64)
@@ -2145,7 +2151,66 @@ async fn terminal_list(
         // An in-pod client sees its own run tree; a user, their sessions.
         terminals.retain(|t| v(&t["address"]));
     }
+    terminals.retain(|t| {
+        placement_filter
+            .iter()
+            .all(|(k, v)| t.get("labels").and_then(|l| l.get(k)) == Some(v))
+    });
     Reply::Ok(json!({"terminals": terminals, "hidden_finished": hidden, "machines": machines}))
+}
+
+/// Labels the cluster puts on every terminal it reports from a pod: where it
+/// runs. Computed per answer, so they follow a session restored elsewhere.
+pub const POD_LABEL: &str = "herdr-cluster/pod";
+pub const NODE_LABEL: &str = "herdr-cluster/node";
+
+fn node_of(shared: &Shared, pod: &str) -> String {
+    shared
+        .registry
+        .with_pod(pod, |p| p.node.clone())
+        .unwrap_or_default()
+}
+
+/// Add `herdr-cluster/pod` and (when the agent reported it) `herdr-cluster/node`
+/// to each terminal in a core result: `terminals[]` (list), `terminal` (get,
+/// run), or the result itself when it is a terminal. A label the core already
+/// has under those names is overwritten: the cluster's word is the truth.
+pub fn stamp_placement(v: &mut Value, pod: &str, node: &str) {
+    fn one(t: &mut Value, pod: &str, node: &str) {
+        let Some(obj) = t.as_object_mut() else { return };
+        if !obj.contains_key("address") {
+            return;
+        }
+        let labels = obj.entry("labels").or_insert_with(|| json!({}));
+        if !labels.is_object() {
+            *labels = json!({});
+        }
+        let l = labels.as_object_mut().expect("labels is an object");
+        l.insert(POD_LABEL.into(), json!(pod));
+        if !node.is_empty() {
+            l.insert(NODE_LABEL.into(), json!(node));
+        }
+    }
+    if let Some(Value::Array(ts)) = v.get_mut("terminals") {
+        ts.iter_mut().for_each(|t| one(t, pod, node));
+    } else if let Some(t) = v.get_mut("terminal").filter(|t| t.is_object()) {
+        one(t, pod, node);
+    } else {
+        one(v, pod, node);
+    }
+}
+
+/// `terminal.list` params without the placement labels, and those labels.
+fn split_placement_filter(mut params: Value) -> (Value, serde_json::Map<String, Value>) {
+    let mut taken = serde_json::Map::new();
+    if let Some(l) = params.get_mut("labels").and_then(Value::as_object_mut) {
+        for k in [POD_LABEL, NODE_LABEL] {
+            if let Some(v) = l.remove(k) {
+                taken.insert(k.into(), v);
+            }
+        }
+    }
+    (params, taken)
 }
 
 /// `pod`'s answer to `terminal.list` from the list its agent reported, when
@@ -2208,6 +2273,47 @@ pub fn filter_terminals(
 #[cfg(test)]
 mod list_tests {
     use super::*;
+
+    #[test]
+    fn placement_labels_on_list_get_and_bare_terminals() {
+        let mut list = json!({"terminals": [
+            {"address": "p/t1", "labels": {"k": "v", "herdr-cluster/node": "lie"}},
+            {"address": "p/t2"},
+            {"address": "p/t3", "labels": null},
+        ]});
+        stamp_placement(&mut list, "p", "node-03");
+        for t in list["terminals"].as_array().unwrap() {
+            assert_eq!(t["labels"]["herdr-cluster/pod"], "p");
+            assert_eq!(t["labels"]["herdr-cluster/node"], "node-03");
+        }
+        assert_eq!(list["terminals"][0]["labels"]["k"], "v", "own labels kept");
+
+        let mut get = json!({"terminal": {"address": "p/t1"}});
+        stamp_placement(&mut get, "p", "n");
+        assert_eq!(get["terminal"]["labels"]["herdr-cluster/node"], "n");
+        let mut bare = json!({"address": "p/t1"});
+        stamp_placement(&mut bare, "p", "");
+        assert_eq!(
+            bare["labels"],
+            json!({"herdr-cluster/pod": "p"}),
+            "no node: no node label"
+        );
+        let mut other = json!({"ok": true});
+        stamp_placement(&mut other, "p", "n");
+        assert_eq!(other, json!({"ok": true}), "not a terminal: untouched");
+    }
+
+    #[test]
+    fn placement_filter_is_split_off() {
+        let (p, f) = split_placement_filter(
+            json!({"all": true, "labels": {"a": "1", "herdr-cluster/node": "n", "herdr-cluster/pod": "p"}}),
+        );
+        assert_eq!(p, json!({"all": true, "labels": {"a": "1"}}));
+        assert_eq!(f.len(), 2);
+        let (p, f) = split_placement_filter(json!({}));
+        assert_eq!(p, json!({}));
+        assert!(f.is_empty());
+    }
 
     /// The answers hc 0.1.23's core gives for the same list.
     #[test]
