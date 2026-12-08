@@ -137,6 +137,13 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
   waits for an account the autoscaler does not add replicas: the pool is spent,
   so a new pod would wait too. Pods without the annotation are unaffected.
   `cluster.status` shows each pod's `account`.
+* **Where a terminal runs:** every terminal in a `terminal.list`,
+  `terminal.get` or `terminal.run` answer carries labels
+  `herdr-cluster/pod` (its pod) and `herdr-cluster/node` (the k8s node that
+  pod's agent reported), set by the cluster on each answer (so they follow a
+  session restored on another node, and overwrite a core label of the same
+  name). `terminal.list` filters on them like any label:
+  `hc ls --on k3s --label herdr-cluster/node=node-03`.
 * `get/read/send/wait/keys/kill/rm/keep/label/interrupt/put`: `pod/tN` is routed to
   that pod. A bare name is looked up in the WAL, then on every pod. A name (or
   `tN`) that more than one pod answers to is refused as `ambiguous`; use `pod/tN`.

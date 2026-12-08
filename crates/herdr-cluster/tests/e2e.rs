@@ -146,12 +146,44 @@ async fn routing_listing_attach_events_and_orphans() {
         ]
     );
     assert_eq!(result(&ls)["machines"].as_array().unwrap().len(), 2);
+    // Every terminal says where it runs: its pod and that pod's node.
+    for t in result(&ls)["terminals"].as_array().unwrap() {
+        let pod = t["address"].as_str().unwrap().split('/').next().unwrap();
+        assert_eq!(t["labels"]["herdr-cluster/pod"], pod, "{t}");
+        assert_eq!(t["labels"]["herdr-cluster/node"], "node-a", "{t}");
+    }
+    // ... and a list filters on those labels like on any other.
+    let ls = cl
+        .call(
+            "terminal.list",
+            json!({"labels": {"herdr-cluster/pod": "herdr-worker-1", "herdr-cluster/node": "node-a"}}),
+        )
+        .await;
+    let only: Vec<&str> = result(&ls)["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(only.len(), 2, "{only:?}");
+    assert!(
+        only.iter().all(|a| a.starts_with("herdr-worker-1/")),
+        "{only:?}"
+    );
+    let ls = cl
+        .call(
+            "terminal.list",
+            json!({"labels": {"herdr-cluster/node": "node-z"}}),
+        )
+        .await;
+    assert!(result(&ls)["terminals"].as_array().unwrap().is_empty());
 
     // Address methods: qualified address, and a bare name.
     let g = cl
         .call("terminal.get", json!({"terminal": "herdr-worker-1/t2"}))
         .await;
     assert_eq!(result(&g)["address"], "herdr-worker-1/t2");
+    assert_eq!(result(&g)["labels"]["herdr-cluster/node"], "node-a");
     let g = cl
         .call("terminal.read", json!({"terminal": "scratch"}))
         .await;
