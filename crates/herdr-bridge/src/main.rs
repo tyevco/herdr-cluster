@@ -20,8 +20,15 @@ direct or relayed tailnet path); runs nothing, takes no session slot:
 
   herdr-bridge doctor --addr <host>:9478
 
+Make one call on the cluster and print its result as JSON (params: a JSON
+object on stdin, empty for none), e.g. your own documents, which the cluster
+keeps itself:
+
+  echo '{\"prefix\": \"~/\"}' | herdr-bridge call --addr <host>:9478 doc.list
+
 Usage: herdr-bridge [bridge] --addr <ADDR> [--token-file <FILE>] [--listen <SOCKET>] [IGNORED]...
        herdr-bridge doctor --addr <ADDR> [--token-file <FILE>] [--json] [--no-tailscale]
+       herdr-bridge call --addr <ADDR> [--token-file <FILE>] <METHOD>
 
 Options:
   --addr <ADDR>        host:port of the cluster's client listener (or, on unix, a
@@ -42,6 +49,8 @@ struct Args {
     listen: Option<String>,
     /// `doctor` instead of bridging.
     doctor: bool,
+    /// `call <method>` instead of bridging: the method.
+    call: Option<String>,
     json: bool,
     tailscale: bool,
 }
@@ -51,6 +60,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
     let mut token_file = None;
     let mut listen = None;
     let mut doctor = false;
+    let mut calling = false;
+    let mut call = None;
     let mut json = false;
     let mut tailscale = true;
     let mut args = args.into_iter().peekable();
@@ -62,6 +73,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
         Some("doctor") => {
             args.next();
             doctor = true;
+        }
+        Some("call") => {
+            args.next();
+            calling = true;
         }
         _ => {}
     }
@@ -87,6 +102,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
             "--listen" => listen = Some(value("--listen")?),
             "--json" if doctor => json = true,
             "--no-tailscale" if doctor => tailscale = false,
+            m if calling && call.is_none() && !m.starts_with('-') => call = Some(m.to_string()),
             // The first other argument starts what hc appends: stop here.
             _ => break,
         }
@@ -98,6 +114,12 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
     let token_file = token_file
         .or_else(|| std::env::var("HERDR_WORKLOAD_TOKEN_FILE").ok())
         .filter(|t| !t.is_empty());
+    if calling && call.is_none() {
+        return Err("call needs a method, e.g. doc.list".into());
+    }
+    if calling && listen.is_some() {
+        return Err("call makes one call: --listen does not apply".into());
+    }
     if doctor && listen.is_some() {
         return Err("doctor checks a connection: --listen does not apply".into());
     }
@@ -112,6 +134,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
         token_file,
         listen,
         doctor,
+        call,
         json,
         tailscale,
     }))
@@ -141,6 +164,36 @@ fn main() -> ExitCode {
         }
     };
     let token = args.token_file.as_deref().map(std::path::Path::new);
+    if let Some(method) = &args.call {
+        let mut input = String::new();
+        if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input) {
+            eprintln!("herdr-bridge: reading params: {e}");
+            return ExitCode::from(2);
+        }
+        let params = if input.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_str(&input) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("herdr-bridge: params on stdin are not JSON: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        };
+        return match rt.block_on(herdr_bridge::doctor::call(
+            &args.addr, token, method, params,
+        )) {
+            Ok(v) => {
+                println!("{v}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("herdr-bridge: {method}: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.doctor {
         let report = rt.block_on(herdr_bridge::doctor::doctor(
             &args.addr,
@@ -189,6 +242,19 @@ mod tests {
 
     fn p(a: &[&str]) -> Result<Option<String>, String> {
         parse(a.iter().map(|s| s.to_string())).map(|o| o.map(|a| a.addr))
+    }
+
+    #[test]
+    fn call_takes_a_method() {
+        let a = |v: &[&str]| parse(v.iter().map(|s| s.to_string()));
+        let got = a(&["call", "--addr", "h:1", "doc.list"]).unwrap().unwrap();
+        assert_eq!(
+            (got.addr.as_str(), got.call.as_deref()),
+            ("h:1", Some("doc.list"))
+        );
+        assert!(a(&["call", "--addr", "h:1"]).is_err(), "no method");
+        assert!(a(&["call", "--addr", "h:1", "--listen", "/s", "doc.get"]).is_err());
+        assert_eq!(a(&["--addr", "h:1"]).unwrap().unwrap().call, None);
     }
 
     #[test]

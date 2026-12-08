@@ -103,6 +103,7 @@ impl Audit {
 pub fn target(method: &str, params: &Value) -> Option<String> {
     let s = |k: &str| params.get(k).and_then(Value::as_str);
     let t = match method {
+        "doc.list" => s("prefix").map(String::from),
         "doc.get" | "doc.set" => s("name").map(|n| match s("on") {
             Some(on) => format!("{on}:{n}"),
             None => n.to_string(),

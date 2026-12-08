@@ -187,6 +187,16 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
   `hc` still defaults to its own pod.
 * `doc.*` without `on` is stored in the cluster's redb; names under
   `__herdr_cluster/` are the cluster's own and refused to `doc.set`.
+  **A person's own documents:** `~/<name>` is `user/<login>/<name>` (the
+  operator's `user/operator/`). Only that person reads or writes them, admins
+  included; tailnet users (who get no other `doc.*`) may use theirs.
+  `doc.list {prefix}` lists documents holding a value (`name`, `version`,
+  `bytes`; `~/` names come back as `~/...`; other people's are never listed).
+  Setting a document to `null` deletes it. They need no pod: the herdr app's
+  ice records for the cluster live there (`~/herdr-ice/...`).
+  `herdr-bridge call --addr <host>:9478 <method>` makes one such call from a
+  script (params: JSON on stdin), e.g. `echo '{"prefix":"~/"}' | herdr-bridge
+  call --addr herdr:9478 doc.list`.
 * A core dialing in (`hello.calls_you = "k3s"`) gets `k3s/pod/tN` addresses. hc
   does not re-prefix addresses that already contain a `/`.
 * **Why `unavailable`:** `data.reason` says, where the cluster knows:
