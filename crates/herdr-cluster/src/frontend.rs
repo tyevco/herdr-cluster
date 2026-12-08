@@ -2200,6 +2200,26 @@ pub fn stamp_placement(v: &mut Value, pod: &str, node: &str) {
     }
 }
 
+/// An event's terminal carries the placement labels too: a `labels` event's
+/// new label set (`data.labels`, the whole set), and a whole terminal in
+/// `data` (created, restarted). Other events' data is left alone.
+pub fn stamp_event(params: &mut Value, pod: &str, node: &str) {
+    let labels_event = params.get("type").and_then(Value::as_str) == Some("labels");
+    let Some(data) = params.get_mut("data") else {
+        return;
+    };
+    if labels_event {
+        if let Some(l) = data.get_mut("labels").and_then(Value::as_object_mut) {
+            l.insert(POD_LABEL.into(), json!(pod));
+            if !node.is_empty() {
+                l.insert(NODE_LABEL.into(), json!(node));
+            }
+        }
+    } else if data.get("address").is_some() {
+        stamp_placement(data, pod, node);
+    }
+}
+
 /// `terminal.list` params without the placement labels, and those labels.
 fn split_placement_filter(mut params: Value) -> (Value, serde_json::Map<String, Value>) {
     let mut taken = serde_json::Map::new();
@@ -2273,6 +2293,32 @@ pub fn filter_terminals(
 #[cfg(test)]
 mod list_tests {
     use super::*;
+
+    #[test]
+    fn placement_labels_on_events() {
+        let mut created = json!({"type": "created", "terminal": "p/t1",
+            "data": {"address": "p/t1", "labels": {"herdr.space": "s"}}});
+        stamp_event(&mut created, "herdr-worker-0", "node-03");
+        assert_eq!(
+            created["data"]["labels"],
+            json!({"herdr.space": "s",
+            "herdr-cluster/pod": "herdr-worker-0", "herdr-cluster/node": "node-03"})
+        );
+        // A labels event carries the whole new set: the placement stays in it.
+        let mut labels =
+            json!({"type": "labels", "terminal": "p/t1", "data": {"labels": {"probe": "1"}}});
+        stamp_event(&mut labels, "herdr-worker-0", "");
+        assert_eq!(
+            labels["data"]["labels"],
+            json!({"probe": "1", "herdr-cluster/pod": "herdr-worker-0"})
+        );
+        // Other events' data is not a terminal: untouched.
+        let mut status =
+            json!({"type": "status", "terminal": "p/t1", "data": {"status": "working"}});
+        let before = status.clone();
+        stamp_event(&mut status, "herdr-worker-0", "node-03");
+        assert_eq!(status, before);
+    }
 
     #[test]
     fn placement_labels_on_list_get_and_bare_terminals() {
@@ -3196,7 +3242,8 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
             .collect::<std::collections::HashSet<_>>(),
     ));
     for (pod, client) in clients {
-        tasks.push(tokio::spawn(pump_events(pod, client, ev_tx.clone())));
+        let node = node_of(&shared, &pod);
+        tasks.push(tokio::spawn(pump_events(pod, node, client, ev_tx.clone())));
     }
 
     // Pods that connect later join the stream (their terminals arrive as `created`).
@@ -3231,9 +3278,12 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
                                     return;
                                 }
                             }
-                            joined
-                                .0
-                                .push(tokio::spawn(pump_events(pod, client, ev_tx2.clone())));
+                            joined.0.push(tokio::spawn(pump_events(
+                                pod.clone(),
+                                node_of(&shared2, &pod),
+                                client,
+                                ev_tx2.clone(),
+                            )));
                         }
                         Err(e) => {
                             subscribed2.lock().expect("subs").remove(&pod);
@@ -3306,6 +3356,7 @@ async fn open_subscription(
     .unwrap_or_else(|_| Err(upstream::timed_out(pod, "events.subscribe")))?;
     let mut res = into_result(raw)?;
     qualify_addresses(&mut res, pod);
+    stamp_placement(&mut res, pod, &node_of(shared, pod));
     let terms = match res.get_mut("terminals").map(Value::take) {
         Some(Value::Array(a)) => a,
         _ => Vec::new(),
@@ -3315,6 +3366,7 @@ async fn open_subscription(
 
 async fn pump_events(
     pod: String,
+    node: String,
     mut client: LineClient<MuxStream>,
     tx: mpsc::Sender<(String, Value)>,
 ) {
@@ -3333,6 +3385,7 @@ async fn pump_events(
         let mut msg = msg;
         if let Some(p) = msg.get_mut("params") {
             qualify_addresses(p, &pod);
+            stamp_event(p, &pod, &node);
         }
         if tx.send((pod.clone(), msg)).await.is_err() {
             return;
