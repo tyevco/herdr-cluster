@@ -32,15 +32,87 @@ pub struct ScaleConfig {
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 
+/// Extended resource every worker pod requests one of. A node's capacity of
+/// it is the most worker pods it runs (its `herdr.dev/max-workers` label, put
+/// there by herdr-deploy's scripts/set-node-workers.sh).
+pub const WORKER_SLOT: &str = "herdr.dev/worker-slot";
+
 /// Reads and sets a worker StatefulSet's replica count.
 pub trait Scaler: Send + Sync {
     fn replicas<'a>(&'a self, set: &'a str) -> BoxFut<'a, i32>;
     fn set_replicas<'a>(&'a self, set: &'a str, n: i32) -> BoxFut<'a, ()>;
+    /// Worker slots free on Ready, schedulable nodes: their
+    /// [`WORKER_SLOT`] capacity less what the namespace's pods (placed or
+    /// still pending) request. `None` when no node offers slots: then only
+    /// the replica limits apply.
+    fn free_worker_slots(&self) -> BoxFut<'_, Option<i64>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// [`Scaler::free_worker_slots`] from the nodes and the namespace's pods.
+#[cfg(feature = "k8s")]
+pub fn free_slots(
+    nodes: &[k8s_openapi::api::core::v1::Node],
+    pods: &[k8s_openapi::api::core::v1::Pod],
+) -> Option<i64> {
+    let qty = |q: Option<&k8s_openapi::apimachinery::pkg::api::resource::Quantity>| {
+        q.and_then(|q| q.0.parse::<i64>().ok()).unwrap_or(0)
+    };
+    let mut offered = false;
+    let mut capacity = 0;
+    let mut usable = std::collections::HashSet::new();
+    for n in nodes {
+        let status = n.status.as_ref();
+        let slots = status
+            .and_then(|s| s.allocatable.as_ref())
+            .and_then(|a| a.get(WORKER_SLOT));
+        offered |= slots.is_some();
+        let ready = status
+            .and_then(|s| s.conditions.as_ref())
+            .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
+        let cordoned = n
+            .spec
+            .as_ref()
+            .and_then(|s| s.unschedulable)
+            .unwrap_or(false);
+        if ready && !cordoned {
+            capacity += qty(slots);
+            usable.insert(n.metadata.name.clone().unwrap_or_default());
+        }
+    }
+    if !offered {
+        return None;
+    }
+    let used: i64 = pods
+        .iter()
+        .filter(|p| {
+            let phase = p.status.as_ref().and_then(|s| s.phase.as_deref());
+            !matches!(phase, Some("Succeeded" | "Failed"))
+        })
+        .filter(
+            |p| match p.spec.as_ref().and_then(|s| s.node_name.as_deref()) {
+                Some(node) => usable.contains(node),
+                None => true, // pending: it takes a slot when it lands
+            },
+        )
+        .flat_map(|p| p.spec.iter().flat_map(|s| s.containers.iter()))
+        .map(|c| {
+            qty(c
+                .resources
+                .as_ref()
+                .and_then(|r| r.requests.as_ref().or(r.limits.as_ref()))
+                .and_then(|r| r.get(WORKER_SLOT)))
+        })
+        .sum();
+    Some(capacity - used)
 }
 
 #[cfg(feature = "k8s")]
 pub struct KubeScaler {
     api: kube::Api<k8s_openapi::api::apps::v1::StatefulSet>,
+    nodes: kube::Api<k8s_openapi::api::core::v1::Node>,
+    pods: kube::Api<k8s_openapi::api::core::v1::Pod>,
 }
 
 #[cfg(feature = "k8s")]
@@ -48,7 +120,9 @@ impl KubeScaler {
     pub async fn new(cfg: &ScaleConfig) -> anyhow::Result<Self> {
         let client = kube::Client::try_default().await?;
         Ok(KubeScaler {
-            api: kube::Api::namespaced(client, &cfg.namespace),
+            api: kube::Api::namespaced(client.clone(), &cfg.namespace),
+            nodes: kube::Api::all(client.clone()),
+            pods: kube::Api::namespaced(client, &cfg.namespace),
         })
     }
 }
@@ -71,18 +145,37 @@ impl Scaler for KubeScaler {
             Ok(())
         })
     }
+
+    fn free_worker_slots(&self) -> BoxFut<'_, Option<i64>> {
+        Box::pin(async move {
+            let lp = kube::api::ListParams::default();
+            let nodes = self.nodes.list(&lp).await?.items;
+            let pods = self.pods.list(&lp).await?.items;
+            Ok(free_slots(&nodes, &pods))
+        })
+    }
 }
 
-/// In-memory scaler for tests: replicas per StatefulSet.
+/// In-memory scaler for tests: replicas per StatefulSet, and optionally a
+/// number of free worker slots.
 #[derive(Default)]
-pub struct MemScaler(pub std::sync::Mutex<std::collections::BTreeMap<String, i32>>);
+pub struct MemScaler(
+    pub std::sync::Mutex<std::collections::BTreeMap<String, i32>>,
+    pub std::sync::Mutex<Option<i64>>,
+);
 
 impl MemScaler {
     /// `herdr-worker` at `n` replicas.
     pub fn new(n: i32) -> Self {
-        MemScaler(std::sync::Mutex::new(
-            [("herdr-worker".to_string(), n)].into(),
-        ))
+        MemScaler(
+            std::sync::Mutex::new([("herdr-worker".to_string(), n)].into()),
+            std::sync::Mutex::new(None),
+        )
+    }
+
+    /// Free worker slots from now on (`None`: no node offers any).
+    pub fn set_free_slots(&self, n: Option<i64>) {
+        *self.1.lock().expect("lock") = n;
     }
 
     pub fn get(&self, set: &str) -> i32 {
@@ -102,6 +195,10 @@ impl Scaler for MemScaler {
     fn set_replicas<'a>(&'a self, set: &'a str, n: i32) -> BoxFut<'a, ()> {
         self.put(set, n);
         Box::pin(async { Ok(()) })
+    }
+    fn free_worker_slots(&self) -> BoxFut<'_, Option<i64>> {
+        let n = *self.1.lock().expect("lock");
+        Box::pin(async move { Ok(n) })
     }
 }
 
@@ -484,8 +581,13 @@ pub async fn scale_up_owners(shared: &Shared, scaler: &dyn Scaler) -> anyhow::Re
     wanted.sort();
     wanted.dedup();
     let mut up = Vec::new();
+    let mut slots = Slots::default();
     for set in wanted {
         if scaler.replicas(&set).await? > 0 {
+            continue;
+        }
+        if !slots.take(scaler).await? {
+            tracing::debug!(%set, "a run is waiting but no node has a free worker slot");
             continue;
         }
         scaler.set_replicas(&set, 1).await?;
@@ -512,6 +614,9 @@ pub async fn scale_up_owners(shared: &Shared, scaler: &dyn Scaler) -> anyhow::Re
             }
         }
         match room {
+            Some((set, _)) if !slots.take(scaler).await? => {
+                tracing::debug!(%set, "runs are waiting but no node has a free worker slot");
+            }
             Some((set, r)) => {
                 scaler.set_replicas(&set, r + 1).await?;
                 tracing::info!(%set, from = r, to = r + 1, "runs are waiting: scaled pool StatefulSet up");
@@ -632,6 +737,17 @@ pub async fn scale_up(
             .set_scaler_status(json!({"enabled": true, "replicas": r, "last": "at max replicas"}));
         return Ok(false);
     }
+    if !Slots::default().take(scaler).await? {
+        let status = json!({"enabled": true, "replicas": r, "last": "no free worker slot"});
+        if shared.scaler_status() != status {
+            tracing::info!(
+                replicas = r,
+                "runs are queued but no node has a free worker slot (herdr.dev/max-workers)"
+            );
+            shared.set_scaler_status(status);
+        }
+        return Ok(false);
+    }
     scaler.set_replicas(&cfg.statefulset, r + 1).await?;
     *last_up = Some(Instant::now());
     tracing::info!(from = r, to = r + 1, "scaled worker StatefulSet up");
@@ -648,6 +764,28 @@ fn idle(v: &crate::scheduler::PodView) -> bool {
         .map(|h| h.active_sessions == 0)
         .unwrap_or(false)
         && v.pending == 0
+}
+
+/// Worker slots for one round of scale-ups: asked for once, when the first
+/// scale-up needs one, then counted down.
+#[derive(Default)]
+struct Slots(Option<Option<i64>>);
+
+impl Slots {
+    /// Takes a slot if one is free (always, when no node offers slots).
+    async fn take(&mut self, scaler: &dyn Scaler) -> anyhow::Result<bool> {
+        if self.0.is_none() {
+            self.0 = Some(scaler.free_worker_slots().await?);
+        }
+        match &mut self.0 {
+            Some(Some(free)) if *free <= 0 => Ok(false),
+            Some(Some(free)) => {
+                *free -= 1;
+                Ok(true)
+            }
+            _ => Ok(true),
+        }
+    }
 }
 
 /// One scale-down check of the legacy StatefulSet. Returns true if a pod was
@@ -794,6 +932,62 @@ async fn wait_for(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(feature = "k8s")]
+    #[test]
+    fn free_slots_counts_ready_nodes_and_their_pods() {
+        use k8s_openapi::api::core::v1::{Node, Pod};
+        let node = |name: &str, slots: Option<&str>, ready: bool, cordoned: bool| -> Node {
+            let mut alloc = serde_json::Map::new();
+            if let Some(n) = slots {
+                alloc.insert(WORKER_SLOT.into(), json!(n));
+            }
+            serde_json::from_value(json!({
+                "metadata": {"name": name},
+                "spec": {"unschedulable": cordoned},
+                "status": {
+                    "allocatable": alloc,
+                    "conditions": [{"type": "Ready", "status": if ready {"True"} else {"False"}}],
+                },
+            }))
+            .unwrap()
+        };
+        let pod = |node: Option<&str>, phase: &str, slot: bool| -> Pod {
+            let res = if slot {
+                json!({"requests": {WORKER_SLOT: "1"}, "limits": {WORKER_SLOT: "1"}})
+            } else {
+                json!({})
+            };
+            serde_json::from_value(json!({
+                "metadata": {"name": "p"},
+                "spec": {"nodeName": node, "containers": [{"name": "worker", "resources": res}, {"name": "sidecar"}]},
+                "status": {"phase": phase},
+            }))
+            .unwrap()
+        };
+
+        // No node offers slots: the feature is off.
+        assert_eq!(free_slots(&[node("a", None, true, false)], &[]), None);
+
+        let nodes = [
+            node("big", Some("4"), true, false),
+            node("mini", Some("1"), true, false),
+            node("down", Some("3"), false, false),
+            node("cordoned", Some("2"), true, true),
+            node("plain", None, true, false),
+        ];
+        let pods = [
+            pod(Some("big"), "Running", true),
+            pod(Some("mini"), "Running", true),
+            pod(None, "Pending", true),          // will take one
+            pod(Some("big"), "Succeeded", true), // finished
+            pod(Some("down"), "Running", true),  // its node is not counted
+            pod(Some("big"), "Running", false),  // not a worker
+        ];
+        // 4 + 1 offered on usable nodes, 3 taken.
+        assert_eq!(free_slots(&nodes, &pods), Some(2));
+    }
+
     use super::*;
 
     #[test]
