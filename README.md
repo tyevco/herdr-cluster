@@ -137,6 +137,15 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
   waits for an account the autoscaler does not add replicas: the pool is spent,
   so a new pod would wait too. Pods without the annotation are unaffected.
   `cluster.status` shows each pod's `account`.
+* **Workers per node:** when nodes offer the extended resource
+  `herdr.dev/worker-slot` (their capacity of it is the most worker pods they
+  run; herdr-deploy's `scripts/set-node-workers.sh` sets it from the node label
+  `herdr.dev/max-workers`) and every worker pod requests one, the autoscaler
+  adds a pod (to the worker set, an owner's set or a pool) only while a Ready,
+  uncordoned node has a slot free: its capacity less what the namespace's pods,
+  placed or pending, request. `cluster.status` then says `no free worker slot`.
+  `HERDR_MAX_REPLICAS` stays the ceiling. With no node offering slots, only the
+  replica limits apply. Needs `get`/`list` on nodes (a ClusterRole).
 * `get/read/send/wait/keys/kill/rm/keep/label/interrupt/put`: `pod/tN` is routed to
   that pod. A bare name is looked up in the WAL, then on every pod. A name (or
   `tN`) that more than one pod answers to is refused as `ambiguous`; use `pod/tN`.
