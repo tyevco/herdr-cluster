@@ -1614,7 +1614,11 @@ fn add_cluster_methods(mut raw: Value) -> Value {
 ///    match on a pod the caller cannot pin to is refused (never routed
 ///    elsewhere);
 /// 2. else the caller's only connected pod, when their pool has exactly one;
-/// 3. else `usage`, listing the workers.
+/// 3. else, for a call that names no folder at all (no `cwd`, no absolute
+///    `path`), their home pod: the lowest connected pod of their default
+///    pool (default variant, no node set; an admin's legacy pool), so
+///    machine-wide tools (the app's per-machine records) keep one place;
+/// 4. else `usage`, listing the workers.
 ///
 /// Only terminals the caller sees count ([`visible_to`]), and the pod chosen
 /// is always one the caller could pin a run to ([`may_pin`]: an admin's own
@@ -1705,6 +1709,19 @@ fn default_on(
         .collect();
     if let [only] = mine.as_slice() {
         return Ok(only.clone());
+    }
+    if cwd.is_none() {
+        let owner = run_owner(shared, caller);
+        let home = pool_for_variant(shared, owner.as_ref(), None, None).ok();
+        let mut homes: Vec<&String> = mine
+            .iter()
+            .filter(|p| home.as_ref().is_some_and(|h| pool_has(shared, h, p)))
+            .collect();
+        // By ordinal: herdr-worker-2 before herdr-worker-10.
+        homes.sort_by_key(|p| (p.len(), p.as_str()));
+        if let Some(first) = homes.first() {
+            return Ok((*first).clone());
+        }
     }
     let why = match cwd {
         Some(c) => format!("no terminal of yours is in {c} or a folder above it"),
