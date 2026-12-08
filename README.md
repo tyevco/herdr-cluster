@@ -174,7 +174,11 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
      run anywhere else;
   2. the caller's only connected pod, when their pool (what `terminal.run`
      places in) has exactly one;
-  3. otherwise `usage`, listing the workers.
+  3. for a call naming no folder at all (no `cwd`, no absolute `path`), their
+     home pod: the lowest connected pod of their default pool (default
+     variant, no node set; an admin's legacy pool, `herdr-worker-0`), so
+     machine-wide tools such as the herdr app's records keep one place;
+  4. otherwise `usage`, listing the workers.
 
   Only terminals the caller sees count, and the pod is always one they could
   pin a run to (an admin: their own pool and unowned pods; an operator: any),

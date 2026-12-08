@@ -844,11 +844,17 @@ async fn exec_without_on_goes_to_the_terminals_pod_or_the_callers_only_one() {
         .await;
     assert_eq!(kind(&r), "forbidden", "{r}");
 
-    // A second pod of hers: no single pod to fall back on any more.
+    // A second pod of hers: a call naming no folder goes to her home pod
+    // (her default pool's lowest), one naming a folder no terminal of hers
+    // is in still needs `on`.
     const L1_POD: &str = "herdr-worker-1";
     let l1 = worker(&c, L1_POD).await;
     until_ready(&c, L1_POD).await;
     let r = carol.call("machine.exec", json!({"argv": ["id"]})).await;
+    assert_eq!(answered_by(&r), l0.core.addr, "{r}");
+    let r = carol
+        .call("machine.exec", json!({"argv": ["id"], "cwd": "/nowhere"}))
+        .await;
     assert_eq!(kind(&r), "usage", "{r}");
     let msg = r["error"]["message"].as_str().unwrap();
     assert!(msg.contains(L_POD) && msg.contains(L1_POD), "{msg}");
