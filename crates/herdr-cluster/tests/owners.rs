@@ -1583,3 +1583,92 @@ async fn an_idle_variant_set_scales_up_for_a_run_and_back_down() {
     assert_eq!(down, ["herdr-worker-alice-rust"]);
     assert_eq!(scaler.get("herdr-worker-alice-rust"), 0);
 }
+
+const AN_POD: &str = "herdr-worker-alice-node-03-0";
+
+/// A node set: her default set pinned to node-03 (`herdr.dev/node`).
+fn node_set(slug: &str, login: &str, node: &str, replicas: i32) -> WorkerSet {
+    WorkerSet {
+        name: format!("herdr-worker-{slug}-{node}"),
+        node: Some(node.into()),
+        ..owner_set(slug, login, replicas)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_label_picks_and_wakes_the_callers_set_on_that_node() {
+    use herdr_cluster::k8s::{MemScaler, Scaler};
+    use std::sync::Arc;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let scaler = Arc::new(MemScaler::new(1));
+    scaler.put("herdr-worker-alice", 1);
+    scaler.put("herdr-worker-alice-node-03", 0);
+    let sc = scale_cfg();
+    let (c, _ts) = setup_with(
+        &dir,
+        3,
+        move |cfg| {
+            cfg.scale = Some(sc);
+            cfg.admission_timeout = Duration::from_secs(20);
+        },
+        Some(scaler.clone() as Arc<dyn Scaler>),
+    )
+    .await;
+    c.shared.registry.set_worker_sets(vec![
+        owner_set("alice", "alice@example.com", 1),
+        node_set("alice", "alice@example.com", "node-03", 0),
+    ]);
+    leased(&c, AN_POD);
+    let _wa = worker(&c, A_POD).await;
+    until_ready(&c, A_POD).await;
+    let mut alice = person(&c, ALICE).await;
+    let at = |r: &Value| ok(r)["address"].as_str().unwrap().to_string();
+
+    // No label: her default set, and the node set is never woken for it.
+    let a = at(&alice.call("terminal.run", json!({"argv": ["bash"]})).await);
+    assert!(a.starts_with(A_POD), "{a}");
+    assert_eq!(scaler.get("herdr-worker-alice-node-03"), 0);
+
+    // whoami lists her node set, off.
+    let w = ok(&alice.call("cluster.whoami", json!({})).await).clone();
+    assert_eq!(w["nodes"][0]["node"], "node-03", "{w}");
+    assert_eq!(w["nodes"][0]["set"], "herdr-worker-alice-node-03", "{w}");
+    assert_eq!(w["nodes"][0]["state"], "off", "{w}");
+    // ... and not as a variant of its own.
+    assert_eq!(w["variants"].as_array().unwrap().len(), 1, "{w}");
+
+    // A node she has no set on: forbidden, naming hers.
+    let r = alice
+        .call(
+            "terminal.run",
+            json!({"argv": ["bash"], "labels": {"herdr-cluster/node": "node-04"}}),
+        )
+        .await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    assert_eq!(r["error"]["data"]["nodes"], json!(["node-03"]), "{r}");
+
+    // node-03: the run waits, that set alone goes to 1, and the run lands on its pod.
+    let ts_addr = c.ts_addr.unwrap();
+    let pending = tokio::spawn(async move {
+        let (mut alice, _) = Client::connect_tailnet(ts_addr, ALICE.parse().unwrap()).await;
+        alice
+            .call(
+                "terminal.run",
+                json!({"argv": ["bash"], "labels": {"herdr-cluster/node": "node-03"}}),
+            )
+            .await
+    });
+    let s2 = scaler.clone();
+    eventually(10, "alice's node-03 set scaled to 1", || {
+        let s = s2.clone();
+        async move { (s.get("herdr-worker-alice-node-03") == 1).then_some(()) }
+    })
+    .await;
+    let _wn = worker(&c, AN_POD).await;
+    let r = pending.await.unwrap();
+    assert!(
+        ok(&r)["address"].as_str().unwrap().starts_with(AN_POD),
+        "{r}"
+    );
+}

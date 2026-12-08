@@ -239,6 +239,10 @@ pub struct WorkerSet {
     pub max_replicas: Option<i32>,
     /// `herdr.dev/sessions-per-pod`: live sessions a pool pod holds (default 1).
     pub sessions_per_pod: Option<u32>,
+    /// `herdr.dev/node`: a node set, its pods pinned to that k8s node. Only
+    /// runs asking for the node (label `herdr-cluster/node`) are placed on
+    /// it, and only they scale it up; others never wake it.
+    pub node: Option<String>,
 }
 
 /// The variant a label value names: `None` for the default (absent, empty
