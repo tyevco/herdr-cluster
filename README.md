@@ -365,6 +365,25 @@ variant.
 RBAC: `get/list/watch` on `statefulsets` and `get/patch` on
 `statefulsets/scale` in the namespace (no create or delete).
 
+
+### Node sets
+
+A set may be pinned to one k8s node: a **node set**, labelled
+`herdr.dev/node=<node>` (its pods have a nodeSelector for it; herdr-deploy's
+`scripts/add-teammate.sh <login> --node node-03 [--variant rust]` makes
+`herdr-worker-<slug>[-<variant>]-<node>`).
+
+* **Picking one:** `hc run --label herdr-cluster/node=node-03 ...` places the
+  run on the caller's node-03 set of the asked variant (default without
+  `herdr.dev/variant`), scaling it 0 -> 1 if need be, back to 0 when idle. A
+  node they have no such set on is `forbidden`, with `data.nodes` listing
+  theirs (`node-03`, `node-03 (rust)`).
+* **Only when asked:** runs without the label never go to a node set nor wake
+  one, and a node set's variant is not offered as a variant on its own.
+* **Sub-agents** of a run on a node set stay on that node unless they ask for
+  a variant. A pin (`on`) to a node-set pod works like any of their pods.
+* `cluster.whoami` lists them under `nodes`: `node`, `variant`, `set`,
+  `state` (as for variants), `replicas` and `connected` pods.
 ## `hc` inside a worker pod
 
 A session on a pod that runs `hc` (an orchestrator starting sub-agents, say)

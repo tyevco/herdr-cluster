@@ -216,6 +216,8 @@ pub const BROKERED_LABEL: &str = "herdr.dev/brokered";
 /// Lane 2 pool sizing (annotations on the pool's StatefulSet).
 pub const MAX_REPLICAS_ANNOTATION: &str = "herdr.dev/max-replicas";
 pub const SESSIONS_PER_POD_ANNOTATION: &str = "herdr.dev/sessions-per-pod";
+/// A worker StatefulSet's node (a node set: its pods have a nodeSelector for it).
+pub const SET_NODE_LABEL: &str = "herdr.dev/node";
 
 /// A StatefulSet as the cluster sees it; `None` unless it is a worker set
 /// (label `app=herdr-worker`).
@@ -266,6 +268,10 @@ pub fn worker_set(
         sessions_per_pod: ann(SESSIONS_PER_POD_ANNOTATION)
             .and_then(|v| v.parse().ok())
             .filter(|n: &u32| *n >= 1),
+        node: labels
+            .get(SET_NODE_LABEL)
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty() && pool.is_none()),
         pool,
         brokered,
         name,
