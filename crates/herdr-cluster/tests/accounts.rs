@@ -181,6 +181,47 @@ async fn no_scale_up_while_pods_wait_for_accounts() {
     assert_eq!(scaler.replicas("herdr-worker").await.unwrap(), 2);
 }
 
+#[tokio::test]
+async fn no_scale_up_without_a_free_worker_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = herdr_cluster::start(
+        ClusterConfig::for_tests(dir.path().join("state.redb")),
+        None,
+    )
+    .await
+    .unwrap();
+    let scaler = MemScaler::new(1);
+    let cfg = ScaleConfig {
+        namespace: "herdr".into(),
+        statefulset: "herdr-worker".into(),
+        min_replicas: 1,
+        max_replicas: 5,
+        cooldown: Duration::ZERO,
+        scale_down_every: Duration::from_secs(3600),
+        scale_down_mem: 0.35,
+        drain_grace: Duration::from_millis(200),
+        owner_idle: Duration::from_secs(900),
+    };
+    c.shared
+        .registry
+        .set_account("herdr-worker-0", healthy("acct-1"));
+
+    // Every node's herdr.dev/max-workers is taken: under max replicas, but held.
+    scaler.set_free_slots(Some(0));
+    let mut last = None;
+    assert!(!scale_up(&c.shared, &scaler, &cfg, &mut last).await.unwrap());
+    assert_eq!(scaler.replicas("herdr-worker").await.unwrap(), 1);
+    assert_eq!(c.shared.scaler_status()["last"], "no free worker slot");
+
+    // A node with room (or no node offering slots at all) lets it grow.
+    scaler.set_free_slots(Some(1));
+    assert!(scale_up(&c.shared, &scaler, &cfg, &mut last).await.unwrap());
+    assert_eq!(scaler.replicas("herdr-worker").await.unwrap(), 2);
+    scaler.set_free_slots(None);
+    assert!(scale_up(&c.shared, &scaler, &cfg, &mut last).await.unwrap());
+    assert_eq!(scaler.replicas("herdr-worker").await.unwrap(), 3);
+}
+
 /// A client treats a feature missing from `hello` as an older core: without
 /// `shell`, hc refuses to start a terminal with the machine's own shell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
