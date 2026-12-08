@@ -942,7 +942,7 @@ async fn forward(shared: &Shared, pod: &str, method: &str, mut params: Value) ->
             if let Some(r) = raw.get_mut("result") {
                 qualify_addresses(r, pod);
                 if matches!(method, "terminal.get" | "terminal.run") {
-                    stamp_placement(r, pod, &node_of(shared, pod));
+                    stamp_placement(r, pod, &placement_of(shared, pod));
                 }
             }
             Reply::Raw(raw)
@@ -2148,7 +2148,7 @@ async fn terminal_list(
         match r {
             Ok(Ok(mut v)) => {
                 qualify_addresses(&mut v, &pod);
-                stamp_placement(&mut v, &pod, &node_of(shared, &pod));
+                stamp_placement(&mut v, &pod, &placement_of(shared, &pod));
                 hidden += v
                     .get("hidden_finished")
                     .and_then(Value::as_u64)
@@ -2200,20 +2200,58 @@ async fn terminal_list(
 /// runs. Computed per answer, so they follow a session restored elsewhere.
 pub const POD_LABEL: &str = "herdr-cluster/pod";
 pub const NODE_LABEL: &str = "herdr-cluster/node";
+/// The image a terminal's pod runs: its set's variant (`default`, `rust`, ...).
+pub const VARIANT_OUT_LABEL: &str = "herdr-cluster/variant";
 
-fn node_of(shared: &Shared, pod: &str) -> String {
-    shared
-        .registry
-        .with_pod(pod, |p| p.node.clone())
-        .unwrap_or_default()
+/// Where a pod is, for the labels: its node (as its agent reported it) and its
+/// set's variant; either empty when unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Placement {
+    pub node: String,
+    pub variant: String,
 }
 
-/// Add `herdr-cluster/pod` and (when the agent reported it) `herdr-cluster/node`
-/// to each terminal in a core result: `terminals[]` (list), `terminal` (get,
+impl Placement {
+    /// On `node`, variant unknown.
+    pub fn on(node: &str) -> Self {
+        Placement {
+            node: node.into(),
+            variant: String::new(),
+        }
+    }
+}
+
+fn placement_of(shared: &Shared, pod: &str) -> Placement {
+    Placement {
+        node: shared
+            .registry
+            .with_pod(pod, |p| p.node.clone())
+            .unwrap_or_default(),
+        variant: shared
+            .registry
+            .set_of(pod)
+            .map(|s| s.variant_or_default().to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// The placement labels into `l`: pod always, node and variant when known.
+fn put_placement(l: &mut serde_json::Map<String, Value>, pod: &str, at: &Placement) {
+    l.insert(POD_LABEL.into(), json!(pod));
+    if !at.node.is_empty() {
+        l.insert(NODE_LABEL.into(), json!(at.node));
+    }
+    if !at.variant.is_empty() {
+        l.insert(VARIANT_OUT_LABEL.into(), json!(at.variant));
+    }
+}
+
+/// Add `herdr-cluster/pod` and (when known) `herdr-cluster/node` and
+/// `herdr-cluster/variant` to each terminal in a core result: `terminals[]` (list), `terminal` (get,
 /// run), or the result itself when it is a terminal. A label the core already
 /// has under those names is overwritten: the cluster's word is the truth.
-pub fn stamp_placement(v: &mut Value, pod: &str, node: &str) {
-    fn one(t: &mut Value, pod: &str, node: &str) {
+pub fn stamp_placement(v: &mut Value, pod: &str, node: &Placement) {
+    fn one(t: &mut Value, pod: &str, node: &Placement) {
         let Some(obj) = t.as_object_mut() else { return };
         if !obj.contains_key("address") {
             return;
@@ -2223,10 +2261,7 @@ pub fn stamp_placement(v: &mut Value, pod: &str, node: &str) {
             *labels = json!({});
         }
         let l = labels.as_object_mut().expect("labels is an object");
-        l.insert(POD_LABEL.into(), json!(pod));
-        if !node.is_empty() {
-            l.insert(NODE_LABEL.into(), json!(node));
-        }
+        put_placement(l, pod, node);
     }
     if let Some(Value::Array(ts)) = v.get_mut("terminals") {
         ts.iter_mut().for_each(|t| one(t, pod, node));
@@ -2240,17 +2275,14 @@ pub fn stamp_placement(v: &mut Value, pod: &str, node: &str) {
 /// An event's terminal carries the placement labels too: a `labels` event's
 /// new label set (`data.labels`, the whole set), and a whole terminal in
 /// `data` (created, restarted). Other events' data is left alone.
-pub fn stamp_event(params: &mut Value, pod: &str, node: &str) {
+pub fn stamp_event(params: &mut Value, pod: &str, node: &Placement) {
     let labels_event = params.get("type").and_then(Value::as_str) == Some("labels");
     let Some(data) = params.get_mut("data") else {
         return;
     };
     if labels_event {
         if let Some(l) = data.get_mut("labels").and_then(Value::as_object_mut) {
-            l.insert(POD_LABEL.into(), json!(pod));
-            if !node.is_empty() {
-                l.insert(NODE_LABEL.into(), json!(node));
-            }
+            put_placement(l, pod, node);
         }
     } else if data.get("address").is_some() {
         stamp_placement(data, pod, node);
@@ -2261,7 +2293,7 @@ pub fn stamp_event(params: &mut Value, pod: &str, node: &str) {
 fn split_placement_filter(mut params: Value) -> (Value, serde_json::Map<String, Value>) {
     let mut taken = serde_json::Map::new();
     if let Some(l) = params.get_mut("labels").and_then(Value::as_object_mut) {
-        for k in [POD_LABEL, NODE_LABEL] {
+        for k in [POD_LABEL, NODE_LABEL, VARIANT_OUT_LABEL] {
             if let Some(v) = l.remove(k) {
                 taken.insert(k.into(), v);
             }
@@ -2335,7 +2367,7 @@ mod list_tests {
     fn placement_labels_on_events() {
         let mut created = json!({"type": "created", "terminal": "p/t1",
             "data": {"address": "p/t1", "labels": {"herdr.space": "s"}}});
-        stamp_event(&mut created, "herdr-worker-0", "node-03");
+        stamp_event(&mut created, "herdr-worker-0", &Placement::on("node-03"));
         assert_eq!(
             created["data"]["labels"],
             json!({"herdr.space": "s",
@@ -2344,7 +2376,7 @@ mod list_tests {
         // A labels event carries the whole new set: the placement stays in it.
         let mut labels =
             json!({"type": "labels", "terminal": "p/t1", "data": {"labels": {"probe": "1"}}});
-        stamp_event(&mut labels, "herdr-worker-0", "");
+        stamp_event(&mut labels, "herdr-worker-0", &Placement::on(""));
         assert_eq!(
             labels["data"]["labels"],
             json!({"probe": "1", "herdr-cluster/pod": "herdr-worker-0"})
@@ -2353,7 +2385,7 @@ mod list_tests {
         let mut status =
             json!({"type": "status", "terminal": "p/t1", "data": {"status": "working"}});
         let before = status.clone();
-        stamp_event(&mut status, "herdr-worker-0", "node-03");
+        stamp_event(&mut status, "herdr-worker-0", &Placement::on("node-03"));
         assert_eq!(status, before);
     }
 
@@ -2364,7 +2396,7 @@ mod list_tests {
             {"address": "p/t2"},
             {"address": "p/t3", "labels": null},
         ]});
-        stamp_placement(&mut list, "p", "node-03");
+        stamp_placement(&mut list, "p", &Placement::on("node-03"));
         for t in list["terminals"].as_array().unwrap() {
             assert_eq!(t["labels"]["herdr-cluster/pod"], "p");
             assert_eq!(t["labels"]["herdr-cluster/node"], "node-03");
@@ -2372,18 +2404,37 @@ mod list_tests {
         assert_eq!(list["terminals"][0]["labels"]["k"], "v", "own labels kept");
 
         let mut get = json!({"terminal": {"address": "p/t1"}});
-        stamp_placement(&mut get, "p", "n");
+        stamp_placement(&mut get, "p", &Placement::on("n"));
         assert_eq!(get["terminal"]["labels"]["herdr-cluster/node"], "n");
         let mut bare = json!({"address": "p/t1"});
-        stamp_placement(&mut bare, "p", "");
+        stamp_placement(&mut bare, "p", &Placement::on(""));
         assert_eq!(
             bare["labels"],
             json!({"herdr-cluster/pod": "p"}),
             "no node: no node label"
         );
         let mut other = json!({"ok": true});
-        stamp_placement(&mut other, "p", "n");
+        stamp_placement(&mut other, "p", &Placement::on("n"));
         assert_eq!(other, json!({"ok": true}), "not a terminal: untouched");
+    }
+
+    #[test]
+    fn placement_labels_carry_the_variant() {
+        let at = Placement {
+            node: "node-03".into(),
+            variant: "rust".into(),
+        };
+        let mut t = json!({"address": "p/t1"});
+        stamp_placement(&mut t, "p", &at);
+        assert_eq!(
+            t["labels"],
+            json!({"herdr-cluster/pod": "p", "herdr-cluster/node": "node-03", "herdr-cluster/variant": "rust"})
+        );
+        let mut ev = json!({"type": "labels", "terminal": "p/t1", "data": {"labels": {}}});
+        stamp_event(&mut ev, "p", &at);
+        assert_eq!(ev["data"]["labels"]["herdr-cluster/variant"], "rust");
+        let (_, f) = split_placement_filter(json!({"labels": {"herdr-cluster/variant": "rust"}}));
+        assert_eq!(f.len(), 1, "the variant is filtered by the cluster too");
     }
 
     #[test]
@@ -3357,7 +3408,7 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
             .collect::<std::collections::HashSet<_>>(),
     ));
     for (pod, client) in clients {
-        let node = node_of(&shared, &pod);
+        let node = placement_of(&shared, &pod);
         tasks.push(tokio::spawn(pump_events(pod, node, client, ev_tx.clone())));
     }
 
@@ -3395,7 +3446,7 @@ async fn subscribe(conn: &Arc<Conn>, id: &Value, params: Value) -> Reply {
                             }
                             joined.0.push(tokio::spawn(pump_events(
                                 pod.clone(),
-                                node_of(&shared2, &pod),
+                                placement_of(&shared2, &pod),
                                 client,
                                 ev_tx2.clone(),
                             )));
@@ -3471,7 +3522,7 @@ async fn open_subscription(
     .unwrap_or_else(|_| Err(upstream::timed_out(pod, "events.subscribe")))?;
     let mut res = into_result(raw)?;
     qualify_addresses(&mut res, pod);
-    stamp_placement(&mut res, pod, &node_of(shared, pod));
+    stamp_placement(&mut res, pod, &placement_of(shared, pod));
     let terms = match res.get_mut("terminals").map(Value::take) {
         Some(Value::Array(a)) => a,
         _ => Vec::new(),
@@ -3481,7 +3532,7 @@ async fn open_subscription(
 
 async fn pump_events(
     pod: String,
-    node: String,
+    node: Placement,
     mut client: LineClient<MuxStream>,
     tx: mpsc::Sender<(String, Value)>,
 ) {

@@ -141,8 +141,9 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
   `terminal.get` or `terminal.run` answer, and in `events.subscribe` (its
   snapshot, `created`/`restarted` events' terminal and `labels` events' new
   set, so the herdr app sees them), carries labels
-  `herdr-cluster/pod` (its pod) and `herdr-cluster/node` (the k8s node that
-  pod's agent reported), set by the cluster on each answer (so they follow a
+  `herdr-cluster/pod` (its pod), `herdr-cluster/node` (the k8s node that
+  pod's agent reported) and `herdr-cluster/variant` (its set's image:
+  `default`, `rust`, ...), set by the cluster on each answer (so they follow a
   session restored on another node, and overwrite a core label of the same
   name). `terminal.list` filters on them like any label:
   `hc ls --on k3s --label herdr-cluster/node=node-03`.
