@@ -138,7 +138,9 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"cluster.admission","params":{"o
   so a new pod would wait too. Pods without the annotation are unaffected.
   `cluster.status` shows each pod's `account`.
 * **Where a terminal runs:** every terminal in a `terminal.list`,
-  `terminal.get` or `terminal.run` answer carries labels
+  `terminal.get` or `terminal.run` answer, and in `events.subscribe` (its
+  snapshot, `created`/`restarted` events' terminal and `labels` events' new
+  set, so the herdr app sees them), carries labels
   `herdr-cluster/pod` (its pod) and `herdr-cluster/node` (the k8s node that
   pod's agent reported), set by the cluster on each answer (so they follow a
   session restored on another node, and overwrite a core label of the same

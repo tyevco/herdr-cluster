@@ -177,6 +177,16 @@ async fn routing_listing_attach_events_and_orphans() {
         )
         .await;
     assert!(result(&ls)["terminals"].as_array().unwrap().is_empty());
+    // A subscription's snapshot (what the herdr app keeps its list from) carries them too.
+    let mut late = Client::connect(addr).await;
+    let sub = late.call("events.subscribe", json!({})).await;
+    let snap = result(&sub)["terminals"].as_array().unwrap().clone();
+    assert_eq!(snap.len(), 4, "{sub}");
+    for t in &snap {
+        let pod = t["address"].as_str().unwrap().split('/').next().unwrap();
+        assert_eq!(t["labels"]["herdr-cluster/pod"], pod, "{t}");
+        assert_eq!(t["labels"]["herdr-cluster/node"], "node-a", "{t}");
+    }
 
     // Address methods: qualified address, and a bare name.
     let g = cl
