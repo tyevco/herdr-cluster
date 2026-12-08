@@ -68,6 +68,7 @@ pub const METHODS: &[&str] = &[
     "file.edit",
     "doc.get",
     "doc.set",
+    "doc.list",
     "events.subscribe",
     "machine.add",
     "machine.list",
@@ -912,7 +913,10 @@ async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> 
             }
             on_pod(shared, method, params, false).await
         }
-        "doc.get" | "doc.set" => on_pod(shared, method, params, true).await,
+        "doc.get" | "doc.set" if params.get("on").and_then(Value::as_str).is_some() => {
+            on_pod(shared, method, params, true).await
+        }
+        "doc.get" | "doc.set" | "doc.list" => local_doc(shared, conn.caller(), method, &params),
         "cluster.status" => Reply::Ok(match conn.caller() {
             Caller::Workload(w) => workload_status(shared, w),
             c => match c.user() {
@@ -1071,6 +1075,9 @@ async fn gate(
             }
             Ok(())
         }
+        "doc.list" => Err(forbidden(
+            "doc.list from a worker pod: its pod's core keeps no list",
+        )),
         "machine.exec" | "file.read" | "file.write" | "file.edit" | "doc.get" | "doc.set" => {
             match params.get("on").and_then(Value::as_str) {
                 Some(on) if on == origin.pod => Ok(()),
@@ -1233,6 +1240,22 @@ async fn gate_user(
     match method {
         "hello" | "server.status" | "machine.list" | "templates.list" | "rpc.discover"
         | "cluster.status" | "cluster.whoami" => Ok(()),
+        // Their own documents only: ~/... (user/<their login>/...), never on a pod.
+        "doc.get" | "doc.set" | "doc.list" => {
+            let key = if method == "doc.list" {
+                "prefix"
+            } else {
+                "name"
+            };
+            let name = nonempty(params, key).unwrap_or_default();
+            let own = format!("{USER_DOC_PREFIX}{}/", user.login);
+            if params.get("on").is_some() || !(name.starts_with("~/") || name.starts_with(&own)) {
+                return Err(forbidden(format!(
+                    "{method} is for your own documents: name them ~/..."
+                )));
+            }
+            Ok(())
+        }
         // Bound to a transfer this connection began (checked at put_begin).
         "terminal.put_chunk" | "terminal.put_finish" | "terminal.put_abort" => Ok(()),
         "terminal.list" | "events.subscribe" | "terminal.run" => {
@@ -1751,7 +1774,10 @@ async fn on_pod(shared: &Shared, method: &str, mut params: Value, local_docs: bo
             };
             forward(shared, &pod, method, params).await
         }
-        None if local_docs => local_doc(shared, method, &params),
+        None if local_docs => err(
+            "usage",
+            format!("{method} without on: is the cluster's own"),
+        ),
         None => err(
             "usage",
             format!(
@@ -1766,10 +1792,83 @@ async fn on_pod(shared: &Shared, method: &str, mut params: Value, local_docs: bo
 /// them but not write them.
 pub const RESERVED_DOC_PREFIX: &str = "__herdr_cluster/";
 
-fn local_doc(shared: &Shared, method: &str, params: &Value) -> Reply {
+/// A person's own documents: `~/<name>` is `user/<login>/<name>` (the
+/// operator's: `user/operator/`). Nobody else reads or writes them, admins
+/// included.
+pub const USER_DOC_PREFIX: &str = "user/";
+
+/// Where `~/` points for `caller`, or `None` (pods and workloads have none).
+fn home_docs(caller: Caller<'_>) -> Option<String> {
+    match caller {
+        Caller::Operator => Some(format!("{USER_DOC_PREFIX}operator/")),
+        Caller::Person(id) => Some(format!("{USER_DOC_PREFIX}{}/", id.login)),
+        Caller::Pod(_) | Caller::Workload(_) => None,
+    }
+}
+
+/// The stored name for `name` as `caller` gave it: `~/` expanded; another
+/// person's `user/<login>/` refused.
+fn doc_name(caller: Caller<'_>, name: &str) -> Result<String, Reply> {
+    let home = home_docs(caller);
+    if let Some(rest) = name.strip_prefix("~/") {
+        return match home {
+            Some(h) => Ok(format!("{h}{rest}")),
+            None => Err(forbidden("~/ documents are a person's own")),
+        };
+    }
+    if name.starts_with(USER_DOC_PREFIX) && !matches!(caller, Caller::Operator) {
+        let mine = home.as_deref().is_some_and(|h| name.starts_with(h));
+        if !mine {
+            return Err(forbidden(
+                "another person's documents (user/...) are theirs alone",
+            ));
+        }
+    }
+    Ok(name.to_string())
+}
+
+fn local_doc(shared: &Shared, caller: Caller<'_>, method: &str, params: &Value) -> Reply {
+    if method == "doc.list" {
+        let given = params.get("prefix").and_then(Value::as_str).unwrap_or("");
+        let prefix = match doc_name(caller, given) {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+        let home = home_docs(caller);
+        return match shared.store.doc_list(&prefix) {
+            Ok(docs) => {
+                let docs: Vec<Value> = docs
+                    .into_iter()
+                    // Listing from the top skips other people's user/ documents.
+                    .filter(|(n, ..)| {
+                        !n.starts_with(USER_DOC_PREFIX)
+                            || matches!(caller, Caller::Operator)
+                            || home.as_deref().is_some_and(|h| n.starts_with(h))
+                    })
+                    .map(|(n, version, bytes)| {
+                        // Named back the way they were asked for.
+                        let name = match (&home, given.starts_with("~/")) {
+                            (Some(h), true) => n
+                                .strip_prefix(h.as_str())
+                                .map_or(n.clone(), |r| format!("~/{r}")),
+                            _ => n,
+                        };
+                        json!({"name": name, "version": version, "bytes": bytes})
+                    })
+                    .collect();
+                Reply::Ok(json!({"docs": docs}))
+            }
+            Err(e) => err("internal", e.to_string()),
+        };
+    }
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return err("usage", "name is required");
     };
+    let name = match doc_name(caller, name) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let name = name.as_str();
     if method == "doc.get" {
         return match shared.store.doc_get(name) {
             Ok((value, version)) => Reply::Ok(json!({"value": value, "version": version})),

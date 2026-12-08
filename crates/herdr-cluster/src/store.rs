@@ -460,6 +460,26 @@ impl Store {
         }
     }
 
+    /// Documents whose name starts with `prefix` and that hold a value:
+    /// `(name, version, bytes)`, by name.
+    pub fn doc_list(&self, prefix: &str) -> Result<Vec<(String, u64, usize)>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(DOCS)?;
+        let mut out = Vec::new();
+        for row in t.range(prefix..)? {
+            let (k, v) = row?;
+            let name = k.value();
+            if !name.starts_with(prefix) {
+                break;
+            }
+            let d: StoredDoc = rmp_serde::from_slice(v.value())?;
+            if let Some(value) = d.value {
+                out.push((name.to_string(), d.version, value.len()));
+            }
+        }
+        Ok(out)
+    }
+
     /// Compare-and-set. `expected` = `None` writes unconditionally.
     pub fn doc_set(
         &self,

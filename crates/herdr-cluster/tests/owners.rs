@@ -1672,3 +1672,70 @@ async fn a_node_label_picks_and_wakes_the_callers_set_on_that_node() {
         "{r}"
     );
 }
+
+/// `~/` documents are a person's own (user/<login>/...): kept by the cluster
+/// itself (no pod needed), listed with doc.list, and nobody else's, admins
+/// included. Users get these and no other documents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tilde_documents_are_a_persons_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _ts) = setup(&dir, 3).await;
+    let mut alice = person(&c, ALICE).await;
+    let mut bob = person(&c, BOB).await;
+    let mut carol = person(&c, CAROL).await;
+
+    for (n, v) in [("~/ice/a", json!({"x": 1})), ("~/ice/b", json!("two"))] {
+        ok(&alice.call("doc.set", json!({"name": n, "value": v})).await);
+    }
+    let g = alice.call("doc.get", json!({"name": "~/ice/a"})).await;
+    assert_eq!(ok(&g)["value"], json!({"x": 1}));
+    // The same document by its full name.
+    let g = alice
+        .call("doc.get", json!({"name": "user/alice@example.com/ice/b"}))
+        .await;
+    assert_eq!(ok(&g)["value"], "two");
+    let l = alice.call("doc.list", json!({"prefix": "~/ice/"})).await;
+    let names: Vec<&str> = ok(&l)["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["~/ice/a", "~/ice/b"], "{l}");
+
+    // Bob's ~/ is his own; Alice's are not his, nor the admin's.
+    let g = bob.call("doc.get", json!({"name": "~/ice/a"})).await;
+    assert_eq!(ok(&g)["value"], Value::Null);
+    for who in [&mut bob, &mut carol] {
+        let r = who
+            .call("doc.get", json!({"name": "user/alice@example.com/ice/a"}))
+            .await;
+        assert_eq!(kind(&r), "forbidden", "{r}");
+        let r = who
+            .call("doc.list", json!({"prefix": "user/alice@example.com/"}))
+            .await;
+        assert_eq!(kind(&r), "forbidden", "{r}");
+    }
+    // An admin listing everything sees shared documents, not people's.
+    ok(&carol
+        .call("doc.set", json!({"name": "shared", "value": 1}))
+        .await);
+    let l = carol.call("doc.list", json!({})).await;
+    let names: Vec<&str> = ok(&l)["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"shared"), "{l}");
+    assert!(!names.iter().any(|n| n.starts_with("user/")), "{l}");
+    // Users still get no other documents.
+    let r = alice.call("doc.get", json!({"name": "shared"})).await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    // Deleting: a null value, gone from the list.
+    ok(&alice
+        .call("doc.set", json!({"name": "~/ice/a", "value": null}))
+        .await);
+    let l = alice.call("doc.list", json!({"prefix": "~/"})).await;
+    assert_eq!(ok(&l)["docs"].as_array().unwrap().len(), 1, "{l}");
+}

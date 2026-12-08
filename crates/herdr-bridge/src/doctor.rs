@@ -122,6 +122,59 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Rpc<S> {
     }
 }
 
+/// One call on the cluster, as `herdr-bridge call` makes it: connect (tcp,
+/// or a unix socket path), authenticate with `token_file` if given, say
+/// hello, then `method` with `params`. The answer's `result`, or its error
+/// as an `Err` naming the kind.
+pub async fn call(
+    addr: &str,
+    token_file: Option<&Path>,
+    method: &str,
+    params: Value,
+) -> io::Result<Value> {
+    #[cfg(unix)]
+    if addr.starts_with('/') {
+        let s = tokio::time::timeout(STEP, tokio::net::UnixStream::connect(addr))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
+        return call_on(s, token_file, method, params).await;
+    }
+    let s = tokio::time::timeout(STEP, tokio::net::TcpStream::connect(addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
+    let _ = s.set_nodelay(true);
+    call_on(s, token_file, method, params).await
+}
+
+async fn call_on<S>(
+    mut s: S,
+    token_file: Option<&Path>,
+    method: &str,
+    params: Value,
+) -> io::Result<Value>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if let Some(f) = token_file {
+        crate::authenticate(&mut s, f).await?;
+    }
+    let mut c = Rpc {
+        io: BufReader::new(s),
+        next: 0,
+    };
+    let hello = json!({"generation": 1,
+        "client": {"name": "herdr-bridge", "version": env!("CARGO_PKG_VERSION")}});
+    let h = c.call("hello", hello).await?;
+    if let Some(e) = error_text(&h) {
+        return Err(io::Error::other(format!("hello: {e}")));
+    }
+    let v = c.call(method, params).await?;
+    match error_text(&v) {
+        Some(e) => Err(io::Error::other(e)),
+        None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+    }
+}
+
 fn error_text(v: &Value) -> Option<String> {
     let e = v.get("error")?;
     let kind = e
