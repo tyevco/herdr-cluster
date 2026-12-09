@@ -435,6 +435,9 @@ impl WhoIs for LocalApi {
 pub struct ClientAuth {
     pub whois: Box<dyn WhoIs>,
     pub capability: String,
+    /// When set, only these logins are let in (a second tailnet: its people
+    /// are not vetted by the first's admins).
+    pub logins: Option<Vec<String>>,
 }
 
 impl ClientAuth {
@@ -448,7 +451,16 @@ impl ClientAuth {
             .whois(&peer.to_string())
             .await
             .map_err(|e| format!("tailnet identity unavailable: {e:#}"))?;
-        identify(&r, &self.capability)
+        let id = identify(&r, &self.capability)?;
+        if let Some(allowed) = &self.logins {
+            if !allowed.iter().any(|l| l.eq_ignore_ascii_case(&id.login)) {
+                return Err(format!(
+                    "{} is not let in through this tailnet (HERDR_TS2_LOGINS)",
+                    id.login
+                ));
+            }
+        }
+        Ok(id)
     }
 }
 

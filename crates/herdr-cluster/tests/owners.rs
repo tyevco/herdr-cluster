@@ -1745,3 +1745,57 @@ async fn tilde_documents_are_a_persons_own() {
     let l = alice.call("doc.list", json!({"prefix": "~/"})).await;
     assert_eq!(ok(&l)["docs"].as_array().unwrap().len(), 1, "{l}");
 }
+
+/// A second tailnet (HERDR_TS2_*, e.g. a person's own): its own tailscaled
+/// says who a client is, and only HERDR_TS2_LOGINS get in, as themselves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_tailnet_lets_in_only_its_listed_logins() {
+    let dir = tempfile::tempdir().unwrap();
+    let ts = StubLocalApi::start(dir.path()).await;
+    ts.person("100.64.0.1", "alice@example.com", CAP, Some("user"));
+    let dir2 = dir.path().join("second");
+    std::fs::create_dir_all(&dir2).unwrap();
+    let ts2 = StubLocalApi::start(&dir2).await;
+    ts2.person("100.80.0.1", "me@github", CAP, Some("admin"));
+    ts2.person("100.80.0.2", "guest@github", CAP, Some("admin"));
+    let mut cfg = ClusterConfig::for_tests(dir.path().join("state.redb"));
+    cfg.client_auth = ClientAuthMode::Tailscale;
+    cfg.ts_listen = Some("127.0.0.1:0".into());
+    cfg.ts_socket = ts.path.clone();
+    cfg.ts_capability = CAP.into();
+    cfg.ts2 = Some(herdr_cluster::config::SecondTailnet {
+        listen: "127.0.0.1:0".into(),
+        socket: ts2.path.clone(),
+        capability: CAP.into(),
+        logins: vec!["me@github".into()],
+    });
+    let c = herdr_cluster::start(cfg, None).await.unwrap();
+    let ts2_addr = c.ts2_addr.expect("second tailnet listener");
+
+    // The listed login, as itself (and its own role there).
+    let (mut me, h) = Client::connect_tailnet(ts2_addr, "100.80.0.1:5000".parse().unwrap()).await;
+    assert!(h.get("result").is_some(), "{h}");
+    let w = me.call("cluster.whoami", json!({})).await;
+    assert_eq!(ok(&w)["you"]["login"], "me@github", "{w}");
+    assert_eq!(ok(&w)["you"]["role"], "admin", "{w}");
+
+    // Someone else on that tailnet, even with the grant: refused.
+    let (_g, h) = Client::connect_tailnet(ts2_addr, "100.80.0.2:5000".parse().unwrap()).await;
+    assert!(
+        h["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("HERDR_TS2_LOGINS"),
+        "{h}"
+    );
+    // The first tailnet is unchanged: its own people, by its own tailscaled.
+    let (_a, h) =
+        Client::connect_tailnet(c.ts_addr.unwrap(), "100.64.0.1:5000".parse().unwrap()).await;
+    assert!(h.get("result").is_some(), "{h}");
+    let (_x, h) =
+        Client::connect_tailnet(c.ts_addr.unwrap(), "100.80.0.1:5000".parse().unwrap()).await;
+    assert!(
+        h.get("error").is_some(),
+        "the second tailnet's address is nobody on the first: {h}"
+    );
+}

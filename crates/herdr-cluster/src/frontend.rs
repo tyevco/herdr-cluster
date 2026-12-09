@@ -515,7 +515,7 @@ where
 /// A connection on the tailnet listener: a PROXY header names the peer,
 /// tailscaled says who it is, and the grant capability says what they may do.
 /// Anything short of that is refused.
-pub async fn serve_tailnet<S>(mut io: S, shared: Arc<Shared>)
+pub async fn serve_tailnet<S>(mut io: S, shared: Arc<Shared>, second: bool)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -535,7 +535,12 @@ where
             return;
         }
     };
-    let Some(auth) = &shared.clients else {
+    let auth = if second {
+        &shared.clients2
+    } else {
+        &shared.clients
+    };
+    let Some(auth) = auth else {
         return;
     };
     match auth.identify(peer).await {
