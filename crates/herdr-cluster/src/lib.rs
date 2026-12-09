@@ -45,6 +45,8 @@ pub struct Shared {
     pub auth: Option<auth::Authenticator>,
     /// Identifies tailnet clients (`--client-auth tailscale`).
     pub clients: Option<identity::ClientAuth>,
+    /// Identifies clients on the second tailnet (`HERDR_TS2_*`).
+    pub clients2: Option<identity::ClientAuth>,
     /// Verifies workloads on `HERDR_WORKLOAD_LISTEN` (lane 2).
     pub workloads: Option<workload::WorkloadAuth>,
     /// Admission for users' runs (`cluster.admission`); kept in the store.
@@ -113,6 +115,8 @@ pub struct Running {
     pub client_addr: Option<SocketAddr>,
     /// The tailnet (PROXY protocol) listener, with `--client-auth tailscale`.
     pub ts_addr: Option<SocketAddr>,
+    /// The second tailnet's listener (`HERDR_TS2_LISTEN`).
+    pub ts2_addr: Option<SocketAddr>,
     /// The workload listener (`HERDR_WORKLOAD_LISTEN`).
     pub workload_addr: Option<SocketAddr>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -238,10 +242,16 @@ pub async fn start_full(
             Some(identity::ClientAuth {
                 whois: Box::new(identity::LocalApi::new(cfg.ts_socket.clone())),
                 capability: cfg.ts_capability.clone(),
+                logins: None,
             })
         }
         identity::ClientAuthMode::None => None,
     };
+    let clients2 = cfg.ts2.as_ref().map(|t| identity::ClientAuth {
+        whois: Box::new(identity::LocalApi::new(t.socket.clone())),
+        capability: t.capability.clone(),
+        logins: Some(t.logins.clone()),
+    });
     let workloads = match &cfg.workload_listen {
         Some(_) => {
             let r = workload_reviewer.ok_or_else(|| {
@@ -265,6 +275,7 @@ pub async fn start_full(
         core_id,
         auth,
         clients,
+        clients2,
         workloads,
         admission_open: std::sync::atomic::AtomicBool::new(admission_open),
         placing: Mutex::new(Default::default()),
@@ -349,12 +360,43 @@ pub async fn start_full(
                         let _ = sock.set_nodelay(true);
                         let s = s.clone();
                         tokio::spawn(async move {
-                            frontend::serve_tailnet(sock, s).await;
+                            frontend::serve_tailnet(sock, s, false).await;
                             drop(slot);
                         });
                     }
                     Err(e) => {
                         tracing::warn!("tailnet accept: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        }));
+    }
+
+    let mut ts2_addr = None;
+    if let (Some(t), Some(_)) = (&shared.cfg.ts2, &shared.clients2) {
+        let l = TcpListener::bind(&t.listen).await?;
+        ts2_addr = Some(l.local_addr()?);
+        tracing::info!(addr = %l.local_addr()?, logins = ?t.logins, "second tailnet's client listener (PROXY protocol, WhoIs)");
+        let s = shared.clone();
+        let slots = client_slots.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                match l.accept().await {
+                    Ok((sock, peer)) => {
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            tracing::warn!(%peer, "client refused: {MAX_CLIENT_CONNS} connections already open");
+                            continue;
+                        };
+                        let _ = sock.set_nodelay(true);
+                        let s = s.clone();
+                        tokio::spawn(async move {
+                            frontend::serve_tailnet(sock, s, true).await;
+                            drop(slot);
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!("second tailnet accept: {e}");
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     }
                 }
@@ -441,6 +483,7 @@ pub async fn start_full(
         agent_addr,
         client_addr,
         ts_addr,
+        ts2_addr,
         workload_addr,
         tasks,
     })

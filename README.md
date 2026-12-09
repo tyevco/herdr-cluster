@@ -701,6 +701,15 @@ What a deployment must provide for herdr-cluster:
   `data.kind: "unauthenticated"` with the reason, then the connection closes.
   It never falls back to letting a client in.
 
+  **A second tailnet** (say a person's own, next to the work one): a second
+  tailscaled sidecar serving `HERDR_TS2_LISTEN` the same way, asked on
+  `HERDR_TS2_SOCKET`, with its own grant (`HERDR_TS2_CAPABILITY`, default
+  `HERDR_TS_CAPABILITY`). Only the logins in `HERDR_TS2_LOGINS` get in that
+  way (anyone else there is `unauthenticated`): that tailnet's people are not
+  vetted by this one's admins. A login from it is a person like any other:
+  their own sets, accounts, quota and `~/` documents. Its tailscaled's
+  addresses mean nothing on the first tailnet, nor the other way round.
+
   `scripts/tailnet-e2e/run.sh` checks this end to end against real tailscaled
   (v1.106) and a throwaway Headscale (0.29.8; grants need 0.29) in podman: a
   user and an admin get in with their role, a person without the grant and a

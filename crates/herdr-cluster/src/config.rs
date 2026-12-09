@@ -100,6 +100,33 @@ pub struct ServeArgs {
     #[arg(long, env = "HERDR_TS_CAPABILITY", default_value = "")]
     pub ts_capability: String,
 
+    /// A second tailnet's listener (a second tailscaled sidecar, e.g. a
+    /// person's own tailnet), as `HERDR_TS_LISTEN` is the first's. Off unset.
+    #[arg(long = "ts2-listen", env = "HERDR_TS2_LISTEN")]
+    pub ts2_listen: Option<String>,
+
+    /// The second tailscaled's LocalAPI socket.
+    #[arg(long = "ts2-socket", env = "HERDR_TS2_SOCKET")]
+    pub ts2_socket: Option<PathBuf>,
+
+    /// The second tailnet's grant capability (default: HERDR_TS_CAPABILITY).
+    #[arg(
+        long = "ts2-capability",
+        env = "HERDR_TS2_CAPABILITY",
+        default_value = ""
+    )]
+    pub ts2_capability: String,
+
+    /// The only logins the second tailnet lets in, comma-separated (required:
+    /// another tailnet's logins are not vetted by this one's admins).
+    #[arg(
+        long = "ts2-logins",
+        env = "HERDR_TS2_LOGINS",
+        default_value = "",
+        value_delimiter = ','
+    )]
+    pub ts2_logins: Vec<String>,
+
     /// Unix socket for hc clients (`HC_SOCKET=<this> hc ls`).
     #[arg(
         long,
@@ -240,6 +267,8 @@ pub struct ClusterConfig {
     pub ts_listen: Option<String>,
     pub ts_socket: PathBuf,
     pub ts_capability: String,
+    /// A second tailnet (HERDR_TS2_*), its people limited to `logins`.
+    pub ts2: Option<SecondTailnet>,
     /// Live + queued sessions per non-admin owner.
     pub max_sessions_per_user: usize,
     /// Audit lines to stdout; otherwise kept in memory (tests).
@@ -318,6 +347,16 @@ pub fn check_ts_listen(addr: &str) -> anyhow::Result<()> {
     }
 }
 
+/// A second tailnet the cluster listens on (its own tailscaled sidecar).
+#[derive(Debug, Clone)]
+pub struct SecondTailnet {
+    pub listen: String,
+    pub socket: PathBuf,
+    pub capability: String,
+    /// The only logins it lets in.
+    pub logins: Vec<String>,
+}
+
 impl ClusterConfig {
     pub fn from_args(a: ServeArgs) -> anyhow::Result<Self> {
         use crate::auth::AuthMode;
@@ -380,7 +419,49 @@ impl ClusterConfig {
                 );
             }
         }
+        let ts2 = match a
+            .ts2_listen
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            None => None,
+            Some(listen) => {
+                anyhow::ensure!(
+                    client_auth == ClientAuthMode::Tailscale,
+                    "HERDR_TS2_LISTEN is a second tailnet: it needs --client-auth tailscale"
+                );
+                check_ts_listen(listen)?;
+                anyhow::ensure!(
+                    listen != ts_listen && Some(listen) != workload_listen.as_deref(),
+                    "HERDR_TS2_LISTEN must differ from HERDR_TS_LISTEN and HERDR_WORKLOAD_LISTEN"
+                );
+                let logins: Vec<String> = a
+                    .ts2_logins
+                    .iter()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                anyhow::ensure!(
+                    !logins.is_empty(),
+                    "HERDR_TS2_LISTEN needs HERDR_TS2_LOGINS: the logins that tailnet may let in"
+                );
+                let capability = Some(a.ts2_capability.trim())
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or(a.ts_capability.trim())
+                    .to_string();
+                Some(SecondTailnet {
+                    listen: listen.to_string(),
+                    socket: a.ts2_socket.clone().ok_or_else(|| {
+                        anyhow::anyhow!("HERDR_TS2_LISTEN needs HERDR_TS2_SOCKET (its tailscaled)")
+                    })?,
+                    capability,
+                    logins,
+                })
+            }
+        };
         Ok(ClusterConfig {
+            ts2,
             workload_listen,
             workload_audience,
             workload_pools,
@@ -455,6 +536,7 @@ impl ClusterConfig {
             ts_listen: None,
             ts_socket: PathBuf::from("/nonexistent/tailscaled.sock"),
             ts_capability: String::new(),
+            ts2: None,
             max_sessions_per_user: 3,
             audit_stdout: false,
             token: "test-token".into(),
