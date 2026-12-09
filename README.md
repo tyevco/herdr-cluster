@@ -709,6 +709,11 @@ What a deployment must provide for herdr-cluster:
   vetted by this one's admins. A login from it is a person like any other:
   their own sets, accounts, quota and `~/` documents. Its tailscaled's
   addresses mean nothing on the first tailnet, nor the other way round.
+  To its people the cluster is **another core**: `hello` and `server.status`
+  answer with a second core id (the first's reversed, so it never changes),
+  and shared documents (the herdr app's layout, `herdr-app`) are their own
+  copies, kept under `tailnet2/`. So one laptop can add both, e.g. `k3s` and
+  `k3s-personal`, and each keeps its own spaces.
 
   `scripts/tailnet-e2e/run.sh` checks this end to end against real tailscaled
   (v1.106) and a throwaway Headscale (0.29.8; grants need 0.29) in podman: a

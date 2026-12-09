@@ -219,6 +219,11 @@ impl Caller<'_> {
         }
     }
 
+    /// A person who came in through the second tailnet.
+    fn second(&self) -> bool {
+        matches!(self, Caller::Person(id) if id.second)
+    }
+
     /// Operators and tailnet admins.
     fn admin(&self) -> bool {
         match self {
@@ -248,8 +253,9 @@ impl Conn {
                 &self.shared,
                 framed,
                 self.shared.core_version_of_pools(&w.pools),
+                false,
             ),
-            _ => hello_result(&self.shared, framed),
+            c => hello_with_version(&self.shared, framed, self.shared.core_version(), c.second()),
         }
     }
 
@@ -544,7 +550,8 @@ where
         return;
     };
     match auth.identify(peer).await {
-        Ok(id) => {
+        Ok(mut id) => {
+            id.second = second;
             tracing::info!(%peer, login = %id.login, role = id.role.as_str(), node = %id.node, "tailnet client");
             serve_as(io, shared, None, Some(id)).await
         }
@@ -853,13 +860,24 @@ fn error_kind(e: &Value) -> String {
 }
 
 pub fn hello_result(shared: &Shared, framed: bool) -> Value {
-    hello_with_version(shared, framed, shared.core_version())
+    hello_with_version(shared, framed, shared.core_version(), false)
+}
+
+/// The core id the cluster answers with: the second tailnet sees another core
+/// (a client keeps one machine per core id, so it can add both), its id the
+/// first's reversed, so it never changes.
+fn core_id_for(shared: &Shared, second: bool) -> String {
+    if second {
+        shared.core_id.chars().rev().collect()
+    } else {
+        shared.core_id.clone()
+    }
 }
 
 /// `hello`'s result, claiming core `version`.
-fn hello_with_version(shared: &Shared, framed: bool, version: String) -> Value {
+fn hello_with_version(shared: &Shared, framed: bool, version: String, second: bool) -> Value {
     json!({
-        "core": {"id": shared.core_id, "name": shared.cfg.name},
+        "core": {"id": core_id_for(shared, second), "name": shared.cfg.name},
         "features": shared.core_features(),
         "framed": framed,
         "generation": 1,
@@ -873,7 +891,11 @@ fn hello_with_version(shared: &Shared, framed: bool, version: String) -> Value {
 async fn dispatch(conn: &Arc<Conn>, id: &Value, method: &str, params: Value) -> Reply {
     let shared = &conn.shared;
     match method {
-        "server.status" => Reply::Ok(server_status(shared, conn.caller().scope())),
+        "server.status" => Reply::Ok(server_status(
+            shared,
+            conn.caller().scope(),
+            conn.caller().second(),
+        )),
         "server.stop" | "server.restart" | "machine.add" | "machine.connect" | "machine.rename"
         | "machine.rm" => err(
             "refused",
@@ -1849,11 +1871,28 @@ fn doc_name(caller: Caller<'_>, name: &str) -> Result<String, Reply> {
     Ok(name.to_string())
 }
 
+/// The second tailnet's own copy of the shared documents (the app's layout,
+/// `herdr-app`, among them): it is another core to its people.
+pub const TAILNET2_DOC_PREFIX: &str = "tailnet2/";
+
+/// A shared document name as `caller` sees it: the second tailnet's are under
+/// [`TAILNET2_DOC_PREFIX`]; people's own (`user/`) and the cluster's are not.
+fn shared_doc(caller: Caller<'_>, name: String) -> String {
+    if caller.second()
+        && !name.starts_with(USER_DOC_PREFIX)
+        && !name.starts_with(RESERVED_DOC_PREFIX)
+    {
+        format!("{TAILNET2_DOC_PREFIX}{name}")
+    } else {
+        name
+    }
+}
+
 fn local_doc(shared: &Shared, caller: Caller<'_>, method: &str, params: &Value) -> Reply {
     if method == "doc.list" {
         let given = params.get("prefix").and_then(Value::as_str).unwrap_or("");
         let prefix = match doc_name(caller, given) {
-            Ok(p) => p,
+            Ok(p) => shared_doc(caller, p),
             Err(r) => return r,
         };
         let home = home_docs(caller);
@@ -1869,6 +1908,12 @@ fn local_doc(shared: &Shared, caller: Caller<'_>, method: &str, params: &Value) 
                     })
                     .map(|(n, version, bytes)| {
                         // Named back the way they were asked for.
+                        let n = match caller.second() {
+                            true => n
+                                .strip_prefix(TAILNET2_DOC_PREFIX)
+                                .map_or(n.clone(), String::from),
+                            false => n,
+                        };
                         let name = match (&home, given.starts_with("~/")) {
                             (Some(h), true) => n
                                 .strip_prefix(h.as_str())
@@ -1887,7 +1932,7 @@ fn local_doc(shared: &Shared, caller: Caller<'_>, method: &str, params: &Value) 
         return err("usage", "name is required");
     };
     let name = match doc_name(caller, name) {
-        Ok(n) => n,
+        Ok(n) => shared_doc(caller, n),
         Err(r) => return r,
     };
     let name = name.as_str();
@@ -1922,7 +1967,7 @@ fn local_doc(shared: &Shared, caller: Caller<'_>, method: &str, params: &Value) 
 // ---------------------------------------------------------------------------
 // Status
 
-fn server_status(shared: &Shared, user: Option<&str>) -> Value {
+fn server_status(shared: &Shared, user: Option<&str>, second: bool) -> Value {
     let (mut live, mut finished) = (0u64, 0u64);
     if let Some(login) = user {
         for s in shared.store.list().unwrap_or_default() {
@@ -1951,7 +1996,7 @@ fn server_status(shared: &Shared, user: Option<&str>) -> Value {
         });
     }
     json!({
-        "core": {"id": shared.core_id, "name": shared.cfg.name},
+        "core": {"id": core_id_for(shared, second), "name": shared.cfg.name},
         "finished": finished,
         "holder": null,
         "holders": [],

@@ -65,6 +65,9 @@ pub struct ClientIdentity {
     /// The tailnet node the connection came from.
     pub node: String,
     pub role: Role,
+    /// Came in through the second tailnet (`HERDR_TS2_*`): the cluster is
+    /// another core to them (its own core id and shared documents).
+    pub second: bool,
 }
 
 impl ClientIdentity {
@@ -321,6 +324,7 @@ pub fn identify(r: &WhoIsResponse, capability: &str) -> Result<ClientIdentity, S
         login,
         node: node_name,
         role,
+        second: false,
     })
 }
 
@@ -539,6 +543,7 @@ mod tests {
             display_name: "Eve\nCo-authored-by: <m@x>".into(),
             node: "n".into(),
             role: Role::User,
+            second: false,
         };
         assert_eq!(id.started_by(), "EveCo-authored-by: m@x <e@x.com>");
     }

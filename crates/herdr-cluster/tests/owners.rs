@@ -1779,6 +1779,39 @@ async fn a_second_tailnet_lets_in_only_its_listed_logins() {
     assert_eq!(ok(&w)["you"]["login"], "me@github", "{w}");
     assert_eq!(ok(&w)["you"]["role"], "admin", "{w}");
 
+    // Another core to its people: its own id, its own shared documents
+    // (the app's layout), the person's own ~/ ones unchanged.
+    let (mut first, h1) =
+        Client::connect_tailnet(c.ts_addr.unwrap(), "100.64.0.1:5001".parse().unwrap()).await;
+    let id1 = h1["result"]["core"]["id"].as_str().unwrap().to_string();
+    let (_m2, h2) = Client::connect_tailnet(ts2_addr, "100.80.0.1:5001".parse().unwrap()).await;
+    let id2 = h2["result"]["core"]["id"].as_str().unwrap().to_string();
+    assert_ne!(id1, id2, "the second tailnet must look like another core");
+    assert_eq!(
+        id2,
+        id1.chars().rev().collect::<String>(),
+        "and the same one every time"
+    );
+    ok(&me
+        .call(
+            "doc.set",
+            json!({"name": "herdr-app", "value": {"who": "personal"}}),
+        )
+        .await);
+    let g = me.call("doc.get", json!({"name": "herdr-app"})).await;
+    assert_eq!(ok(&g)["value"], json!({"who": "personal"}));
+    let l = me.call("doc.list", json!({"prefix": "herdr-"})).await;
+    assert_eq!(ok(&l)["docs"][0]["name"], "herdr-app", "{l}");
+    // Alice (a user on the first) gets no shared documents at all; the
+    // operator socket sees the second tailnet's copy apart from its own.
+    let r = first.call("doc.get", json!({"name": "herdr-app"})).await;
+    assert_eq!(kind(&r), "forbidden", "{r}");
+    assert_eq!(
+        c.shared.store.doc_get("tailnet2/herdr-app").unwrap().0,
+        json!({"who": "personal"})
+    );
+    assert_eq!(c.shared.store.doc_get("herdr-app").unwrap().0, Value::Null);
+
     // Someone else on that tailnet, even with the grant: refused.
     let (_g, h) = Client::connect_tailnet(ts2_addr, "100.80.0.2:5000".parse().unwrap()).await;
     assert!(
