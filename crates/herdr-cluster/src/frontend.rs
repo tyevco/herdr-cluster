@@ -1888,6 +1888,57 @@ fn shared_doc(caller: Caller<'_>, name: String) -> String {
     }
 }
 
+/// The herdr app's layout document (one per core it shows: the first tailnet's
+/// and the second's).
+fn is_app_layout(stored: &str) -> bool {
+    stored == "herdr-app" || stored == format!("{TAILNET2_DOC_PREFIX}herdr-app")
+}
+
+/// Works around the herdr app saving a cluster pane's terminal with its own
+/// machine prefix (`k3s/pod/t4` for `pod/t4`): read back, that becomes
+/// `k3s/k3s/pod/t4`, matches no terminal, and the app adopts the session again
+/// in a new pane, every time. A cluster terminal is always `pod/tN`, so a
+/// longer one keeps its last two parts; then a terminal shown by an earlier
+/// pane is dropped from later ones. Returns whether anything changed.
+pub fn fix_app_layout(doc: &mut Value) -> bool {
+    fn walk(node: &mut Value, seen: &mut std::collections::HashSet<String>, changed: &mut bool) {
+        if let Some(t) = node.pointer_mut("/content/terminal") {
+            if let Some(s) = t.as_str() {
+                let parts: Vec<&str> = s.split('/').collect();
+                if parts.len() > 2 {
+                    *t = Value::String(parts[parts.len() - 2..].join("/"));
+                    *changed = true;
+                }
+            }
+        }
+        if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+            let before = children.len();
+            children.retain_mut(|c| {
+                walk(c, seen, changed);
+                match c.pointer("/content/terminal").and_then(Value::as_str) {
+                    Some(t) => seen.insert(t.to_string()),
+                    None => true,
+                }
+            });
+            *changed |= children.len() != before;
+        }
+    }
+    let mut changed = false;
+    let mut seen = std::collections::HashSet::new();
+    if let Some(spaces) = doc.get_mut("spaces").and_then(Value::as_array_mut) {
+        for space in spaces {
+            if let Some(tabs) = space.get_mut("tabs").and_then(Value::as_array_mut) {
+                for tab in tabs {
+                    if let Some(root) = tab.get_mut("root") {
+                        walk(root, &mut seen, &mut changed);
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn local_doc(shared: &Shared, caller: Caller<'_>, method: &str, params: &Value) -> Reply {
     if method == "doc.list" {
         let given = params.get("prefix").and_then(Value::as_str).unwrap_or("");
@@ -1938,7 +1989,12 @@ fn local_doc(shared: &Shared, caller: Caller<'_>, method: &str, params: &Value) 
     let name = name.as_str();
     if method == "doc.get" {
         return match shared.store.doc_get(name) {
-            Ok((value, version)) => Reply::Ok(json!({"value": value, "version": version})),
+            Ok((mut value, version)) => {
+                if is_app_layout(name) {
+                    fix_app_layout(&mut value);
+                }
+                Reply::Ok(json!({"value": value, "version": version}))
+            }
             Err(e) => err("internal", e.to_string()),
         };
     }
@@ -1948,7 +2004,10 @@ fn local_doc(shared: &Shared, caller: Caller<'_>, method: &str, params: &Value) 
             format!("documents under {RESERVED_DOC_PREFIX} belong to herdr-cluster"),
         );
     }
-    let value = params.get("value").cloned().unwrap_or(Value::Null);
+    let mut value = params.get("value").cloned().unwrap_or(Value::Null);
+    if is_app_layout(name) && fix_app_layout(&mut value) {
+        tracing::debug!(doc = name, "app layout: cluster pane addresses fixed");
+    }
     if value.to_string().len() > 1024 * 1024 {
         return err("usage", "documents are at most 1 MiB");
     }
@@ -2601,6 +2660,46 @@ mod list_tests {
         assert_eq!(ev["data"]["labels"]["herdr-cluster/variant"], "rust");
         let (_, f) = split_placement_filter(json!({"labels": {"herdr-cluster/variant": "rust"}}));
         assert_eq!(f.len(), 1, "the variant is filtered by the cluster too");
+    }
+
+    #[test]
+    fn app_layout_drops_the_machine_prefix_and_repeated_panes() {
+        let pane =
+            |t: &str, id: &str| json!({"type": "block", "id": id, "content": {"terminal": t}});
+        let mut doc = json!({"spaces": [{"id": "s", "tabs": [{"id": "t", "root": {"type": "row", "children": [
+            pane("k3s/p/t4", "a"),
+            pane("k3s/p/t4", "a:1"),
+            pane("p/t4", "a:2"),
+            pane("my-k3s/p/t7", "b"),
+            pane("p/t9", "c"),
+            {"type": "block", "id": "m", "content": {"mod": "files"}},
+        ]}}]}]});
+        assert!(fix_app_layout(&mut doc));
+        let kids = doc
+            .pointer("/spaces/0/tabs/0/root/children")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let got: Vec<(&str, Option<&str>)> = kids
+            .iter()
+            .map(|k| {
+                (
+                    k["id"].as_str().unwrap(),
+                    k.pointer("/content/terminal").and_then(Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", Some("p/t4")),
+                ("b", Some("p/t7")),
+                ("c", Some("p/t9")),
+                ("m", None)
+            ]
+        );
+        // Already right: untouched.
+        assert!(!fix_app_layout(&mut doc));
     }
 
     #[test]
